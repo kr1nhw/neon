@@ -10,7 +10,7 @@ index 7a4b88c..56678af 100644
 +# This change is needed to install different per-version SQL files
 +# like pgvector--0.8.0.sql and pgvector--0.7.4.sql
 +# The corresponding file is downloaded during the Docker image build process
-+DATA_built = sql/$(EXTENSION)--$(EXTVERSION).sql sql/vector--0.7.4.sql
++DATA_built = sql/$(EXTENSION)--$(EXTVERSION).sql
  OBJS = src/bitutils.o src/bitvec.o src/halfutils.o src/halfvec.o src/hnsw.o src/hnswbuild.o src/hnswinsert.o src/hnswscan.o src/hnswutils.o src/hnswvacuum.o src/ivfbuild.o src/ivfflat.o src/ivfinsert.o src/ivfkmeans.o src/ivfscan.o src/ivfutils.o src/ivfvacuum.o src/sparsevec.o src/vector.o
  HEADERS = src/halfvec.h src/sparsevec.h src/vector.h
  
