@@ -834,7 +834,7 @@ impl RemoteStorage for OBSBucket {
             let req = self.build_request(Method::POST, &url, resource, content_type, &content_md5, &[])?;
             let req = req
                 .header(header::CONTENT_TYPE, content_type)
-                .header(header::CONTENT_LENGTH, body.len().to_string())
+                .header(header::CONTENT_LENGTH, body.as_bytes().len().to_string())
                 .header("Content-MD5", &content_md5)
                 .body(body);
 
@@ -1047,11 +1047,51 @@ struct ObsErrorResponse {
     string_to_sign: Option<String>,
 }
 
-/// Escape special XML characters for embedding in XML request body.
+/// Escape the five XML 1.0 predefined characters (`&`, `<`, `>`, `"`, `'`) for
+/// safe embedding inside an XML text node. Character-by-character processing
+/// avoids the double-escaping pitfall of chained `str::replace` (where `&`
+/// introduced by an earlier replacement would be re-escaped by a later one).
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::xml_escape;
+
+    #[test]
+    fn xml_escape_predefined_chars() {
+        assert_eq!(xml_escape("plain"), "plain");
+        assert_eq!(xml_escape("&"), "&amp;");
+        assert_eq!(xml_escape("<"), "&lt;");
+        assert_eq!(xml_escape(">"), "&gt;");
+        assert_eq!(xml_escape("\""), "&quot;");
+        assert_eq!(xml_escape("'"), "&apos;");
+    }
+
+    #[test]
+    fn xml_escape_no_double_escaping() {
+        // '&' introduced by escaping must not be re-escaped.
+        assert_eq!(xml_escape("&<"), "&amp;&lt;");
+        assert_eq!(xml_escape("a&b<c>d"), "a&amp;b&lt;c&gt;d");
+    }
+
+    #[test]
+    fn xml_escape_preserves_multibyte() {
+        // Multi-byte (non-ASCII) characters must pass through unchanged so that
+        // the byte-length of the body stays consistent with Content-Length.
+        assert_eq!(xml_escape("键值/路径"), "键值/路径");
+        assert_eq!(xml_escape("键&值"), "键&amp;值");
+    }
 }
