@@ -20,6 +20,12 @@ humantime-serde.workspace = true
 hyper = { workspace = true, features = ["client"] }
 futures.workspace = true
 reqwest = { workspace = true, features = ["multipart", "stream"] }
+quick-xml.workspace = true
+percent-encoding.workspace = true
+hmac.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+md5.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 serde.workspace = true
 serde_json.workspace = true
