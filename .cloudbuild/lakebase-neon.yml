@@ -352,7 +352,7 @@ steps:
           # Rust git dependencies for offline cargo build
           - codehub:
               url: https://codehub-dg-g.huawei.com/opensourcecenter/neondatabase/rust-postgres.git
-              revision: 1f21e7959a96a34dcfbfce1b14b73286cdadffe9
+              branch: neon
               submodule: true
               submodule_with_remote: false
               depth: 0
