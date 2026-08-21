@@ -152,6 +152,7 @@ parquet = { version = "53", default-features = false, features = ["zstd"] }
 parquet_derive = "53"
 pbkdf2 = { version = "0.12.1", features = ["simple", "std"] }
 pem = "3.0.3"
+percent-encoding = "2"
 pin-project-lite = "0.2"
 pprof = { version = "0.14", features = ["criterion", "flamegraph", "frame-pointer", "prost-codec"] }
 procfs = "0.16"
@@ -174,6 +175,7 @@ rustls = { version = "0.23.16", default-features = false }
 rustls-pemfile = "2"
 rustls-pki-types = "1.11"
 scopeguard = "1.1"
+quick-xml = { version = "0.36", features = ["serialize"] }
 sysinfo = "0.29.2"
 sd-notify = "0.4.1"
 send-future = "0.1.0"
@@ -184,6 +186,7 @@ serde_path_to_error = "0.1"
 serde_with = { version = "3", features = [ "base64" ] }
 serde_assert = "0.5.0"
 serde_repr = "0.1.20"
+sha1 = "0.10"
 sha2 = "0.10.2"
 signal-hook = "0.3"
 smallvec = "1.11"
