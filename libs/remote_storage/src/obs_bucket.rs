@@ -51,6 +51,12 @@ use url::Url;
 
 type HmacSha1 = Hmac<Sha1>;
 
+/// Percent-encode set for the `x-obs-copy-source` header value: keep `/` so object
+/// key path separators survive, but encode every other non-alphanumeric character
+/// (spaces, `&`, `=`, `?`, etc.) as required by the OBS copy-object API.
+const OBS_COPY_SOURCE_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'/');
+
 /// Convert an RFC 1123 / RFC 2822 timestamp string (as used in OBS responses) to SystemTime.
 fn parse_rfc1123_to_system_time(ts: &str) -> Option<SystemTime> {
     DateTime::parse_from_rfc2822(ts).ok().map(|dt| dt.into())
@@ -196,11 +202,18 @@ impl OBSBucket {
             method, content_md5, content_type, date, obs_headers, canonicalized_resource
         );
 
-        tracing::info!(
-            "OBS sign_v2: method={}, content_md5={:?}, content_type={:?}, date={:?}, obs_headers={:?}, canonicalized_resource={:?}",
-            method, content_md5, content_type, date, obs_headers, canonicalized_resource
+        // Only log non-sensitive metadata. The full string_to_sign and obs_headers
+        // may contain credentials (e.g. x-obs-security-token) and must not be logged.
+        tracing::debug!(
+            "OBS sign_v2: method={}, content_md5_len={}, content_type_len={}, date_len={}, obs_headers_len={}, canonicalized_resource={:?}, string_to_sign_len={}",
+            method,
+            content_md5.len(),
+            content_type.len(),
+            date.len(),
+            obs_headers.len(),
+            canonicalized_resource,
+            string_to_sign.len()
         );
-        tracing::info!("OBS string_to_sign:\n{}", string_to_sign);
 
         let mut mac =
             HmacSha1::new_from_slice(self.secret_access_key.as_bytes()).context("HMAC key error")?;
@@ -208,9 +221,10 @@ impl OBSBucket {
         let signature = mac.finalize().into_bytes();
         let signature_b64 = base64::engine::general_purpose::STANDARD.encode(signature);
 
-        let auth = format!("AWS {}:{}", self.access_key_id, signature_b64);
-        tracing::info!("OBS authorization: {}", auth);
-        Ok(auth)
+        // The Authorization header carries the signature derived from the secret
+        // key; treat it as sensitive and keep it at DEBUG level only.
+        tracing::debug!("OBS authorization header constructed");
+        Ok(format!("AWS {}:{}", self.access_key_id, signature_b64))
     }
 
     /// Build the canonicalized OBS headers string from optional security token and
@@ -422,6 +436,16 @@ impl RemoteStorage for OBSBucket {
         let self_clone_prefix = list_prefix.clone();
 
         async_stream::stream! {
+            // Guard against an externally controlled max_keys value of 0: in
+            // release builds the debug_assert below would be stripped, so
+            // surface this as an explicit error before entering the list loop.
+            if max_keys_i32 == Some(0) {
+                yield Err(DownloadError::Other(anyhow::anyhow!(
+                    "OBS list: max_keys must be greater than 0, got 0"
+                )));
+                return;
+            }
+
             let mut marker: Option<String> = None;
 
             'outer: loop {
@@ -499,7 +523,10 @@ impl RemoteStorage for OBSBucket {
                     });
 
                     if let Some(mut mk) = max_keys_i32 {
-                        assert!(mk > 0);
+                        // Invariant: guarded by the check before entering the loop,
+                        // and only decremented while strictly positive, so mk can
+                        // never go below 0 here.
+                        debug_assert!(mk > 0);
                         mk -= 1;
                         if mk == 0 {
                             tracing::debug!("reached limit set by max_keys");
@@ -881,8 +908,12 @@ impl RemoteStorage for OBSBucket {
         let to_key = self.relative_path_to_obs_object(to);
         let url = self.object_url(&to_key)?;
 
-        // OBS copy: PUT /{to_key} with x-obs-copy-source header
-        let copy_source = format!("/{}/{}", self.bucket_name, from_key);
+        // OBS copy: PUT /{to_key} with x-obs-copy-source header. The source key
+        // must be percent-encoded per the OBS API spec; keep '/' as a path
+        // separator so multi-segment keys survive intact.
+        let encoded_from_key =
+            percent_encoding::utf8_percent_encode(&from_key, OBS_COPY_SOURCE_ENCODE_SET);
+        let copy_source = format!("/{}/{}", self.bucket_name, encoded_from_key);
 
         let extra_headers = vec![("x-obs-copy-source", copy_source.as_str())];
 
