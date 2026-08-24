@@ -13,4 +13,4 @@
 [submodule "vendor/postgres-v17"]
 	path = vendor/postgres-v17
 	url = https://codehub-dg-g.huawei.com/opensourcecenter/neondatabase/postgres.git
-	branch = REL_17_STABLE_neon
+	branch = huawei/cbu/aidatalake/rel_17_11_neon 
