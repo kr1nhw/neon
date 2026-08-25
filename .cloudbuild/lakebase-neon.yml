@@ -317,6 +317,12 @@ steps:
               submodule: true
               submodule_with_remote: false
               path: ./code/pgbouncer
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/y00847095/pgvectorscale.git
+              branch: main
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/pgvectorscale
           - hwcloud_artifact:
               action: download
           - artget:

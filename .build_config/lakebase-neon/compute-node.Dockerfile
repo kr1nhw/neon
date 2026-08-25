@@ -1276,6 +1276,30 @@ RUN cd exts/rag_jina_reranker_v1_tiny_en && \
         cargo pgrx install --release --features remote_onnx && \
     echo "trusted = true" >> /usr/local/pgsql/share/extension/rag_jina_reranker_v1_tiny_en.control
 
+#########################################################################################
+#
+# Layer "pgvectorscale-build"
+# Compile the pgvectorscale extension (Timescale). pgrx 0.16.1, distinct from
+# neon's 0.12.9/0.14.1, so it installs its own cargo-pgrx. Build-time needs only
+# PG core headers (pgrx init -> bindgen, libclang present in build-deps); the
+# `requires = vector` in its control file is a runtime dep satisfied by
+# pgvector-build in the final image. --no-default-features is mandatory: the
+# crate's default pulls pg18, which conflicts with the target pgNN feature.
+#
+#########################################################################################
+FROM pg-build-with-cargo AS pgvectorscale-build
+ARG PG_VERSION
+RUN cargo install --locked --version 0.16.1 cargo-pgrx && \
+    /bin/bash -c 'cargo pgrx init --pg${PG_VERSION:1}=/usr/local/pgsql/bin/pg_config'
+
+USER root
+WORKDIR /ext-src
+COPY code/pgvectorscale ./pgvectorscale-src
+RUN cd pgvectorscale-src/pgvectorscale && \
+    sed -i 's/pgrx = "=0.16.1"/pgrx = { version = "=0.16.1", features = ["unsafe-postgres"] }/g' Cargo.toml && \
+    cargo pgrx install --release && \
+    echo 'trusted = true' >> /usr/local/pgsql/share/extension/vectorscale.control
+
 
 #########################################################################################
 #
@@ -1745,6 +1769,7 @@ COPY --from=h3-pg-build /usr/local/pgsql/ /usr/local/pgsql/
 COPY --from=h3-pg-build /h3/usr /
 COPY --from=postgresql-unit-build /usr/local/pgsql/ /usr/local/pgsql/
 COPY --from=pgvector-build /usr/local/pgsql/ /usr/local/pgsql/
+COPY --from=pgvectorscale-build /usr/local/pgsql/ /usr/local/pgsql/
 COPY --from=pgjwt-build /usr/local/pgsql/ /usr/local/pgsql/
 COPY --from=pgrag-build /usr/local/pgsql/ /usr/local/pgsql/
 COPY --from=pg_jsonschema-build /usr/local/pgsql/ /usr/local/pgsql/
