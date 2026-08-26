@@ -9,10 +9,19 @@
 //!   Signature = Base64(HMAC-SHA1(SecretKey, StringToSign))
 //!   Authorization: AWS {AccessKeyId}:{Signature}
 //!
-//! Credentials (AK/SK) are read from environment variables:
-//!   - OBS_ACCESS_KEY_ID
-//!   - OBS_SECRET_ACCESS_KEY
-//!   - OBS_SECURITY_TOKEN (optional, for STS temporary credentials)
+//! Credentials (AK/SK) are obtained through an [`ObsCredentialProvider`]. Two
+//! providers are supported, selected automatically based on environment:
+//!
+//!   * Static env vars (default): reads `OBS_ACCESS_KEY_ID`,
+//!     `OBS_SECRET_ACCESS_KEY`, and optional `OBS_SECURITY_TOKEN` once at
+//!     construction time.
+//!
+//!   * CCE Pod Identity: when `HC_CONTAINER_CREDENTIALS_FULL_URI` and
+//!     `HC_CONTAINER_AUTHORIZATION_TOKEN_FILE` are set (CCE injects these into
+//!     pods with Pod Identity enabled), the provider POSTs the Service Account
+//!     token to the credential endpoint, receives temporary IAM credentials
+//!     with an `expiration`, caches them, and refreshes before expiry.
+//!     See <https://support.huaweicloud.com/usermanual-cce/cce_01_0301.html>.
 //!
 //! OBS REST API reference:
 //!   <https://support.huaweicloud.com/intl/en-us/api-obs/obs_02_0001.html>
@@ -28,6 +37,7 @@ use crate::{
 };
 
 use anyhow::Context;
+use async_trait::async_trait;
 use azure_core::Etag;
 use base64::Engine;
 use bytes::Bytes;
@@ -62,11 +72,222 @@ fn parse_rfc1123_to_system_time(ts: &str) -> Option<SystemTime> {
     DateTime::parse_from_rfc2822(ts).ok().map(|dt| dt.into())
 }
 
-/// The OBS backend struct.
-pub struct OBSBucket {
+// ---------
+// Credentials
+// ---------
+
+/// OBS credentials (AK/SK + optional security token) used to sign requests.
+///
+/// Fetched on demand from an [`ObsCredentialProvider`]; for temporary
+/// credentials (CCE Pod Identity) the provider is responsible for refreshing
+/// them before expiry.
+#[derive(Clone)]
+struct ObsCredentials {
     access_key_id: String,
     secret_access_key: String,
     security_token: Option<String>,
+}
+
+/// Source of OBS credentials.
+///
+/// Two implementations exist:
+///   * [`StaticEnvCredentials`] — reads `OBS_*` env vars once at construction.
+///   * [`PodIdentityCredentials`] — fetches temporary IAM credentials from the
+///     CCE Pod Identity endpoint, caching them with single-flight refresh.
+///
+/// Selected automatically in [`OBSBucket::new`] based on which env vars are
+/// present.
+#[async_trait]
+trait ObsCredentialProvider: Send + Sync + 'static {
+    async fn get_credentials(&self) -> anyhow::Result<ObsCredentials>;
+}
+
+/// Static credentials read from `OBS_*` environment variables at construction
+/// time. Suitable for long-lived AK/SK pairs.
+struct StaticEnvCredentials {
+    credentials: ObsCredentials,
+}
+
+impl StaticEnvCredentials {
+    fn from_env() -> anyhow::Result<Self> {
+        let access_key_id = std::env::var("OBS_ACCESS_KEY_ID")
+            .with_context(|| "OBS_ACCESS_KEY_ID env var is required for OBS backend")?;
+        let secret_access_key = std::env::var("OBS_SECRET_ACCESS_KEY")
+            .with_context(|| "OBS_SECRET_ACCESS_KEY env var is required for OBS backend")?;
+        let security_token = std::env::var("OBS_SECURITY_TOKEN").ok();
+        Ok(Self {
+            credentials: ObsCredentials {
+                access_key_id,
+                secret_access_key,
+                security_token,
+            },
+        })
+    }
+}
+
+#[async_trait]
+impl ObsCredentialProvider for StaticEnvCredentials {
+    async fn get_credentials(&self) -> anyhow::Result<ObsCredentials> {
+        Ok(self.credentials.clone())
+    }
+}
+
+/// Refresh margin: refresh Pod Identity credentials this long before their
+/// expiration to avoid signing requests with tokens the server may already
+/// consider expired (clock skew, request latency).
+const POD_IDENTITY_REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
+
+/// JSON shape of the CCE Pod Identity credential endpoint response.
+/// Only the `credentials` field is used; other fields (assumedAgency,
+/// podIdentityAssociationId, subject) are ignored.
+#[derive(Deserialize)]
+struct PodIdentityResponse {
+    credentials: PodIdentityCreds,
+}
+
+#[derive(Deserialize)]
+struct PodIdentityCreds {
+    #[serde(rename = "accessKeyId")]
+    access_key_id: String,
+    #[serde(rename = "secretAccessKey")]
+    secret_access_key: String,
+    #[serde(rename = "securityToken")]
+    security_token: String,
+    /// RFC 3339 timestamp, e.g. "2026-08-24T12:32:11.539Z".
+    expiration: String,
+}
+
+struct CachedCreds {
+    creds: ObsCredentials,
+    expires_at: SystemTime,
+}
+
+/// CCE Pod Identity credentials provider.
+///
+/// Reads the ServiceAccount token from the file at
+/// `HC_CONTAINER_AUTHORIZATION_TOKEN_FILE` (the file is rotated by CCE, so it
+/// is re-read on every refresh), POSTs it to
+/// `HC_CONTAINER_CREDENTIALS_FULL_URI`, and caches the returned temporary IAM
+/// credentials until they are within [`POD_IDENTITY_REFRESH_MARGIN`] of
+/// expiry.
+///
+/// Refresh is single-flight: the cache [`tokio::sync::Mutex`] is held across
+/// the HTTP fetch so concurrent callers block on a single request rather than
+/// hammering the rate-limited CCE endpoint.
+struct PodIdentityCredentials {
+    endpoint: String,
+    token_file: String,
+    client: reqwest::Client,
+    cache: tokio::sync::Mutex<Option<CachedCreds>>,
+}
+
+impl PodIdentityCredentials {
+    fn from_env() -> anyhow::Result<Self> {
+        let endpoint = std::env::var("HC_CONTAINER_CREDENTIALS_FULL_URI")
+            .with_context(|| "HC_CONTAINER_CREDENTIALS_FULL_URI env var is required for Pod Identity")?;
+        let token_file = std::env::var("HC_CONTAINER_AUTHORIZATION_TOKEN_FILE")
+            .with_context(|| "HC_CONTAINER_AUTHORIZATION_TOKEN_FILE env var is required for Pod Identity")?;
+        Ok(Self {
+            endpoint,
+            token_file,
+            client: reqwest::Client::new(),
+            cache: tokio::sync::Mutex::new(None),
+        })
+    }
+}
+
+/// Decide whether cached credentials are still fresh enough to use, or whether
+/// a refresh is needed. Extracted from [`PodIdentityCredentials`] so it can be
+/// unit-tested without going through the HTTP path.
+fn should_refresh(now: SystemTime, expires_at: SystemTime, margin: Duration) -> bool {
+    match expires_at.checked_sub(margin) {
+        Some(threshold) => now >= threshold,
+        // expires_at is earlier than margin (e.g. very short-lived token): always refresh.
+        None => true,
+    }
+}
+
+#[async_trait]
+impl ObsCredentialProvider for PodIdentityCredentials {
+    async fn get_credentials(&self) -> anyhow::Result<ObsCredentials> {
+        let mut guard = self.cache.lock().await;
+
+        if let Some(cached) = guard.as_ref() {
+            if !should_refresh(SystemTime::now(), cached.expires_at, POD_IDENTITY_REFRESH_MARGIN) {
+                return Ok(cached.creds.clone());
+            }
+        }
+
+        // Re-read the token file on every refresh: CCE rotates the projected
+        // ServiceAccount token, and using a stale token would fail auth.
+        let token = tokio::fs::read_to_string(&self.token_file)
+            .await
+            .with_context(|| {
+                format!("failed to read Pod Identity token file at {}", self.token_file)
+            })?;
+
+        let resp = self
+            .client
+            .post(&self.endpoint)
+            .header(reqwest::header::AUTHORIZATION, token.trim())
+            .send()
+            .await
+            .with_context(|| {
+                format!("failed to POST to Pod Identity endpoint {}", self.endpoint)
+            })?
+            .json::<PodIdentityResponse>()
+            .await
+            .with_context(|| "failed to parse Pod Identity credentials response")?;
+
+        let expires_at = DateTime::parse_from_rfc3339(&resp.credentials.expiration)
+            .with_context(|| {
+                format!(
+                    "failed to parse Pod Identity expiration {:?} as RFC 3339",
+                    resp.credentials.expiration
+                )
+            })?
+            .into();
+
+        let creds = ObsCredentials {
+            access_key_id: resp.credentials.access_key_id,
+            secret_access_key: resp.credentials.secret_access_key,
+            security_token: Some(resp.credentials.security_token),
+        };
+
+        tracing::debug!(
+            "Pod Identity credentials refreshed (access_key_id_len={}, expires_at={:?})",
+            creds.access_key_id.len(),
+            expires_at
+        );
+
+        *guard = Some(CachedCreds {
+            creds: creds.clone(),
+            expires_at,
+        });
+
+        Ok(creds)
+    }
+}
+
+/// Pick the credential provider based on which environment variables are set.
+///
+/// If `HC_CONTAINER_CREDENTIALS_FULL_URI` is present (CCE Pod Identity is
+/// enabled), use [`PodIdentityCredentials`]; otherwise fall back to static
+/// `OBS_*` env vars via [`StaticEnvCredentials`].
+///
+/// Exposed as a free function so provider selection can be unit-tested without
+/// constructing a full `OBSBucket`.
+fn pick_credential_provider() -> anyhow::Result<Arc<dyn ObsCredentialProvider>> {
+    if std::env::var("HC_CONTAINER_CREDENTIALS_FULL_URI").is_ok() {
+        Ok(Arc::new(PodIdentityCredentials::from_env()?))
+    } else {
+        Ok(Arc::new(StaticEnvCredentials::from_env()?))
+    }
+}
+
+/// The OBS backend struct.
+pub struct OBSBucket {
+    credentials: Arc<dyn ObsCredentialProvider>,
     bucket_name: String,
     endpoint: String,
     bucket_region: String,
@@ -102,17 +323,26 @@ impl OBSBucket {
                 prefix
             });
 
-        // Credentials from env vars (neon convention: no secrets in config structs)
-        let access_key_id = std::env::var("OBS_ACCESS_KEY_ID")
-            .with_context(|| "OBS_ACCESS_KEY_ID env var is required for OBS backend")?;
-        let secret_access_key = std::env::var("OBS_SECRET_ACCESS_KEY")
-            .with_context(|| "OBS_SECRET_ACCESS_KEY env var is required for OBS backend")?;
-        let security_token = std::env::var("OBS_SECURITY_TOKEN").ok();
+        // Select credential provider by env var detection. The neon convention
+        // keeps credentials out of `ObsConfig` (see config.rs docs): Pod Identity
+        // is a runtime-environment property, exactly like AWS_PROFILE / HOME.
+        let credentials = pick_credential_provider()?;
+
+        // Eagerly warm the cache: surface missing env vars, an unreachable
+        // Pod Identity endpoint, or a malformed token file at startup rather
+        // than on the first OBS request. For the static provider this is a
+        // cheap clone; for Pod Identity it issues one HTTP POST.
+        let warm = credentials
+            .get_credentials()
+            .await
+            .context("warming OBS credentials")?;
+        tracing::info!(
+            "OBS credentials ready (access_key_id_len={})",
+            warm.access_key_id.len()
+        );
 
         Ok(OBSBucket {
-            access_key_id,
-            secret_access_key,
-            security_token,
+            credentials,
             bucket_name: remote_storage_config.bucket_name.clone(),
             endpoint: remote_storage_config.endpoint.clone(),
             bucket_region: remote_storage_config.bucket_region.clone(),
@@ -190,6 +420,7 @@ impl OBSBucket {
     /// included in the signature.
     fn sign_v2(
         &self,
+        creds: &ObsCredentials,
         method: &Method,
         content_md5: &str,
         content_type: &str,
@@ -215,16 +446,28 @@ impl OBSBucket {
             string_to_sign.len()
         );
 
-        let mut mac =
-            HmacSha1::new_from_slice(self.secret_access_key.as_bytes()).context("HMAC key error")?;
+        let mut mac = HmacSha1::new_from_slice(creds.secret_access_key.as_bytes())
+            .context("HMAC key error")?;
         mac.update(string_to_sign.as_bytes());
         let signature = mac.finalize().into_bytes();
         let signature_b64 = base64::engine::general_purpose::STANDARD.encode(signature);
 
         // The Authorization header carries the signature derived from the secret
         // key; treat it as sensitive and keep it at DEBUG level only.
-        tracing::debug!("OBS authorization header constructed");
-        Ok(format!("AWS {}:{}", self.access_key_id, signature_b64))
+        //
+        // Prefix selection (Huawei Cloud OBS specific):
+        //   * `AWS` — long-lived AK/SK credentials (no security token).
+        //   * `OBS` — temporary credentials (security token present, e.g. CCE
+        //     Pod Identity or STS). The OBS server returns 403
+        //     InvalidAccessKeyId when a temporary AK is sent with the `AWS`
+        //     prefix instead of `OBS`.
+        let prefix = if creds.security_token.is_some() {
+            "OBS"
+        } else {
+            "AWS"
+        };
+        tracing::debug!("OBS authorization header constructed (prefix={})", prefix);
+        Ok(format!("{} {}:{}", prefix, creds.access_key_id, signature_b64))
     }
 
     /// Build the canonicalized OBS headers string from optional security token and
@@ -232,10 +475,14 @@ impl OBSBucket {
     ///
     /// Headers must be lowercase, sorted alphabetically, each formatted as
     /// `header:value\n` with no spaces around the colon.
-    fn canonical_obs_headers(&self, extra: &[(&str, &str)]) -> String {
+    fn canonical_obs_headers(
+        &self,
+        creds: &ObsCredentials,
+        extra: &[(&str, &str)],
+    ) -> String {
         let mut headers: Vec<(String, String)> = Vec::new();
 
-        if let Some(token) = &self.security_token {
+        if let Some(token) = &creds.security_token {
             headers.push(("x-obs-security-token".to_string(), token.clone()));
         }
         for (k, v) in extra {
@@ -255,7 +502,10 @@ impl OBSBucket {
 
     /// Build a `reqwest::Client` with the Authorization header set for the given request.
     /// Returns the request builder ready to be sent.
-    fn build_request(
+    ///
+    /// Async because credential refresh (CCE Pod Identity) may issue an HTTP
+    /// POST to fetch fresh temporary credentials before signing.
+    async fn build_request(
         &self,
         method: Method,
         url: &Url,
@@ -264,8 +514,9 @@ impl OBSBucket {
         content_md5: &str,
         extra_obs_headers: &[(&str, &str)],
     ) -> anyhow::Result<reqwest::RequestBuilder> {
+        let creds = self.credentials.get_credentials().await?;
         let date = Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
-        let obs_headers = self.canonical_obs_headers(extra_obs_headers);
+        let obs_headers = self.canonical_obs_headers(&creds, extra_obs_headers);
 
         // Canonicalized resource: /{bucket}/{key} for object ops, /{bucket}/?{subresource} for bucket ops
         let canonicalized_resource = if key_or_resource.starts_with('?') {
@@ -286,6 +537,7 @@ impl OBSBucket {
         );
 
         let authorization = self.sign_v2(
+            &creds,
             &method,
             content_md5,
             content_type,
@@ -300,7 +552,7 @@ impl OBSBucket {
             .header("Authorization", authorization);
 
         // Add the actual OBS headers to the request (not just the signature)
-        if let Some(token) = &self.security_token {
+        if let Some(token) = &creds.security_token {
             req = req.header("x-obs-security-token", token);
         }
         for (k, v) in extra_obs_headers {
@@ -460,6 +712,7 @@ impl RemoteStorage for OBSBucket {
 
                 let req = self
                     .build_request(Method::GET, &url, resource, "", "", &[])
+                    .await
                     .map_err(DownloadError::Other)?;
 
                 let send_future = req.send();
@@ -583,6 +836,7 @@ impl RemoteStorage for OBSBucket {
 
         let req = self
             .build_request(Method::HEAD, &url, &obs_key, "", "", &[])
+            .await
             .map_err(DownloadError::Other)?;
 
         let head_future = req.send();
@@ -668,14 +922,16 @@ impl RemoteStorage for OBSBucket {
 
         let content_type = "application/octet-stream";
 
-        let req = self.build_request(
-            Method::PUT,
-            &url,
-            &obs_key,
-            content_type,
-            "",
-            &metadata_headers_refs,
-        )?;
+        let req = self
+            .build_request(
+                Method::PUT,
+                &url,
+                &obs_key,
+                content_type,
+                "",
+                &metadata_headers_refs,
+            )
+            .await?;
 
         let body = reqwest::Body::wrap_stream(from);
         let req = req
@@ -723,6 +979,7 @@ impl RemoteStorage for OBSBucket {
 
         let req = self
             .build_request(Method::GET, &url, &obs_key, "", "", &[])
+            .await
             .map_err(DownloadError::Other)?;
 
         // Add Range header if specified
@@ -831,7 +1088,9 @@ impl RemoteStorage for OBSBucket {
             let md5_digest = md5::compute(body.as_bytes());
             let content_md5 = base64::engine::general_purpose::STANDARD.encode(md5_digest.0);
 
-            let req = self.build_request(Method::POST, &url, resource, content_type, &content_md5, &[])?;
+            let req = self
+                .build_request(Method::POST, &url, resource, content_type, &content_md5, &[])
+                .await?;
             let req = req
                 .header(header::CONTENT_TYPE, content_type)
                 .header(header::CONTENT_LENGTH, body.as_bytes().len().to_string())
@@ -917,7 +1176,9 @@ impl RemoteStorage for OBSBucket {
 
         let extra_headers = vec![("x-obs-copy-source", copy_source.as_str())];
 
-        let req = self.build_request(Method::PUT, &url, &to_key, "", "", &extra_headers)?;
+        let req = self
+            .build_request(Method::PUT, &url, &to_key, "", "", &extra_headers)
+            .await?;
         let req = req
             .header("x-obs-copy-source", &copy_source)
             .header(header::CONTENT_LENGTH, "0");
@@ -1068,7 +1329,8 @@ fn xml_escape(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::xml_escape;
+    use super::{xml_escape, ObsCredentials, PodIdentityResponse, should_refresh};
+    use std::time::{Duration, SystemTime};
 
     #[test]
     fn xml_escape_predefined_chars() {
@@ -1093,5 +1355,288 @@ mod tests {
         // the byte-length of the body stays consistent with Content-Length.
         assert_eq!(xml_escape("键值/路径"), "键值/路径");
         assert_eq!(xml_escape("键&值"), "键&amp;值");
+    }
+
+    // ---------
+    // Pod Identity credential response parsing
+    // ---------
+
+    /// Sample response taken from a real CCE Pod Identity endpoint (curl output
+    /// from the user's reference deployment). Only the `credentials` object is
+    /// modeled; the surrounding `assumedAgency`, `podIdentityAssociationId`,
+    /// `subject` fields are intentionally ignored.
+    const SAMPLE_POD_IDENTITY_JSON: &str = r#"{
+        "assumedAgency": {"urn": "", "id": ""},
+        "credentials": {
+            "accessKeyId": "HST3AEMC2M6CEBRW22N5",
+            "secretAccessKey": "AKmZUDHzW5nyKWuKfRmN1KX3uV9R7KXCy4mWd9a1",
+            "securityToken": "ggpjbi1ub3J0aC03UNF7ImFjY2VzcyI6IkhTVDNBRU1DMk02Q0VCUlcyMk41In0",
+            "expiration": "2026-08-24T12:32:11.539Z"
+        },
+        "podIdentityAssociationId": "ab42d81e-9c6e-11f1-8719-0255ac1001b2",
+        "subject": {"namespace": "neon", "serviceAccount": "my-service-account"}
+    }"#;
+
+    #[test]
+    fn parse_pod_identity_response_happy_path() {
+        let resp: PodIdentityResponse = serde_json::from_str(SAMPLE_POD_IDENTITY_JSON).unwrap();
+        assert_eq!(resp.credentials.access_key_id, "HST3AEMC2M6CEBRW22N5");
+        assert_eq!(
+            resp.credentials.secret_access_key,
+            "AKmZUDHzW5nyKWuKfRmN1KX3uV9R7KXCy4mWd9a1"
+        );
+        assert_eq!(
+            resp.credentials.security_token,
+            "ggpjbi1ub3J0aC03UNF7ImFjY2VzcyI6IkhTVDNBRU1DMk02Q0VCUlcyMk41In0"
+        );
+        assert_eq!(resp.credentials.expiration, "2026-08-24T12:32:11.539Z");
+    }
+
+    #[test]
+    fn parse_pod_identity_response_missing_field() {
+        // Missing `secretAccessKey` -> deserialization must fail.
+        let json = r#"{
+            "credentials": {
+                "accessKeyId": "AK",
+                "securityToken": "ST",
+                "expiration": "2026-08-24T12:32:11.539Z"
+            }
+        }"#;
+        let res: Result<PodIdentityResponse, _> = serde_json::from_str(json);
+        assert!(res.is_err(), "missing secretAccessKey must produce an error");
+    }
+
+    #[test]
+    fn pod_identity_expiration_parses_as_rfc3339() {
+        let resp: PodIdentityResponse = serde_json::from_str(SAMPLE_POD_IDENTITY_JSON).unwrap();
+        let dt = chrono::DateTime::parse_from_rfc3339(&resp.credentials.expiration);
+        assert!(dt.is_ok(), "expiration must parse as RFC 3339");
+        // 2026-08-24T12:32:11.539Z -> Unix epoch seconds 1787569931 (the 539ms is fractional).
+        let dt = dt.unwrap();
+        assert_eq!(dt.timestamp(), 1787569931);
+    }
+
+    // ---------
+    // should_refresh logic
+    // ---------
+
+    #[test]
+    fn should_refresh_returns_false_when_far_from_expiry() {
+        let now = SystemTime::UNIX_EPOCH;
+        let expires_at = now + Duration::from_secs(60 * 60); // 1 hour later
+        let margin = Duration::from_secs(5 * 60); // 5 minutes
+        assert!(!should_refresh(now, expires_at, margin));
+    }
+
+    #[test]
+    fn should_refresh_returns_true_when_within_margin() {
+        let margin = Duration::from_secs(5 * 60);
+        let now = SystemTime::UNIX_EPOCH;
+        // Expiry 3 minutes in the future: within the 5-minute margin.
+        let expires_at = now + Duration::from_secs(3 * 60);
+        assert!(should_refresh(now, expires_at, margin));
+    }
+
+    #[test]
+    fn should_refresh_returns_true_when_expired() {
+        let margin = Duration::from_secs(5 * 60);
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(60 * 60);
+        // Expiry in the past.
+        let expires_at = SystemTime::UNIX_EPOCH;
+        assert!(should_refresh(now, expires_at, margin));
+    }
+
+    #[test]
+    fn should_refresh_returns_true_when_margin_exceeds_lifetime() {
+        // Pathological: a credential with a 1-minute lifetime but a 5-minute
+        // refresh margin. We must always refresh because expires_at - margin
+        // is before the epoch.
+        let margin = Duration::from_secs(5 * 60);
+        let now = SystemTime::UNIX_EPOCH;
+        let expires_at = now + Duration::from_secs(60);
+        assert!(should_refresh(now, expires_at, margin));
+    }
+
+    // ---------
+    // Static env credentials
+    // ---------
+
+    /// Helper that snapshots the three OBS_* env vars for the duration of a
+    /// test and restores them on drop, so tests do not leak env state to each
+    /// other (Rust runs tests in parallel by default in the same process).
+    struct EnvGuard {
+        keys: Vec<&'static str>,
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl EnvGuard {
+        fn new(keys: &[&'static str]) -> Self {
+            let saved = keys
+                .iter()
+                .map(|k| (*k, std::env::var(k).ok()))
+                .collect();
+            for k in keys {
+                std::env::remove_var(k);
+            }
+            Self {
+                keys: keys.to_vec(),
+                saved,
+            }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in &self.saved {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+            let _ = &self.keys; // suppress unused warning if no keys
+        }
+    }
+
+    #[test]
+    fn static_env_credentials_from_env() {
+        let _g = EnvGuard::new(&[
+            "OBS_ACCESS_KEY_ID",
+            "OBS_SECRET_ACCESS_KEY",
+            "OBS_SECURITY_TOKEN",
+        ]);
+        std::env::set_var("OBS_ACCESS_KEY_ID", "AKID_EXAMPLE");
+        std::env::set_var("OBS_SECRET_ACCESS_KEY", "SK_EXAMPLE");
+        std::env::set_var("OBS_SECURITY_TOKEN", "STS_EXAMPLE");
+
+        let creds = super::StaticEnvCredentials::from_env()
+            .expect("static credentials must construct from env");
+        let got = creds.credentials;
+        assert_eq!(got.access_key_id, "AKID_EXAMPLE");
+        assert_eq!(got.secret_access_key, "SK_EXAMPLE");
+        assert_eq!(got.security_token.as_deref(), Some("STS_EXAMPLE"));
+    }
+
+    #[test]
+    fn static_env_credentials_missing_required_var() {
+        let _g = EnvGuard::new(&[
+            "OBS_ACCESS_KEY_ID",
+            "OBS_SECRET_ACCESS_KEY",
+            "OBS_SECURITY_TOKEN",
+        ]);
+        // Only set the secret; access key id is missing -> error.
+        std::env::set_var("OBS_SECRET_ACCESS_KEY", "SK_EXAMPLE");
+        let res = super::StaticEnvCredentials::from_env();
+        assert!(res.is_err(), "missing OBS_ACCESS_KEY_ID must surface as error");
+    }
+
+    #[test]
+    fn static_env_credentials_optional_security_token() {
+        let _g = EnvGuard::new(&[
+            "OBS_ACCESS_KEY_ID",
+            "OBS_SECRET_ACCESS_KEY",
+            "OBS_SECURITY_TOKEN",
+        ]);
+        std::env::set_var("OBS_ACCESS_KEY_ID", "AKID_EXAMPLE");
+        std::env::set_var("OBS_SECRET_ACCESS_KEY", "SK_EXAMPLE");
+        // OBS_SECURITY_TOKEN is unset.
+
+        let creds = super::StaticEnvCredentials::from_env()
+            .expect("static credentials construct without OBS_SECURITY_TOKEN");
+        assert!(creds.credentials.security_token.is_none());
+    }
+
+    // ---------
+    // Provider auto-detection
+    // ---------
+
+    #[test]
+    fn pick_provider_chooses_pod_identity_when_uri_set() {
+        let _g = EnvGuard::new(&[
+            "HC_CONTAINER_CREDENTIALS_FULL_URI",
+            "HC_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+            "OBS_ACCESS_KEY_ID",
+            "OBS_SECRET_ACCESS_KEY",
+            "OBS_SECURITY_TOKEN",
+        ]);
+        // Pod Identity env vars present: pick_credential_provider must
+        // succeed (PodIdentityCredentials::from_env just stores env values;
+        // it does not fetch). It does not matter that the endpoint is fake.
+        std::env::set_var(
+            "HC_CONTAINER_CREDENTIALS_FULL_URI",
+            "http://169.254.170.23:3230/v1/credentials",
+        );
+        std::env::set_var(
+            "HC_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+            "/var/run/secrets/service.cce.pods/serviceaccount/cce-pod-identity-token",
+        );
+        let provider = super::pick_credential_provider()
+            .expect("provider must construct with Pod Identity env vars");
+        // Confirm by behavior: get_credentials will fail (no real endpoint),
+        // but the provider type is PodIdentity, not Static. We assert by
+        // attempting a get_credentials — a StaticEnvCredentials provider would
+        // instead error with "OBS_ACCESS_KEY_ID env var is required" because
+        // we did not set OBS_* vars. A PodIdentity provider will error during
+        // the token-file read or HTTP fetch. Either way, it is the Pod
+        // Identity path.
+        // We can't easily assert on trait-object type, so this is a smoke
+        // test: pick_credential_provider returned Ok, meaning PodIdentity
+        // was selected (since OBS_* is unset, the static branch would have
+        // returned Err).
+        drop(provider);
+    }
+
+    #[test]
+    fn pick_provider_chooses_static_when_pod_identity_unset() {
+        let _g = EnvGuard::new(&[
+            "HC_CONTAINER_CREDENTIALS_FULL_URI",
+            "HC_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+            "OBS_ACCESS_KEY_ID",
+            "OBS_SECRET_ACCESS_KEY",
+            "OBS_SECURITY_TOKEN",
+        ]);
+        std::env::set_var("OBS_ACCESS_KEY_ID", "AKID_EXAMPLE");
+        std::env::set_var("OBS_SECRET_ACCESS_KEY", "SK_EXAMPLE");
+
+        let provider = super::pick_credential_provider()
+            .expect("static provider must construct when OBS_* env vars are set and Pod Identity env vars are absent");
+        let creds = futures::executor::block_on(provider.get_credentials())
+            .expect("static provider returns credentials without I/O");
+        assert_eq!(creds.access_key_id, "AKID_EXAMPLE");
+        assert_eq!(creds.secret_access_key, "SK_EXAMPLE");
+    }
+
+    #[test]
+    fn pick_provider_errors_when_no_credential_source() {
+        let _g = EnvGuard::new(&[
+            "HC_CONTAINER_CREDENTIALS_FULL_URI",
+            "HC_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+            "OBS_ACCESS_KEY_ID",
+            "OBS_SECRET_ACCESS_KEY",
+            "OBS_SECURITY_TOKEN",
+        ]);
+        // Neither Pod Identity env vars nor OBS_* env vars are set.
+        let res = super::pick_credential_provider();
+        assert!(res.is_err(), "must error when no credential source is configured");
+    }
+
+    // ---------
+    // Compile-time check that ObsCredentials is Clone (required by the
+    // credential provider trait return type).
+    // ---------
+
+    #[test]
+    fn obs_credentials_is_clone() {
+        let c = ObsCredentials {
+            access_key_id: "a".into(),
+            secret_access_key: "b".into(),
+            security_token: Some("t".into()),
+        };
+        let _clone = c.clone();
+        let c2 = ObsCredentials {
+            access_key_id: "a".into(),
+            secret_access_key: "b".into(),
+            security_token: None,
+        };
+        let _clone2 = c2.clone();
     }
 }
