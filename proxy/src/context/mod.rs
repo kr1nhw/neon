@@ -222,6 +222,12 @@ impl RequestContext {
         this.project = Some(project_id);
     }
 
+    /// Return the current project id (`tenant_id` from the LakeBase perspective),
+    /// if it has been discovered yet (it is set during authentication).
+    pub(crate) fn get_project_id(&self) -> Option<ProjectIdInt> {
+        self.0.try_lock().expect("should not deadlock").project
+    }
+
     pub(crate) fn set_endpoint_id(&self, endpoint_id: EndpointId) {
         self.0
             .try_lock()

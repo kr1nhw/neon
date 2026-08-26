@@ -410,6 +410,42 @@ pub struct EndpointJwksResponse {
     pub jwks: Vec<JwksSettings>,
 }
 
+/// Request for triggering a key-refresh at the LakeBase key service (jobserver).
+///
+/// This is the "path B" refresh trigger: when a pg client connects to the proxy
+/// directly, the proxy asks the jobserver to re-issue the database encryption DEK
+/// once its freshness window (≈1h) has lapsed. The proxy only triggers the refresh;
+/// it never touches the DEK plaintext.
+///
+/// See `docs/zb/db-encryption-dose.md` §4.3 / §5.1 (interface row "R").
+#[derive(Debug, Serialize)]
+pub(crate) struct LakebaseKeysRefreshRequest {
+    /// LakeBase Database identifier (== lakebase_tenant_id).
+    pub(crate) db_id: String,
+    /// neon tenant id (`project_id` from the proxy perspective).
+    ///
+    /// Optional: the jobserver locates the database/keys by `db_id`; this value
+    /// is auxiliary (accounting / audit) and may be absent — the refresh must
+    /// still be triggered when it cannot be determined.
+    pub(crate) tenant_id: Option<String>,
+    /// Refresh source: `proxy` (path B, triggered by this proxy) or `sc` (path A).
+    pub(crate) trigger: &'static str,
+    /// Human-readable reason, e.g. "first access", "compute restarted", "key rotated".
+    pub(crate) reason: Option<&'static str>,
+}
+
+/// Response from the jobserver after processing a key-refresh trigger.
+///
+/// The jobserver may answer `ALREADY_FRESH` when the key version is still fresh
+/// (idempotent / debounced), in which case it does not re-hit the KMS.
+#[derive(Debug, Deserialize)]
+pub(crate) struct LakebaseKeysRefreshResponse {
+    /// Whether the refresh was applied by the jobserver.
+    pub(crate) applied: Option<bool>,
+    /// Current key version after the refresh.
+    pub(crate) key_version: Option<i64>,
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct JwksSettings {
     pub id: String,
@@ -548,6 +584,51 @@ mod tests {
             "project_id": "project",
         });
         serde_json::from_str::<GetEndpointAccessControl>(&json.to_string())?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn serialize_lakebase_keys_refresh_request() {
+        // Full request (with reason and tenant_id).
+        let req = super::LakebaseKeysRefreshRequest {
+            db_id: "db_1".into(),
+            tenant_id: Some("tenant_1".into()),
+            trigger: "proxy",
+            reason: Some("first access"),
+        };
+        let json = serde_json::to_value(&req).expect("serialize");
+        assert_eq!(json["db_id"], "db_1");
+        assert_eq!(json["tenant_id"], "tenant_1");
+        assert_eq!(json["trigger"], "proxy");
+        assert_eq!(json["reason"], "first access");
+
+        // Optional `tenant_id` / `reason` may be omitted.
+        let req = super::LakebaseKeysRefreshRequest {
+            db_id: "db_2".into(),
+            tenant_id: None,
+            trigger: "sc",
+            reason: None,
+        };
+        let json = serde_json::to_value(&req).expect("serialize");
+        assert_eq!(json["tenant_id"], serde_json::Value::Null);
+        assert_eq!(json["reason"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn parse_lakebase_keys_refresh_response() -> anyhow::Result<()> {
+        // Standard applied response.
+        let json = json!({
+            "applied": true,
+            "key_version": 1,
+        });
+        serde_json::from_str::<super::LakebaseKeysRefreshResponse>(&json.to_string())?;
+
+        // Idempotent / already-fresh response (fields may be absent).
+        serde_json::from_str::<super::LakebaseKeysRefreshResponse>("{}")?;
+        serde_json::from_str::<super::LakebaseKeysRefreshResponse>(
+            &json!({ "key_version": 2 }).to_string(),
+        )?;
 
         Ok(())
     }

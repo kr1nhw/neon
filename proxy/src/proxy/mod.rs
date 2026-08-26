@@ -28,6 +28,7 @@ use crate::cancellation::{CancelClosure, CancellationHandler};
 use crate::compute::{ComputeConnection, PostgresError, RustlsStream};
 use crate::config::ProxyConfig;
 use crate::context::RequestContext;
+use crate::control_plane::client::ControlPlaneClient;
 pub use crate::pglb::copy_bidirectional::{ErrorSource, copy_bidirectional_client_compute};
 use crate::pglb::{ClientMode, ClientRequestError};
 use crate::pqproto::{BeMessage, CancelKeyData, StartupMessageParams};
@@ -108,6 +109,45 @@ pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
         Ok(node) => node,
         Err(e) => Err(client.throw_error(e, Some(ctx)).await)?,
     };
+
+    // LakeBase DB-encryption key refresh trigger (path B).
+    //
+    // When enabled, a direct pg client connection to a LakeBase database
+    // fires a background `POST /internal/lakebase-keys/refresh` to the
+    // jobserver so it can re-issue the DEK once the freshness window (≈1h)
+    // has lapsed. The proxy only triggers the refresh; it never touches the
+    // DEK plaintext, and idempotency (`ALREADY_FRESH`) is handled by the
+    // jobserver. Best-effort only: a failed refresh must not affect the
+    // connection.
+    //
+    // This runs after `connect_to_compute_and_auth` so that the tenant id
+    // (`ctx.get_project_id()`) is guaranteed to be set regardless of whether
+    // the auth control-plane lookup was served from the cache or not. The
+    // tenant id is optional: the jobserver locates the database/keys by
+    // `db_id`, so a missing tenant id must not block the refresh trigger.
+    //
+    // `cplane` was moved into `backend` above, so destructure the inner
+    // `NeonControlPlaneClient` from `&backend` (which is still alive here).
+    if config.lakebase_key_refresh {
+        if let auth::Backend::ControlPlane(cp, _) = &backend {
+            if let ControlPlaneClient::ProxyV1(api) = &**cp {
+                if let Some(db_id) = params.get("database").map(ToString::to_string) {
+                    let client = api.clone();
+                    let tenant_id = ctx.get_project_id().map(ToString::to_string);
+                    let session_id = ctx.session_id();
+                    let trigger_reason = "direct connection";
+                    tokio::spawn(async move {
+                        if let Err(e) = client
+                            .refresh_lakebase_keys(db_id, tenant_id, trigger_reason, session_id)
+                            .await
+                        {
+                            tracing::warn!(error = ?e, "lakebase keys refresh failed");
+                        }
+                    });
+                }
+            }
+        }
+    }
 
     send_client_greeting(ctx, &config.greetings, client);
 

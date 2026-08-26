@@ -220,3 +220,21 @@ pub enum GetEndpointJwksError {
     #[error(transparent)]
     TaskJoin(#[from] tokio::task::JoinError),
 }
+
+/// Errors that may occur while triggering a LakeBase key refresh
+/// (`POST /internal/lakebase-keys/refresh`, see `docs/zb/db-encryption-dose.md` §5.1).
+///
+/// This error is consumed by a best-effort background refresh task: it is only
+/// logged (never surfaced to the client, never mapped to an `ErrorKind`), so it
+/// does not implement `UserFacingError`/`ReportableError`.
+#[derive(Debug, Error)]
+pub(crate) enum LakebaseKeysRefreshError {
+    #[error("failed to build refresh request: {0}")]
+    RequestBuild(#[source] reqwest::Error),
+
+    #[error("failed to execute refresh request: {0}")]
+    RequestExecute(#[source] reqwest_middleware::Error),
+
+    #[error("lakebase keys service responded with an error: {0}")]
+    ControlPlane(#[from] ControlPlaneError),
+}

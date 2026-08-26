@@ -298,6 +298,7 @@ fn build_config(args: &LocalProxyCliArgs) -> anyhow::Result<&'static ProxyConfig
             hostname_prefix: String::new(),
         },
         proxy_protocol_v2: config::ProxyProtocolV2::Rejected,
+        lakebase_key_refresh: false,
         handshake_timeout: Duration::from_secs(10),
         wake_compute_retry_config: RetryConfig::parse(RetryConfig::WAKE_COMPUTE_DEFAULT_VALUES)?,
         connect_compute_locks,
