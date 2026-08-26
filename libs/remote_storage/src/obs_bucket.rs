@@ -454,8 +454,20 @@ impl OBSBucket {
 
         // The Authorization header carries the signature derived from the secret
         // key; treat it as sensitive and keep it at DEBUG level only.
-        tracing::debug!("OBS authorization header constructed");
-        Ok(format!("AWS {}:{}", creds.access_key_id, signature_b64))
+        //
+        // Prefix selection (Huawei Cloud OBS specific):
+        //   * `AWS` — long-lived AK/SK credentials (no security token).
+        //   * `OBS` — temporary credentials (security token present, e.g. CCE
+        //     Pod Identity or STS). The OBS server returns 403
+        //     InvalidAccessKeyId when a temporary AK is sent with the `AWS`
+        //     prefix instead of `OBS`.
+        let prefix = if creds.security_token.is_some() {
+            "OBS"
+        } else {
+            "AWS"
+        };
+        tracing::debug!("OBS authorization header constructed (prefix={})", prefix);
+        Ok(format!("{} {}:{}", prefix, creds.access_key_id, signature_b64))
     }
 
     /// Build the canonicalized OBS headers string from optional security token and
