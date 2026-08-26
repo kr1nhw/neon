@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     DEFAULT_MAX_KEYS_PER_LIST_RESPONSE, DEFAULT_REMOTE_STORAGE_AZURE_CONCURRENCY_LIMIT,
-    DEFAULT_REMOTE_STORAGE_LOCALFS_CONCURRENCY_LIMIT, DEFAULT_REMOTE_STORAGE_S3_CONCURRENCY_LIMIT,
+    DEFAULT_REMOTE_STORAGE_LOCALFS_CONCURRENCY_LIMIT, DEFAULT_REMOTE_STORAGE_OBS_CONCURRENCY_LIMIT,
+    DEFAULT_REMOTE_STORAGE_S3_CONCURRENCY_LIMIT, MAX_KEYS_PER_DELETE_OBS,
 };
 
 /// External backup storage configuration, enough for creating a client for that storage.
@@ -42,6 +43,7 @@ impl RemoteStorageKind {
             RemoteStorageKind::AwsS3(config) => Some(&config.bucket_name),
             RemoteStorageKind::AzureContainer(config) => Some(&config.container_name),
             RemoteStorageKind::GCS(config) => Some(&config.bucket_name),
+            RemoteStorageKind::OBS(config) => Some(&config.bucket_name),
         }
     }
 }
@@ -54,6 +56,7 @@ impl RemoteStorageConfig {
             RemoteStorageKind::AwsS3(c) => c.concurrency_limit.into(),
             RemoteStorageKind::GCS(c) => c.concurrency_limit.into(),
             RemoteStorageKind::AzureContainer(c) => c.concurrency_limit.into(),
+            RemoteStorageKind::OBS(c) => c.concurrency_limit.into(),
         }
     }
 }
@@ -75,12 +78,29 @@ fn is_default_small_timeout(d: &Duration) -> bool {
 }
 
 /// A kind of a remote storage to connect to, with its connection configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+///
+/// Deserialization uses field-based dispatch (not enum variant order): each storage type
+/// has a unique discriminating field that determines which variant to deserialize.
+/// This avoids the ambiguity of `#[serde(untagged)]` where `S3Config` (with optional
+/// `endpoint` and no `deny_unknown_fields`) would match OBS input.
+///
+/// Discriminating fields:
+/// - `local_path` → `LocalFs`
+/// - `obs_endpoint` → `OBS`
+/// - `container_name` → `AzureContainer`
+/// - `bucket_name` + `bucket_region` → `AwsS3`
+/// - `bucket_name` (no `bucket_region`) → `GCS`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum RemoteStorageKind {
     /// Storage based on local file system.
     /// Specify a root folder to place all stored files into.
     LocalFs { local_path: Utf8PathBuf },
+
+    /// Huawei Cloud OBS based storage, storing all files in the OBS bucket
+    /// specified by the config.
+    OBS(ObsConfig),
+
     /// AWS S3 based storage, storing all files in the S3 bucket
     /// specified by the config
     AwsS3(S3Config),
@@ -92,6 +112,60 @@ pub enum RemoteStorageKind {
     GCS(GCSConfig),
 }
 
+impl<'de> Deserialize<'de> for RemoteStorageKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error as _;
+
+        // Deserialize to a generic value first so we can inspect fields and
+        // dispatch deterministically, without relying on enum variant order.
+        let value = serde_json::Value::deserialize(deserializer)?;
+
+        // Check for discriminating fields without keeping a borrow alive,
+        // so `value` can be moved into the chosen branch.
+        let has_local_path = value.get("local_path").is_some();
+        let has_obs_endpoint = value.get("obs_endpoint").is_some();
+        let has_container_name = value.get("container_name").is_some();
+        let has_bucket_name = value.get("bucket_name").is_some();
+        let has_bucket_region = value.get("bucket_region").is_some();
+
+        if has_local_path {
+            let local_path: Utf8PathBuf = serde_json::from_value(
+                value.get("local_path").cloned().unwrap_or_default(),
+            )
+            .map_err(|e| D::Error::custom(format!("invalid local_path: {e}")))?;
+            Ok(RemoteStorageKind::LocalFs { local_path })
+        } else if has_obs_endpoint {
+            let config: ObsConfig = serde_json::from_value(value)
+                .map_err(|e| D::Error::custom(format!("invalid OBS config: {e}")))?;
+            Ok(RemoteStorageKind::OBS(config))
+        } else if has_container_name {
+            let config: AzureConfig = serde_json::from_value(value)
+                .map_err(|e| D::Error::custom(format!("invalid Azure config: {e}")))?;
+            Ok(RemoteStorageKind::AzureContainer(config))
+        } else if has_bucket_name {
+            // Both S3 and GCS have bucket_name.
+            // S3 requires bucket_region; GCS does not have bucket_region.
+            if has_bucket_region {
+                let config: S3Config = serde_json::from_value(value)
+                    .map_err(|e| D::Error::custom(format!("invalid S3 config: {e}")))?;
+                Ok(RemoteStorageKind::AwsS3(config))
+            } else {
+                let config: GCSConfig = serde_json::from_value(value)
+                    .map_err(|e| D::Error::custom(format!("invalid GCS config: {e}")))?;
+                Ok(RemoteStorageKind::GCS(config))
+            }
+        } else {
+            Err(D::Error::custom(
+                "cannot determine remote storage type: missing discriminating field \
+                 (expected one of: local_path, obs_endpoint, container_name, bucket_name)",
+            ))
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "type")]
 /// Version of RemoteStorageKind which deserializes with type: LocalFs | AwsS3 | AzureContainer
@@ -100,6 +174,7 @@ pub enum TypedRemoteStorageKind {
     LocalFs { local_path: Utf8PathBuf },
     AwsS3(S3Config),
     AzureContainer(AzureConfig),
+    OBS(ObsConfig),
 }
 
 impl From<TypedRemoteStorageKind> for RemoteStorageKind {
@@ -110,6 +185,7 @@ impl From<TypedRemoteStorageKind> for RemoteStorageKind {
             }
             TypedRemoteStorageKind::AwsS3(v) => RemoteStorageKind::AwsS3(v),
             TypedRemoteStorageKind::AzureContainer(v) => RemoteStorageKind::AzureContainer(v),
+            TypedRemoteStorageKind::OBS(v) => RemoteStorageKind::OBS(v),
         }
     }
 }
@@ -203,6 +279,71 @@ impl Debug for GCSConfig {
                 "max_keys_per_list_response",
                 &self.max_keys_per_list_response,
             )
+            .finish()
+    }
+}
+
+/// Huawei Cloud OBS bucket coordinates and access credentials to manage the bucket contents (read and write).
+///
+/// Credentials (AK/SK) are NOT stored in this struct; they are read from environment variables
+/// `OBS_ACCESS_KEY_ID`, `OBS_SECRET_ACCESS_KEY`, and optionally `OBS_SECURITY_TOKEN` at runtime,
+/// following the same convention as S3 (AWS SDK chain) and GCS (GOOGLE_APPLICATION_CREDENTIALS).
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ObsConfig {
+    /// Name of the OBS bucket to connect to.
+    pub bucket_name: String,
+    /// OBS endpoint, e.g. "obs.cn-north-4.myhuaweicloud.com".
+    /// Required: OBS does not support region-to-endpoint derivation like AWS S3.
+    ///
+    /// Serialized as `obs_endpoint` in config to disambiguate from S3's optional `endpoint` field.
+    /// The custom `Deserialize` impl on `RemoteStorageKind` uses `obs_endpoint` as the
+    /// discriminating field to route to the `OBS` variant.
+    #[serde(rename = "obs_endpoint")]
+    pub endpoint: String,
+    /// The region where the bucket is located, e.g. "cn-north-4".
+    pub bucket_region: String,
+    /// A "subfolder" in the bucket, to use the same bucket separately by multiple remote storage users at once.
+    pub prefix_in_bucket: Option<String>,
+    /// OBS has various limits on its API calls, we need not to exceed those.
+    /// See [`DEFAULT_REMOTE_STORAGE_OBS_CONCURRENCY_LIMIT`] for more details.
+    #[serde(default = "default_remote_storage_obs_concurrency_limit")]
+    pub concurrency_limit: NonZeroUsize,
+    #[serde(default = "default_max_keys_per_list_response")]
+    pub max_keys_per_list_response: Option<i32>,
+    /// Maximum number of keys per batch delete request. OBS supports up to 1000.
+    #[serde(default = "default_obs_max_keys_per_delete")]
+    pub max_keys_per_delete: usize,
+    /// Maximum keys per single list request (page size). OBS default is 1000.
+    #[serde(default = "default_obs_list_max_keys")]
+    pub max_keys_per_list: i32,
+}
+
+fn default_remote_storage_obs_concurrency_limit() -> NonZeroUsize {
+    NonZeroUsize::new(DEFAULT_REMOTE_STORAGE_OBS_CONCURRENCY_LIMIT).unwrap()
+}
+
+fn default_obs_max_keys_per_delete() -> usize {
+    MAX_KEYS_PER_DELETE_OBS
+}
+
+fn default_obs_list_max_keys() -> i32 {
+    1000
+}
+
+impl Debug for ObsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObsConfig")
+            .field("bucket_name", &self.bucket_name)
+            .field("endpoint", &self.endpoint)
+            .field("bucket_region", &self.bucket_region)
+            .field("prefix_in_bucket", &self.prefix_in_bucket)
+            .field("concurrency_limit", &self.concurrency_limit)
+            .field(
+                "max_keys_per_list_response",
+                &self.max_keys_per_list_response,
+            )
+            .field("max_keys_per_delete", &self.max_keys_per_delete)
+            .field("max_keys_per_list", &self.max_keys_per_list)
             .finish()
     }
 }
@@ -442,6 +583,36 @@ timeout = '5s'";
                     /* END_HADRON */
                 }),
                 timeout: Duration::from_secs(7),
+                small_timeout: RemoteStorageConfig::DEFAULT_SMALL_TIMEOUT
+            }
+        );
+    }
+
+    #[test]
+    fn test_obs_parsing() {
+        let toml = "\
+    bucket_name = 'foo-bar'
+    obs_endpoint = 'obs.cn-north-4.myhuaweicloud.com'
+    bucket_region = 'cn-north-4'
+    prefix_in_bucket = 'pageserver/'
+    ";
+
+        let config = parse(toml).unwrap();
+
+        assert_eq!(
+            config,
+            RemoteStorageConfig {
+                storage: RemoteStorageKind::OBS(ObsConfig {
+                    bucket_name: "foo-bar".into(),
+                    endpoint: "obs.cn-north-4.myhuaweicloud.com".into(),
+                    bucket_region: "cn-north-4".into(),
+                    prefix_in_bucket: Some("pageserver/".into()),
+                    concurrency_limit: default_remote_storage_obs_concurrency_limit(),
+                    max_keys_per_list_response: DEFAULT_MAX_KEYS_PER_LIST_RESPONSE,
+                    max_keys_per_delete: MAX_KEYS_PER_DELETE_OBS,
+                    max_keys_per_list: 1000,
+                }),
+                timeout: Duration::from_secs(120),
                 small_timeout: RemoteStorageConfig::DEFAULT_SMALL_TIMEOUT
             }
         );
