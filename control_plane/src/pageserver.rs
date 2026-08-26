@@ -318,7 +318,13 @@ impl PageServerNode {
                 self.conf.id, datadir,
             )
         })?;
-        let args = vec!["-D", datadir_path_str];
+        // Test hook: allow injecting extra pageserver CLI args (e.g.
+        // "--key-service-url ...") via environment variable. Each
+        // whitespace-separated token becomes one argument.
+        let mut args: Vec<String> = vec!["-D".to_string(), datadir_path_str.to_string()];
+        if let Ok(extra) = std::env::var("NEON_PAGESERVER_EXTRA_ARGS") {
+            args.extend(extra.split_whitespace().map(|s| s.to_string()));
+        }
 
         background_process::start_process(
             "pageserver",

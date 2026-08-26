@@ -37,6 +37,7 @@ in this repository.
 # Uncategorized
 
 - [authentication.md](./authentication.md)
+- [configuration.md](./configuration.md) — encryption and key management configuration guide (secure defaults + fail-fast).
 - [multitenancy.md](./multitenancy.md) — how multitenancy is organized in the pageserver and Zenith CLI.
 - [settings.md](./settings.md)
 #FIXME: move these under sourcetree.md

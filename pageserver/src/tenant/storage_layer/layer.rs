@@ -1771,6 +1771,13 @@ impl DownloadedLayer {
                 "these are the same, just avoiding the upgrade"
             );
 
+            // 解析该 tenant 的 layer blob 加密实例（per-tenant PS-DK）。
+            // 未配置 key service（--key-service-url）时返回 None，层文件保持明文。
+            let crypto = owner
+                .conf
+                .layer_crypto_for(&owner.desc.tenant_shard_id.tenant_id)
+                .await?;
+
             let res = if owner.desc.is_delta {
                 let ctx = RequestContextBuilder::from(ctx)
                     .page_content_kind(crate::context::PageContentKind::DeltaLayerSummary)
@@ -1785,6 +1792,7 @@ impl DownloadedLayer {
                     &owner.path,
                     summary,
                     Some(owner.conf.max_vectored_read_bytes),
+                    crypto,
                     &ctx,
                 )
                 .await
@@ -1805,6 +1813,7 @@ impl DownloadedLayer {
                     lsn,
                     summary,
                     Some(owner.conf.max_vectored_read_bytes),
+                    crypto,
                     &ctx,
                 )
                 .await

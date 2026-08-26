@@ -20,6 +20,7 @@ use pageserver_api::config::{
 };
 use pageserver_api::models::ImageCompressionAlgorithm;
 use pageserver_api::shard::TenantShardId;
+use utils::id::TenantId;
 use pem::Pem;
 use postgres_backend::AuthType;
 use postgres_ffi::PgMajorVersion;
@@ -260,6 +261,19 @@ pub struct PageServerConf {
     /// Controls whether to collect all metrics on each scrape or to return potentially stale
     /// results.
     pub force_metric_collection_on_scrape: bool,
+
+    /// M6 key-service mode: layer blob encryption with a per-tenant PS-DK fetched
+    /// from the storage controller (no direct KMS access).
+    /// M6 key-service mode: plaintext DEKs are fetched from the storage
+    /// controller instead of the KMS.
+    pub key_service: Option<neon_kms::KeyServiceClient>,
+    /// Shared plaintext DEK cache used in key-service mode and by the M6
+    /// ingest channel.
+    pub key_cache: Arc<neon_kms::KeyCache>,
+    /// Background key-cache sweep interval (proactively releases TTL-expired
+    /// entries; `None` = no sweeper). Mirrors safekeeper's
+    /// `SafeKeeperConf::key_cache_sweep_interval`.
+    pub key_cache_sweep_interval: Option<Duration>,
 }
 
 /// Token for authentication to safekeepers
@@ -372,6 +386,9 @@ impl PageServerConf {
         id: NodeId,
         config_toml: pageserver_api::config::ConfigToml,
         workdir: &Utf8Path,
+        key_service: Option<neon_kms::KeyServiceClient>,
+        key_cache: Arc<neon_kms::KeyCache>,
+        key_cache_sweep_interval: Option<Duration>,
     ) -> anyhow::Result<Self> {
         let pageserver_api::config::ConfigToml {
             listen_pg_addr,
@@ -502,6 +519,9 @@ impl PageServerConf {
             basebackup_cache_config,
             image_layer_generation_large_timeline_threshold,
             force_metric_collection_on_scrape,
+            key_service,
+            key_cache,
+            key_cache_sweep_interval,
 
             // ------------------------------------------------------------
             // fields that require additional validation or custom handling
@@ -632,6 +652,63 @@ impl PageServerConf {
         Ok(conf)
     }
 
+    /// 解析 tenant 的 layer blob 加密实例（per-tenant PS-DK）。
+    ///
+    /// - 配置了 --key-service-url：首次调用时从 storage controller 取 DEK（缓存后无网络调用），
+    ///   所有新 layer blob 加密；读取时按同一实例解密。
+    /// - 未配置：返回 None，layer 保持明文（与旧格式兼容）。
+    pub async fn layer_crypto_for(
+        &self,
+        tenant_id: &TenantId,
+    ) -> anyhow::Result<Option<Arc<crate::encryption::layer::LayerCrypto>>> {
+        if let Some(ks) = &self.key_service {
+            let dk = self
+                .key_service_data_key(tenant_id, 1)
+                .await?;
+            let resolver = crate::encryption::layer::LayerKeyResolver::new(
+                ks.clone(),
+                self.key_cache.clone(),
+                tenant_id.as_arr(),
+            );
+            Ok(Some(Arc::new(
+                crate::encryption::layer::LayerCrypto::with_resolver(dk, Some(resolver)),
+            )))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Resolve a plaintext DEK in key-service mode: LRU cache first, then
+    /// fetch from the storage controller (never from the KMS).
+    async fn key_service_data_key(
+        &self,
+        tenant_id: &TenantId,
+        version: u32,
+    ) -> anyhow::Result<neon_encryption::key::DataKey> {
+        use neon_encryption::key::DataKey;
+        use neon_kms::KeyId;
+
+        let id = KeyId {
+            tenant_id: tenant_id.as_arr(),
+            version,
+        };
+        if let Some(k) = self.key_cache.get(&id) {
+            return Ok((*k).clone());
+        }
+
+        let ks = self
+            .key_service
+            .as_ref()
+            .context("key service not configured")?;
+        let key = ks.fetch_plain_key(&tenant_id.as_arr(), version).await?;
+        let k1: [u8; 32] = key.try_into().map_err(|v: Vec<u8>| {
+            anyhow::anyhow!("key service returned {} bytes, expected 32", v.len())
+        })?;
+        let dk = DataKey::new(k1, version);
+        self.key_cache.insert(id, dk.clone());
+        Ok(dk)
+    }
+
     #[cfg(test)]
     pub fn test_repo_dir(test_name: &str) -> Utf8PathBuf {
         let test_output_dir = std::env::var("TEST_OUTPUT").unwrap_or("../tmp_check".into());
@@ -664,7 +741,8 @@ impl PageServerConf {
         // Cf https://databricks.atlassian.net/browse/LKB-92?focusedCommentId=6722329
         config_toml.tenant_config.lsn_lease_length = Duration::from_secs(0);
 
-        PageServerConf::parse_and_validate(NodeId(0), config_toml, &repo_dir).unwrap()
+        PageServerConf::parse_and_validate(NodeId(0), config_toml, &repo_dir, None,
+                Arc::new(neon_kms::KeyCache::new(1024, None, std::time::Duration::ZERO)), None).unwrap()
     }
 }
 
@@ -729,6 +807,7 @@ mod tests {
     use camino::Utf8PathBuf;
     use pageserver_api::config::{DiskUsageEvictionTaskConfig, EvictionOrder};
     use rstest::rstest;
+    use std::sync::Arc;
     use utils::{id::NodeId, serde_percent::Percent};
 
     use super::PageServerConf;
@@ -744,7 +823,8 @@ mod tests {
         let config_toml = toml_edit::de::from_str::<pageserver_api::config::ConfigToml>(input)
             .expect("empty config is valid");
         let workdir = Utf8PathBuf::from("/nonexistent");
-        PageServerConf::parse_and_validate(NodeId(0), config_toml, &workdir)
+        PageServerConf::parse_and_validate(NodeId(0), config_toml, &workdir, None,
+                Arc::new(neon_kms::KeyCache::new(1024, None, std::time::Duration::ZERO)), None)
             .expect("parse_and_validate");
     }
 
@@ -765,7 +845,8 @@ mod tests {
         let config_toml = toml_edit::de::from_str::<pageserver_api::config::ConfigToml>(input)
             .expect("config has valid fields");
         let workdir = Utf8PathBuf::from("/nonexistent");
-        PageServerConf::parse_and_validate(NodeId(0), config_toml, &workdir)
+        PageServerConf::parse_and_validate(NodeId(0), config_toml, &workdir, None,
+                Arc::new(neon_kms::KeyCache::new(1024, None, std::time::Duration::ZERO)), None)
             .expect_err("parse_and_validate should fail for endpoint without scheme");
     }
 
@@ -789,7 +870,8 @@ mod tests {
         let config_toml = toml_edit::de::from_str::<pageserver_api::config::ConfigToml>(&input)
             .expect("config has valid fields");
         let workdir = Utf8PathBuf::from("/nonexistent");
-        let result = PageServerConf::parse_and_validate(NodeId(0), config_toml, &workdir);
+        let result = PageServerConf::parse_and_validate(NodeId(0), config_toml, &workdir, None,
+                Arc::new(neon_kms::KeyCache::new(1024, None, std::time::Duration::ZERO)), None);
         assert_eq!(result.is_ok(), is_valid);
     }
 
@@ -808,7 +890,8 @@ mod tests {
         let config_toml = toml_edit::de::from_str::<pageserver_api::config::ConfigToml>(input)
             .expect("posthogconfig is valid");
         let workdir = Utf8PathBuf::from("/nonexistent");
-        PageServerConf::parse_and_validate(NodeId(0), config_toml, &workdir)
+        PageServerConf::parse_and_validate(NodeId(0), config_toml, &workdir, None,
+                Arc::new(neon_kms::KeyCache::new(1024, None, std::time::Duration::ZERO)), None)
             .expect("parse_and_validate");
     }
 
@@ -825,7 +908,8 @@ mod tests {
         let config_toml = toml_edit::de::from_str::<pageserver_api::config::ConfigToml>(input)
             .expect("posthogconfig is valid");
         let workdir = Utf8PathBuf::from("/nonexistent");
-        PageServerConf::parse_and_validate(NodeId(0), config_toml, &workdir)
+        PageServerConf::parse_and_validate(NodeId(0), config_toml, &workdir, None,
+                Arc::new(neon_kms::KeyCache::new(1024, None, std::time::Duration::ZERO)), None)
             .expect("parse_and_validate");
     }
 
@@ -887,7 +971,9 @@ mod tests {
         let config_toml = toml_edit::de::from_str::<pageserver_api::config::ConfigToml>(input)
             .expect("disk_usage_based_eviction is valid");
         let workdir = Utf8PathBuf::from("/nonexistent");
-        let config = PageServerConf::parse_and_validate(NodeId(0), config_toml, &workdir).unwrap();
+        let config =
+            PageServerConf::parse_and_validate(NodeId(0), config_toml, &workdir, None,
+                Arc::new(neon_kms::KeyCache::new(1024, None, std::time::Duration::ZERO)), None).unwrap();
         let disk_usage_based_eviction = config.disk_usage_based_eviction;
         assert_eq!(
             expected_disk_usage_based_eviction,

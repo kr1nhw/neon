@@ -137,7 +137,14 @@ fn check_end_of_wal(
             .join(format!("{}.partial", last_segment.to_str().unwrap())),
     )
     .unwrap();
-    let wal_end = find_end_of_wal(&cfg.wal_dir(), WAL_SEGMENT_SIZE, start_lsn).unwrap();
+    let wal_end = futures::executor::block_on(find_end_of_wal(
+        &cfg.wal_dir(),
+        WAL_SEGMENT_SIZE,
+        start_lsn,
+        None,
+        None,
+    ))
+    .unwrap();
     info!(
         "find_end_of_wal returned wal_end={} with partial WAL segment",
         wal_end

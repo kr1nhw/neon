@@ -106,6 +106,38 @@ diesel::table! {
 }
 
 diesel::table! {
+    lakebase_keys (lakebase_tenant_id, key_version) {
+        lakebase_tenant_id -> Text,
+        key_version -> Int4,
+        key_id -> Text,
+        enc_key -> Bytea,
+        plain_key -> Bytea,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    tenant_key_mapping (neon_tenant_id) {
+        neon_tenant_id -> Bytea,
+        lakebase_tenant_id -> Text,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    key_access_audit (id) {
+        id -> Int8,
+        lakebase_tenant_id -> Text,
+        neon_tenant_id -> Nullable<Bytea>,
+        requester -> Text,
+        action -> Text,
+        key_version -> Nullable<Int4>,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::PgLsn;
 
@@ -126,10 +158,13 @@ diesel::allow_tables_to_appear_in_same_query!(
     controllers,
     hadron_safekeepers,
     hadron_timeline_safekeepers,
+    key_access_audit,
+    lakebase_keys,
     metadata_health,
     nodes,
     safekeeper_timeline_pending_ops,
     safekeepers,
+    tenant_key_mapping,
     tenant_shards,
     timeline_imports,
     timelines,

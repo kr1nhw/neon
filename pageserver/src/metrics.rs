@@ -40,6 +40,32 @@ use crate::tenant::storage_layer::{InMemoryLayer, PersistentLayerDesc};
 use crate::tenant::tasks::BackgroundLoopKind;
 use crate::tenant::throttle::ThrottleResult;
 
+/// Fine-grained per-stage timing for layer blob write/read hot paths
+/// (compress/encrypt/io/decompress/decrypt). Buckets go down to microseconds so
+/// CPU-bound crypto stages are visible next to disk IO.
+pub static BLOB_OP_STAGE_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
+    register_histogram_vec!(
+        "pageserver_blob_op_stage_seconds",
+        "Seconds spent in layer blob write/read stages per blob",
+        &["operation"],
+        vec![
+            1e-6, 2e-6, 5e-6, 1e-5, 2e-5, 5e-5, 1e-4, 2e-4, 5e-4, 1e-3, 2e-3, 5e-3, 1e-2,
+            5e-2, 1e-1, 5e-1, 1.0, 5.0,
+        ]
+    )
+    .expect("Failed to register pageserver_blob_op_stage_seconds histogram vec")
+});
+
+/// Layer blob 解密失败计数（KMS/密钥错误、格式损坏等；告警规则见
+/// ops-monitoring.md §7.1 `CryptoDecryptErrors`）。
+pub static BLOB_DECRYPT_ERRORS: Lazy<IntCounter> = Lazy::new(|| {
+    register_int_counter!(
+        "pageserver_blob_decrypt_errors_total",
+        "Total number of layer blob decryption failures"
+    )
+    .expect("Failed to register pageserver_blob_decrypt_errors_total counter")
+});
+
 /// Prometheus histogram buckets (in seconds) for operations in the critical
 /// path. In other words, operations that directly affect that latency of user
 /// queries.

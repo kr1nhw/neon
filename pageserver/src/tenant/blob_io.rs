@@ -15,17 +15,26 @@
 //! len >= 128: 1CCCXXXX XXXXXXXX XXXXXXXX XXXXXXXX
 //!
 use std::cmp::min;
+use std::time::Instant;
 
 use anyhow::Context;
 use async_compression::Level;
 use bytes::{BufMut, BytesMut};
 use pageserver_api::models::ImageCompressionAlgorithm;
+use pageserver_api::key::Key;
 use tokio::io::AsyncWriteExt;
 use tokio_epoll_uring::IoBuf;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
+use utils::lsn::Lsn;
 
 use crate::context::RequestContext;
+use crate::encryption::constants::{
+    ALGORITHM_AES_256_GCM_SIV, GCM_SIV_TAG_LEN, KEY_DESCRIPTOR_LEN,
+};
+use crate::encryption::key_descriptor::KeyDescriptor;
+use crate::encryption::layer::LayerCrypto;
+use crate::metrics::{BLOB_DECRYPT_ERRORS, BLOB_OP_STAGE_SECONDS};
 use crate::page_cache::PAGE_SZ;
 use crate::tenant::block_io::BlockCursor;
 use crate::virtual_file::IoBufferMut;
@@ -119,9 +128,10 @@ impl BlockCursor<'_> {
         &self,
         offset: u64,
         ctx: &RequestContext,
+        enc: Option<BlobEncryptionCtx<'_>>,
     ) -> Result<Vec<u8>, std::io::Error> {
         let mut buf = Vec::new();
-        self.read_blob_into_buf(offset, &mut buf, ctx).await?;
+        self.read_blob_into_buf(offset, &mut buf, ctx, enc).await?;
         Ok(buf)
     }
     /// Read blob into the given buffer. Any previous contents in the buffer
@@ -131,6 +141,7 @@ impl BlockCursor<'_> {
         offset: u64,
         dstbuf: &mut Vec<u8>,
         ctx: &RequestContext,
+        enc: Option<BlobEncryptionCtx<'_>>,
     ) -> Result<(), std::io::Error> {
         let mut blknum = (offset / PAGE_SZ as u64) as u32;
         let mut off = (offset % PAGE_SZ as u64) as usize;
@@ -191,6 +202,7 @@ impl BlockCursor<'_> {
         buf_to_write.reserve(len);
 
         // Read the payload
+        let t_read = Instant::now();
         let mut remain = len;
         while remain > 0 {
             let mut page_remain = PAGE_SZ - off;
@@ -206,12 +218,24 @@ impl BlockCursor<'_> {
             remain -= this_blk_len;
             off += this_blk_len;
         }
+        BLOB_OP_STAGE_SECONDS
+            .with_label_values(&["read.io"])
+            .observe(t_read.elapsed().as_secs_f64());
+
+        // 加密 blob：解密插在"取出 data 区"与"解压缩"之间。
+        if let Some(enc) = enc {
+            decrypt_blob_payload(enc.crypto, enc.key, enc.lsn, buf_to_write).await?;
+        }
 
         if let Some(dstbuf) = compression {
             if compression_bits == BYTE_ZSTD {
+                let t_decompress = Instant::now();
                 let mut decoder = async_compression::tokio::write::ZstdDecoder::new(dstbuf);
                 decoder.write_all(buf_to_write).await?;
                 decoder.flush().await?;
+                BLOB_OP_STAGE_SECONDS
+                    .with_label_values(&["read.decompress"])
+                    .observe(t_decompress.elapsed().as_secs_f64());
             } else {
                 unreachable!("already checked above")
             }
@@ -230,6 +254,129 @@ pub(crate) const MAX_SUPPORTED_BLOB_LEN: usize = 0x0fff_ffff;
 
 pub(super) const BYTE_UNCOMPRESSED: u8 = 0x80;
 pub(super) const BYTE_ZSTD: u8 = BYTE_UNCOMPRESSED | 0x10;
+
+/// 加密 blob payload 的前缀：`[KeyDescriptor 4B][orig_len u32 BE 4B]`。
+pub const ENCRYPTED_BLOB_PREFIX_LEN: usize = KEY_DESCRIPTOR_LEN + 4;
+
+/// 单个 blob 写/读的加密上下文（tweak 按 `(key, lsn)` 派生）。
+#[derive(Clone, Copy)]
+pub struct BlobEncryptionCtx<'a> {
+    pub crypto: &'a LayerCrypto,
+    pub key: Key,
+    pub lsn: Lsn,
+}
+
+/// 加密并写入 `out`：`[KeyDescriptor 4B][orig_len u32 BE 4B][GCM-SIV 密文][tag 16B]`。
+pub fn encrypt_blob_payload(
+    crypto: &LayerCrypto,
+    key: Key,
+    lsn: Lsn,
+    data: &[u8],
+    out: &mut Vec<u8>,
+) {
+    let t = Instant::now();
+    let ct = crypto.encrypt(&key, lsn, data);
+    out.clear();
+    out.reserve(ENCRYPTED_BLOB_PREFIX_LEN + ct.len());
+    out.extend_from_slice(
+        &KeyDescriptor::encode(ALGORITHM_AES_256_GCM_SIV, crypto.key_version()).to_bytes(),
+    );
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(&ct);
+    BLOB_OP_STAGE_SECONDS
+        .with_label_values(&["blob.encrypt"])
+        .observe(t.elapsed().as_secs_f64());
+}
+
+/// 就地解密 blob payload：剥离 `[KeyDescriptor][orig_len]` 前缀，GCM-SIV 认证解密后截断到原始长度。
+/// 未加密 blob（`ALGORITHM_UNENCRYPTED`）直接透传。
+/// M4：按 descriptor 的密钥版本解析对应 DK（支持轮换后的混合版本读取）。
+pub async fn decrypt_blob_payload(
+    crypto: &LayerCrypto,
+    key: Key,
+    lsn: Lsn,
+    payload: &mut Vec<u8>,
+) -> Result<(), std::io::Error> {
+    let result = decrypt_blob_payload_inner(crypto, key, lsn, payload).await;
+    if result.is_err() {
+        BLOB_DECRYPT_ERRORS.inc();
+        tracing::warn!(
+            event = "blob.decrypt_error",
+            component = "crypto",
+            key = %key,
+            lsn = %lsn,
+            "layer blob decryption failed"
+        );
+    }
+    result
+}
+
+async fn decrypt_blob_payload_inner(
+    crypto: &LayerCrypto,
+    key: Key,
+    lsn: Lsn,
+    payload: &mut Vec<u8>,
+) -> Result<(), std::io::Error> {
+    let t = Instant::now();
+    if payload.len() < ENCRYPTED_BLOB_PREFIX_LEN {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "encrypted blob payload too short",
+        ));
+    }
+    let desc = KeyDescriptor::from_bytes(&payload[..KEY_DESCRIPTOR_LEN]);
+    if desc.is_unencrypted() {
+        // 旧格式/未加密 blob：透传
+        return Ok(());
+    }
+    let is_gcm_siv = desc.is_aes_256_gcm_siv();
+    if !is_gcm_siv {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "unsupported blob encryption algorithm {} (legacy AES-256-XTS no longer supported)",
+                desc.algorithm()
+            ),
+        ));
+    }
+    let orig_len =
+        u32::from_be_bytes(payload[KEY_DESCRIPTOR_LEN..ENCRYPTED_BLOB_PREFIX_LEN].try_into().unwrap())
+            as usize;
+    // 版本化：descriptor 版本 != 当前版本时，经 resolver 取对应版本 DK。
+    let effective = if desc.key_version() != crypto.key_version() {
+        crypto
+            .cipher_for_version(desc.key_version())
+            .await
+            .map_err(std::io::Error::other)?
+    } else {
+        crypto.clone()
+    };
+    let ct = payload[ENCRYPTED_BLOB_PREFIX_LEN..].to_vec();
+    if is_gcm_siv {
+        if ct.len() < GCM_SIV_TAG_LEN {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("encrypted blob payload too short: {} bytes", ct.len()),
+            ));
+        }
+        let plaintext = effective.decrypt(&key, lsn, &ct)?;
+        if orig_len > plaintext.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "encrypted blob orig_len {orig_len} exceeds plaintext {}",
+                    plaintext.len()
+                ),
+            ));
+        }
+        payload.clear();
+        payload.extend_from_slice(&plaintext[..orig_len]);
+    }
+    BLOB_OP_STAGE_SECONDS
+        .with_label_values(&["blob.decrypt"])
+        .observe(t.elapsed().as_secs_f64());
+    Ok(())
+}
 
 /// A wrapper of `VirtualFile` that allows users to write blobs.
 pub struct BlobWriter<W> {
@@ -300,7 +447,7 @@ where
         ctx: &RequestContext,
     ) -> (FullSlice<Buf>, Result<u64, WriteBlobError>) {
         let (buf, res) = self
-            .write_blob_maybe_compressed(srcbuf, ctx, ImageCompressionAlgorithm::Disabled)
+            .write_blob_maybe_compressed(srcbuf, ctx, ImageCompressionAlgorithm::Disabled, None)
             .await;
         (buf, res.map(|(off, _compression_info)| off))
     }
@@ -312,6 +459,7 @@ where
         srcbuf: FullSlice<Buf>,
         ctx: &RequestContext,
         algorithm: ImageCompressionAlgorithm,
+        enc: Option<BlobEncryptionCtx<'_>>,
     ) -> (
         FullSlice<Buf>,
         Result<(u64, CompressionInfo), WriteBlobError>,
@@ -323,76 +471,105 @@ where
         };
 
         let len = srcbuf.len();
+        if len > MAX_SUPPORTED_BLOB_LEN {
+            return (
+                srcbuf,
+                Err(WriteBlobError::Other(anyhow::anyhow!(
+                    "blob too large ({len} bytes)"
+                ))),
+            );
+        }
 
         let mut io_buf = self.io_buf.take().expect("we always put it back below");
         io_buf.clear();
         let mut compressed_buf = None;
-        let ((io_buf_slice, hdr_res), srcbuf) = async {
-            if len < 128 {
-                // Short blob. Write a 1-byte length header
-                io_buf.put_u8(len as u8);
-                let (slice, res) = self.write_all(io_buf.slice_len(), ctx).await;
-                let res = res.map_err(WriteBlobError::Flush);
-                ((slice, res), srcbuf)
-            } else {
-                // Write a 4-byte length header
-                if len > MAX_SUPPORTED_BLOB_LEN {
-                    return (
-                        (
-                            io_buf.slice_len(),
-                            Err(WriteBlobError::Other(anyhow::anyhow!(
-                                "blob too large ({len} bytes)"
-                            ))),
-                        ),
-                        srcbuf,
-                    );
-                }
-                let (high_bit_mask, len_written, srcbuf) = match algorithm {
-                    ImageCompressionAlgorithm::Zstd { level } => {
-                        let mut encoder = if let Some(level) = level {
-                            async_compression::tokio::write::ZstdEncoder::with_quality(
-                                Vec::new(),
-                                Level::Precise(level.into()),
-                            )
-                        } else {
-                            async_compression::tokio::write::ZstdEncoder::new(Vec::new())
-                        };
-                        encoder.write_all(&srcbuf[..]).await.unwrap();
-                        encoder.shutdown().await.unwrap();
-                        let compressed = encoder.into_inner();
-                        compression_info.compressed_size = Some(compressed.len());
-                        if compressed.len() < len {
-                            compression_info.written_compressed = true;
-                            let compressed_len = compressed.len();
-                            compressed_buf = Some(compressed);
-                            (BYTE_ZSTD, compressed_len, srcbuf)
-                        } else {
-                            (BYTE_UNCOMPRESSED, len, srcbuf)
-                        }
+
+        // 1. 决定 payload：仅长 blob 考虑压缩（保持原有语义），随后可选加密。
+        let t_compress = Instant::now();
+        let (high_bit_mask, payload_len) = if len >= 128 {
+            match algorithm {
+                ImageCompressionAlgorithm::Zstd { level } => {
+                    let mut encoder = if let Some(level) = level {
+                        async_compression::tokio::write::ZstdEncoder::with_quality(
+                            Vec::new(),
+                            Level::Precise(level.into()),
+                        )
+                    } else {
+                        async_compression::tokio::write::ZstdEncoder::new(Vec::new())
+                    };
+                    encoder.write_all(&srcbuf[..]).await.unwrap();
+                    encoder.shutdown().await.unwrap();
+                    let compressed = encoder.into_inner();
+                    compression_info.compressed_size = Some(compressed.len());
+                    if compressed.len() < len {
+                        compression_info.written_compressed = true;
+                        let compressed_len = compressed.len();
+                        compressed_buf = Some(compressed);
+                        (BYTE_ZSTD, compressed_len)
+                    } else {
+                        (BYTE_UNCOMPRESSED, len)
                     }
-                    ImageCompressionAlgorithm::Disabled => (BYTE_UNCOMPRESSED, len, srcbuf),
-                };
-                let mut len_buf = (len_written as u32).to_be_bytes();
-                assert_eq!(len_buf[0] & 0xf0, 0);
-                len_buf[0] |= high_bit_mask;
-                io_buf.extend_from_slice(&len_buf[..]);
-                let (slice, res) = self.write_all(io_buf.slice_len(), ctx).await;
-                let res = res.map_err(WriteBlobError::Flush);
-                ((slice, res), srcbuf)
+                }
+                ImageCompressionAlgorithm::Disabled => (BYTE_UNCOMPRESSED, len),
             }
+        } else {
+            (BYTE_UNCOMPRESSED, len)
+        };
+        if len >= 128 {
+            BLOB_OP_STAGE_SECONDS
+                .with_label_values(&["write.compress"])
+                .observe(t_compress.elapsed().as_secs_f64());
         }
-        .await;
+
+        // 2. 加密（如有）：payload = [KeyDescriptor 4B][orig_len u32 BE 4B][GCM-SIV 密文][tag 16B]。
+        let mut encrypted_buf: Vec<u8> = Vec::new();
+        let mut encrypted = false;
+        if let Some(enc) = enc {
+            let payload: &[u8] = match &compressed_buf {
+                Some(c) => c,
+                None => &srcbuf[..],
+            };
+            encrypt_blob_payload(enc.crypto, enc.key, enc.lsn, payload, &mut encrypted_buf);
+            encrypted = true;
+        }
+        let total_len = if encrypted {
+            encrypted_buf.len()
+        } else {
+            payload_len
+        };
+
+        // 3. 写长度头。
+        // 头格式由"原始长度是否 >= 128"决定（与旧行为一致）：
+        // - len >= 128：始终用 4B 头，以便携带压缩标志（即使压缩后/加密后总长 < 128）；
+        // - len <  128：不参与压缩，仅在最终长度 < 128 时用 1B 头。
+        if len < 128 && total_len < 128 {
+            io_buf.put_u8(total_len as u8);
+        } else {
+            let mut len_buf = (total_len as u32).to_be_bytes();
+            assert_eq!(len_buf[0] & 0xf0, 0);
+            len_buf[0] |= high_bit_mask;
+            io_buf.extend_from_slice(&len_buf[..]);
+        }
+        let t_write = Instant::now();
+        let (io_buf_slice, hdr_res) = self.write_all(io_buf.slice_len(), ctx).await;
         self.io_buf = Some(io_buf_slice.into_raw_slice().into_inner());
-        match hdr_res {
-            Ok(_) => (),
-            Err(e) => return (srcbuf, Err(e)),
+        if let Err(e) = hdr_res {
+            return (srcbuf, Err(WriteBlobError::Flush(e)));
         }
-        let (srcbuf, res) = if let Some(compressed_buf) = compressed_buf {
+
+        // 4. 写 payload。
+        let (srcbuf, res) = if encrypted {
+            let (_buf, res) = self.write_all(encrypted_buf.slice_len(), ctx).await;
+            (srcbuf, res)
+        } else if let Some(compressed_buf) = compressed_buf {
             let (_buf, res) = self.write_all(compressed_buf.slice_len(), ctx).await;
             (srcbuf, res)
         } else {
             self.write_all(srcbuf, ctx).await
         };
+        BLOB_OP_STAGE_SECONDS
+            .with_label_values(&["write.io"])
+            .observe(t_write.elapsed().as_secs_f64());
         let res = res.map_err(WriteBlobError::Flush);
         (srcbuf, res.map(|_| (offset, compression_info)))
     }
@@ -443,6 +620,8 @@ where
 pub(crate) mod tests {
     use camino::Utf8PathBuf;
     use camino_tempfile::Utf8TempDir;
+    use neon_encryption::key::{DataKey, DEK_VERSION};
+    use pageserver_api::key::KEY_SIZE;
     use rand::{Rng, SeedableRng};
     use tracing::info_span;
 
@@ -491,6 +670,7 @@ pub(crate) mod tests {
                             blob.clone().slice_len(),
                             ctx,
                             ImageCompressionAlgorithm::Zstd { level: Some(1) },
+                            None,
                         )
                         .await;
                     (res.0, res.1.map(|(off, _)| off))
@@ -511,6 +691,118 @@ pub(crate) mod tests {
         Ok((temp_dir, pathbuf, offsets))
     }
 
+    fn test_crypto() -> LayerCrypto {
+        let mut k1 = [0u8; 32];
+        for i in 0..32 {
+            k1[i] = (i as u8).wrapping_add(0x22);
+        }
+        LayerCrypto::new(DataKey::new(k1, DEK_VERSION))
+    }
+
+    fn test_key(idx: usize) -> Key {
+        Key::from_slice(&[idx as u8; KEY_SIZE])
+    }
+
+    /// 与 `write_maybe_compressed` 相同，但每个 blob 落盘前加密（tweak=(key, lsn)）。
+    async fn write_encrypted(
+        blobs: &[Vec<u8>],
+        compression: bool,
+        crypto: &LayerCrypto,
+        ctx: &RequestContext,
+    ) -> anyhow::Result<(Utf8TempDir, Utf8PathBuf, Vec<u64>)> {
+        let temp_dir = camino_tempfile::tempdir()?;
+        let pathbuf = temp_dir.path().join("layer-encrypted");
+        let gate = utils::sync::gate::Gate::default();
+        let cancel = CancellationToken::new();
+        {
+            let file = TempVirtualFile::new(
+                VirtualFile::open_with_options_v2(
+                    pathbuf.as_path(),
+                    virtual_file::OpenOptions::new()
+                        .create_new(true)
+                        .write(true),
+                    ctx,
+                )
+                .await?,
+                gate.enter()?,
+            );
+            let mut wtr =
+                BlobWriter::new(file, 0, &gate, cancel.clone(), ctx, info_span!("test")).unwrap();
+            let mut offsets = Vec::new();
+            for (idx, blob) in blobs.iter().enumerate() {
+                let enc = Some(BlobEncryptionCtx {
+                    crypto,
+                    key: test_key(idx),
+                    lsn: Lsn(0x1000 + idx as u64),
+                });
+                let (_, res) = if compression {
+                    let res = wtr
+                        .write_blob_maybe_compressed(
+                            blob.clone().slice_len(),
+                            ctx,
+                            ImageCompressionAlgorithm::Zstd { level: Some(1) },
+                            enc,
+                        )
+                        .await;
+                    (res.0, res.1.map(|(off, _)| off))
+                } else {
+                    let res = wtr
+                        .write_blob_maybe_compressed(
+                            blob.clone().slice_len(),
+                            ctx,
+                            ImageCompressionAlgorithm::Disabled,
+                            enc,
+                        )
+                        .await;
+                    (res.0, res.1.map(|(off, _)| off))
+                };
+                offsets.push(res?);
+            }
+            let file = wtr
+                .shutdown(
+                    BufferedWriterShutdownMode::ZeroPadToNextMultiple(PAGE_SZ),
+                    ctx,
+                )
+                .await?;
+            file.disarm_into_inner();
+            Ok((temp_dir, pathbuf, offsets))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_roundtrip_encrypted() -> anyhow::Result<()> {
+        let ctx =
+            RequestContext::new(TaskKind::UnitTest, DownloadBehavior::Error).with_scope_unit_test();
+        let crypto = test_crypto();
+        let blobs: Vec<Vec<u8>> = vec![
+            vec![1u8, 2, 3],       // 任意长度（GCM-SIV 无 16B 对齐限制）
+            (0..100u8).collect(),  // 非 16 倍数
+            (0..8192usize).map(|i| (i % 256) as u8).collect(), // 整页
+        ];
+
+        for compression in [false, true] {
+            let (_temp_dir, pathbuf, offsets) =
+                write_encrypted(&blobs, compression, &crypto, &ctx).await?;
+            let file = VirtualFile::open_v2(pathbuf, &ctx).await?;
+            let rdr = BlockReaderRef::VirtualFile(&file);
+            let rdr = BlockCursor::new_with_compression(rdr, compression);
+            for (idx, (blob, offset)) in blobs.iter().zip(offsets.iter()).enumerate() {
+                let enc = Some(BlobEncryptionCtx {
+                    crypto: &crypto,
+                    key: test_key(idx),
+                    lsn: Lsn(0x1000 + idx as u64),
+                });
+                let blob_read = rdr.read_blob(*offset, &ctx, enc).await?;
+                assert_eq!(
+                    blob,
+                    &blob_read,
+                    "roundtrip mismatch idx={idx} compression={compression}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     async fn round_trip_test_compressed(
         blobs: &[Vec<u8>],
         compression: bool,
@@ -525,7 +817,7 @@ pub(crate) mod tests {
         let rdr = BlockReaderRef::VirtualFile(&file);
         let rdr = BlockCursor::new_with_compression(rdr, compression);
         for (idx, (blob, offset)) in blobs.iter().zip(offsets.iter()).enumerate() {
-            let blob_read = rdr.read_blob(*offset, &ctx).await?;
+            let blob_read = rdr.read_blob(*offset, &ctx, None).await?;
             assert_eq!(
                 blob, &blob_read,
                 "mismatch for idx={idx} at offset={offset}"
@@ -609,5 +901,17 @@ pub(crate) mod tests {
         ];
         round_trip_test(blobs).await?;
         Ok(())
+    }
+
+    /// 回归：解密失败必须计数（`pageserver_blob_decrypt_errors_total`）。
+    #[tokio::test]
+    async fn decrypt_error_increments_counter() {
+        let crypto = LayerCrypto::new(DataKey::new([9; 32], DEK_VERSION));
+        let before = BLOB_DECRYPT_ERRORS.get();
+        // 长度小于 ENCRYPTED_BLOB_PREFIX_LEN → "too short" 失败路径。
+        let mut payload = vec![0u8; 4];
+        let res = decrypt_blob_payload(&crypto, Key::from_i128(123), Lsn(0), &mut payload).await;
+        assert!(res.is_err(), "short payload must fail decryption");
+        assert_eq!(BLOB_DECRYPT_ERRORS.get(), before + 1);
     }
 }

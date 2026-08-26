@@ -11,6 +11,8 @@ use std::cmp::{max, min};
 use std::future::Future;
 use std::io::{ErrorKind, SeekFrom};
 use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -22,7 +24,6 @@ use postgres_ffi::{PG_TLI, XLogFileName, XLogSegNo, dispatch_pgversion};
 use postgres_versioninfo::{PgMajorVersion, PgVersionId};
 use pq_proto::SystemId;
 use remote_storage::RemotePath;
-use std::sync::Arc;
 use tokio::fs::{self, File, OpenOptions, remove_file};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tracing::*;
@@ -31,11 +32,75 @@ use utils::id::TenantTimelineId;
 use utils::lsn::Lsn;
 
 use crate::metrics::{
-    REMOVED_WAL_SEGMENTS, WAL_DISK_IO_ERRORS, WAL_STORAGE_OPERATION_SECONDS, WalStorageMetrics,
-    time_io_closure,
+    REMOVED_WAL_SEGMENTS, WAL_DECRYPT_ERRORS, WAL_DISK_IO_ERRORS, WAL_OP_STAGE_SECONDS,
+    WAL_STORAGE_OPERATION_SECONDS,
+    WalStorageMetrics, time_io_closure,
+};
+use crate::encryption::{
+    SegmentEncryption, WAL_SEGMENT_PREFIX_LEN, detect_segment_encryption, encode_segment_prefix,
 };
 use crate::state::TimelinePersistentState;
 use crate::wal_backup::{WalBackup, read_object, remote_timeline_path};
+
+/// 按密钥版本异步解析 WAL crypto（M4：轮换后读取旧版本 segment 用）。
+pub type CryptoResolver = Arc<
+    dyn Fn(u32) -> Pin<
+            Box<
+                dyn Future<Output = anyhow::Result<Option<Arc<dyn crate::encryption::WalCrypto>>>>
+                    + Send
+                    + 'static,
+            >,
+        > + Send
+        + Sync,
+>;
+
+/// 供 `find_end_of_wal` 使用的按版本异步解密器解析器。
+type VersionDecryptorResolver = Box<
+    dyn Fn(
+            u32,
+        ) -> Pin<
+            Box<
+                dyn Future<
+                        Output = anyhow::Result<
+                            Option<Arc<dyn postgres_ffi::WalDecryptor>>,
+                        >,
+                    > + Send
+                    + 'static,
+            >,
+        > + Send
+        + Sync,
+>;
+
+/// 由 `SafeKeeperConf` + tenant/timeline 构造版本解析器。
+pub fn make_crypto_resolver(
+    conf: Arc<crate::SafeKeeperConf>,
+    ttid: utils::id::TenantTimelineId,
+) -> CryptoResolver {
+    Arc::new(move |version: u32| {
+        let conf = conf.clone();
+        let ttid = ttid;
+        Box::pin(async move { conf.crypto_for_version(&ttid, version).await })
+    })
+}
+
+/// 供 `find_end_of_wal` 使用的每 segment 信息检测：返回 `(prefix_len, key_version)`。
+fn segment_info_for(head: &[u8]) -> (usize, u32) {
+    match detect_segment_encryption(head) {
+        SegmentEncryption::Plaintext => (0, 1),
+        SegmentEncryption::Encrypted { version, prefix_len } => (prefix_len, version),
+    }
+}
+
+/// 读取 segment 文件头并检测加密形态，返回 `(prefix_len, key_version)`。
+async fn detect_segment_head(file: &mut File) -> Result<(usize, u32)> {
+    let mut head = [0u8; 8];
+    file.seek(SeekFrom::Start(0)).await?;
+    let n = file.read(&mut head).await?;
+    Ok(match detect_segment_encryption(&head[..n]) {
+        SegmentEncryption::Plaintext => (0, 1),
+        SegmentEncryption::Encrypted { version, prefix_len } => (prefix_len, version),
+    })
+}
 
 pub trait Storage {
     // Last written LSN.
@@ -160,16 +225,27 @@ pub struct PhysicalStorage {
     ///
     /// [`write_lsn`]: Self::write_lsn
     pending_wal_truncation: bool,
+
+    /// WAL encryption crypto instance. None = no encryption (backward compatible).
+    crypto: Option<Arc<dyn crate::encryption::WalCrypto>>,
+
+    /// 按密钥版本解析旧 DK 的 resolver（M4：轮换后写/读旧版本 segment 用）。
+    crypto_resolver: Option<CryptoResolver>,
+
+    /// 当前打开 segment 使用的 crypto（钉住版本：轮换只影响新建 segment）。
+    file_crypto: Option<Arc<dyn crate::encryption::WalCrypto>>,
 }
 
 impl PhysicalStorage {
     /// Create new storage. If commit_lsn is not zero, flush_lsn is tried to be restored from
     /// the disk. Otherwise, all LSNs are set to zero.
-    pub fn new(
+    pub async fn new(
         ttid: &TenantTimelineId,
         timeline_dir: &Utf8Path,
         state: &TimelinePersistentState,
         no_sync: bool,
+        crypto: Option<Arc<dyn crate::encryption::WalCrypto>>,
+        crypto_resolver: Option<CryptoResolver>,
     ) -> Result<PhysicalStorage> {
         let wal_seg_size = state.server.wal_seg_size as usize;
 
@@ -183,6 +259,43 @@ impl PhysicalStorage {
             Lsn(0)
         } else {
             let version = PgMajorVersion::try_from(state.server.pg_version).unwrap();
+            // 每 segment 检测 `(prefix_len, key_version)`。
+            let segment_info: Option<&(dyn Fn(&[u8]) -> (usize, u32) + Send + Sync)> = crypto
+                .as_ref()
+                .map(|_| &segment_info_for as &(dyn Fn(&[u8]) -> (usize, u32) + Send + Sync));
+            // 按版本异步解析解密器：当前版本直接用 crypto，旧版本经 resolver 取 DK。
+            let decryptor_resolver: Option<VersionDecryptorResolver> = crypto.as_ref().map(|_| {
+                let crypto = crypto.clone();
+                let resolver = crypto_resolver.clone();
+                Box::new(
+                    move |ver: u32| -> Pin<
+                        Box<
+                            dyn Future<
+                                    Output = anyhow::Result<
+                                        Option<Arc<dyn postgres_ffi::WalDecryptor>>,
+                                    >,
+                                > + Send
+                                + 'static,
+                        >,
+                    > {
+                    let crypto = crypto.clone();
+                    let resolver = resolver.clone();
+                    Box::pin(async move {
+                        let c = if ver == crypto.as_ref().map(|c| c.key_version()).unwrap_or(1) {
+                            crypto.clone()
+                        } else if let Some(r) = resolver {
+                            r(ver).await?
+                        } else {
+                            anyhow::bail!("WAL key version {ver} not resolvable");
+                        };
+                        Ok(c.map(|c| {
+                            Arc::new(crate::encryption::WalCryptoDecryptorAdapter::new(c))
+                            as Arc<dyn postgres_ffi::WalDecryptor>
+                        }))
+                    })
+                    },
+                ) as VersionDecryptorResolver
+            });
 
             dispatch_pgversion!(
                 version,
@@ -190,7 +303,10 @@ impl PhysicalStorage {
                     timeline_dir.as_std_path(),
                     wal_seg_size,
                     state.commit_lsn,
-                )?,
+                    segment_info,
+                    decryptor_resolver.as_deref(),
+                )
+                .await?,
                 bail!("unsupported postgres version: {}", version)
             )
         };
@@ -236,6 +352,9 @@ impl PhysicalStorage {
             ),
             file: None,
             pending_wal_truncation: true,
+            crypto,
+            crypto_resolver,
+            file_crypto: None,
         })
     }
 
@@ -267,6 +386,48 @@ impl PhysicalStorage {
         Ok(())
     }
 
+    /// 按版本解析 crypto：当前版本直接用 `self.crypto`；旧版本经 resolver。
+    async fn crypto_for_version(
+        &self,
+        version: u32,
+    ) -> Result<Option<Arc<dyn crate::encryption::WalCrypto>>> {
+        if let Some(c) = &self.crypto {
+            if c.key_version() == version {
+                return Ok(Some(c.clone()));
+            }
+            if let Some(resolver) = &self.crypto_resolver {
+                return resolver(version).await;
+            }
+            bail!(
+                "WAL key version {version} does not match current {} and no resolver",
+                c.key_version()
+            );
+        }
+        Ok(None)
+    }
+
+    /// 确定目标 segment 的 crypto（钉住版本：已打开的 segment 沿用其版本；
+    /// 否则按文件前缀检测，新 segment 用当前版本）。
+    async fn crypto_for_segment(
+        &mut self,
+        lsn: Lsn,
+    ) -> Result<Option<Arc<dyn crate::encryption::WalCrypto>>> {
+        if let Some(c) = &self.file_crypto {
+            return Ok(Some(c.clone()));
+        }
+        let segno = lsn.segment_number(self.wal_seg_size);
+        let (wal_file_path, wal_file_partial_path) =
+            wal_file_paths(&self.timeline_dir, segno, self.wal_seg_size);
+        for path in [&wal_file_path, &wal_file_partial_path] {
+            if let Ok(mut file) = File::open(path).await {
+                let (_, version) = detect_segment_head(&mut file).await?;
+                return self.crypto_for_version(version).await;
+            }
+        }
+        // 新 segment：当前版本
+        Ok(self.crypto.clone())
+    }
+
     /// Open or create WAL segment file. Caller must call seek to the wanted position.
     /// Returns `file` and `is_partial`.
     async fn open_or_create(&mut self, segno: XLogSegNo) -> Result<(File, bool)> {
@@ -274,9 +435,15 @@ impl PhysicalStorage {
             wal_file_paths(&self.timeline_dir, segno, self.wal_seg_size);
 
         // Try to open already completed segment
-        if let Ok(file) = OpenOptions::new().write(true).open(&wal_file_path).await {
+        if let Ok(file) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&wal_file_path)
+            .await
+        {
             Ok((file, false))
         } else if let Ok(file) = OpenOptions::new()
+            .read(true)
             .write(true)
             .open(&wal_file_partial_path)
             .await
@@ -294,7 +461,14 @@ impl PhysicalStorage {
             // half initialized segment, first bake it under tmp filename and
             // then rename.
             let tmp_path = self.timeline_dir.join("waltmp");
-            let file: File = File::create(&tmp_path).await.with_context(|| {
+            let mut file: File = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)
+                .await
+                .with_context(|| {
                 /* BEGIN_HADRON */
                 WAL_DISK_IO_ERRORS.inc();
                 /* END_HADRON */
@@ -305,7 +479,24 @@ impl PhysicalStorage {
                 info!("sk-zero-segment failpoint hit");
                 Err(anyhow::anyhow!("failpoint: sk-zero-segment"))
             });
-            file.set_len(self.wal_seg_size as u64).await?;
+            let prefix_len = if self.crypto.is_some() {
+                WAL_SEGMENT_PREFIX_LEN
+            } else {
+                0
+            };
+            file.set_len((self.wal_seg_size + prefix_len) as u64).await?;
+            if prefix_len > 0 {
+                // 新建加密 segment：先写入明文版本前缀（"NEK1" + u32 版本）。
+                let prefix = encode_segment_prefix(
+                    self.crypto
+                        .as_ref()
+                        .expect("prefix_len > 0 implies crypto enabled")
+                        .key_version(),
+                );
+                file.seek(SeekFrom::Start(0)).await?;
+                file.write_all(&prefix).await?;
+                file.flush().await?;
+            }
 
             if let Err(e) = durable_rename(&tmp_path, &wal_file_partial_path, !self.no_sync).await {
                 // Probably rename succeeded, but fsync of it failed. Remove
@@ -322,29 +513,45 @@ impl PhysicalStorage {
     /// Write WAL bytes, which are known to be located in a single WAL segment. Returns true if the
     /// segment was completed, closed, and flushed to disk.
     async fn write_in_segment(&mut self, segno: u64, xlogoff: usize, buf: &[u8]) -> Result<bool> {
+        let t_open = Instant::now();
         let mut file = if let Some(file) = self.file.take() {
             file
         } else {
             let (mut file, is_partial) = self.open_or_create(segno).await?;
             assert!(is_partial, "unexpected write into non-partial segment file");
-            file.seek(SeekFrom::Start(xlogoff as u64)).await?;
+            let (prefix_len, version) = detect_segment_head(&mut file).await?;
+            // 钉住该 segment 的密钥版本（轮换只影响新建 segment）。
+            self.file_crypto = self.crypto_for_version(version).await?;
+            file.seek(SeekFrom::Start((xlogoff + prefix_len) as u64)).await?;
             file
         };
+        WAL_OP_STAGE_SECONDS
+            .with_label_values(&["write_in_segment.open"])
+            .observe(t_open.elapsed().as_secs_f64());
 
+        let t_write = Instant::now();
         file.write_all(buf).await?;
         // Note: flush just ensures write above reaches the OS (this is not
         // needed in case of sync IO as Write::write there calls directly write
         // syscall, but needed in case of async). It does *not* fsyncs the file.
         file.flush().await?;
+        WAL_OP_STAGE_SECONDS
+            .with_label_values(&["write_in_segment.write"])
+            .observe(t_write.elapsed().as_secs_f64());
 
         if xlogoff + buf.len() == self.wal_seg_size {
             // If we reached the end of a WAL segment, flush and close it.
+            let t_close = Instant::now();
             self.fdatasync_file(&file).await?;
 
             // Rename partial file to completed file
             let (wal_file_path, wal_file_partial_path) =
                 wal_file_paths(&self.timeline_dir, segno, self.wal_seg_size);
             fs::rename(wal_file_partial_path, wal_file_path).await?;
+            self.file_crypto = None;
+            WAL_OP_STAGE_SECONDS
+                .with_label_values(&["write_in_segment.close"])
+                .observe(t_close.elapsed().as_secs_f64());
             Ok(true)
         } else {
             // otherwise, file can be reused later
@@ -367,6 +574,7 @@ impl PhysicalStorage {
             // need to flush the file before discarding it
             if let Some(file) = self.file.take() {
                 self.fdatasync_file(&file).await?;
+                self.file_crypto = None;
             }
 
             self.write_lsn = pos;
@@ -425,7 +633,18 @@ impl Storage for PhysicalStorage {
         let major_pg_version = PgMajorVersion::try_from(self.pg_version).unwrap();
         let wal_seg =
             postgres_ffi::generate_wal_segment(segno, self.system_id, major_pg_version, init_lsn)?;
-        file.seek(SeekFrom::Start(0)).await?;
+
+        // Encrypt segment header if crypto is enabled.
+        // `generate_wal_segment` returns `Bytes`; encrypt produces `Vec<u8>`.
+        let wal_seg: Vec<u8> = match &self.crypto {
+            Some(c) => c
+                .encrypt(init_lsn.0, &wal_seg)
+                .context("segment header encryption failed")?,
+            None => wal_seg.to_vec(),
+        };
+
+        let (prefix_len, _) = detect_segment_head(&mut file).await?;
+        file.seek(SeekFrom::Start(prefix_len as u64)).await?;
         file.write_all(&wal_seg).await?;
         file.flush().await?;
         info!("initialized segno {} at lsn {}", segno, init_lsn);
@@ -459,14 +678,10 @@ impl Storage for PhysicalStorage {
             );
         }
 
-        let write_seconds = time_io_closure(self.write_exact(startpos, buf)).await?;
-        // WAL is written, updating write metrics
-        self.metrics.observe_write_seconds(write_seconds);
-        self.metrics.observe_write_bytes(buf.len());
-
         // Figure out the last record's end LSN and update `write_record_lsn`
         // (if we got a whole record). The write may also have closed and
         // flushed a segment, so update `flush_record_lsn` as well.
+        // Note: decoder must see plaintext, so we feed it before encryption.
         if self.decoder.available() != startpos {
             info!(
                 "restart decoder from {} to {}",
@@ -478,6 +693,7 @@ impl Storage for PhysicalStorage {
         }
         self.decoder.feed_bytes(buf);
 
+        let t_decode = Instant::now();
         if self.write_record_lsn <= self.flush_lsn {
             // We may have flushed a previously written record.
             self.flush_record_lsn = self.write_record_lsn;
@@ -488,6 +704,32 @@ impl Storage for PhysicalStorage {
                 self.flush_record_lsn = lsn;
             }
         }
+        WAL_OP_STAGE_SECONDS
+            .with_label_values(&["write_wal.decode"])
+            .observe(t_decode.elapsed().as_secs_f64());
+
+        // Encrypt before writing to disk (if crypto is enabled).
+        // Disk sees ciphertext; decoder saw plaintext above.
+        // 用目标 segment 的钉住版本加密（轮换只影响新建 segment）。
+        let seg_crypto = self.crypto_for_segment(startpos).await?;
+        let t_encrypt = Instant::now();
+        let to_write: Vec<u8> = match seg_crypto {
+            Some(c) => c
+                .encrypt(startpos.0, buf)
+                .context("WAL encryption failed")?,
+            None => buf.to_vec(),
+        };
+        WAL_OP_STAGE_SECONDS
+            .with_label_values(&["write_wal.encrypt"])
+            .observe(t_encrypt.elapsed().as_secs_f64());
+
+        let write_seconds = time_io_closure(self.write_exact(startpos, &to_write)).await?;
+        WAL_OP_STAGE_SECONDS
+            .with_label_values(&["write_wal.write"])
+            .observe(write_seconds);
+        // WAL is written, updating write metrics
+        self.metrics.observe_write_seconds(write_seconds);
+        self.metrics.observe_write_bytes(buf.len());
 
         Ok(())
     }
@@ -499,20 +741,30 @@ impl Storage for PhysicalStorage {
         }
 
         if let Some(unflushed_file) = self.file.take() {
+            let t_fsync = Instant::now();
             self.fdatasync_file(&unflushed_file)
                 .await
                 /* BEGIN_HADRON */
                 .inspect_err(|_| WAL_DISK_IO_ERRORS.inc())?;
             /* END_HADRON */
+            WAL_OP_STAGE_SECONDS
+                .with_label_values(&["flush_wal.fdatasync"])
+                .observe(t_fsync.elapsed().as_secs_f64());
+            self.file_crypto = None;
             self.file = Some(unflushed_file);
         } else {
             // We have unflushed data (write_lsn != flush_lsn), but no file. This
-            // shouldn't happen, since the segment is flushed on close.
-            bail!(
-                "unexpected unflushed data with no open file, write_lsn={}, flush_lsn={}",
-                self.write_lsn,
-                self.flush_record_lsn
-            );
+            // is expected when the last write completed a WAL segment exactly at
+            // a segment boundary: write_in_segment flushes and closes the segment
+            // on completion (renames partial to completed), leaving no open file.
+            // Any other case means an inconsistency we must not silently accept.
+            if self.write_lsn.segment_offset(self.wal_seg_size) != 0 {
+                bail!(
+                    "unexpected unflushed data with no open file, write_lsn={}, flush_lsn={}",
+                    self.write_lsn,
+                    self.flush_record_lsn
+                );
+            }
         }
 
         // everything is flushed now, let's update flush_lsn
@@ -578,11 +830,12 @@ impl Storage for PhysicalStorage {
         // Remove all segments after the given LSN.
         remove_segments_from_disk(&self.timeline_dir, self.wal_seg_size, |x| x > segno).await?;
 
-        let (file, is_partial) = self.open_or_create(segno).await?;
+        let (mut file, is_partial) = self.open_or_create(segno).await?;
 
         // Fill end with zeroes
-        file.set_len(xlogoff as u64).await?;
-        file.set_len(self.wal_seg_size as u64).await?;
+        let (prefix_len, _) = detect_segment_head(&mut file).await?;
+        file.set_len((xlogoff + prefix_len) as u64).await?;
+        file.set_len((self.wal_seg_size + prefix_len) as u64).await?;
         self.fsync_file(&file).await?;
 
         if !is_partial {
@@ -675,6 +928,17 @@ pub struct WalReader {
     pg_version: PgMajorVersion,
     system_id: SystemId,
     timeline_start_segment: Option<Bytes>,
+
+    /// WAL encryption crypto instance. None = no encryption (backward compatible).
+    /// Used to decrypt WAL data read from disk or S3.
+    crypto: Option<Arc<dyn crate::encryption::WalCrypto>>,
+
+    /// 按密钥版本解析旧 DK 的 resolver（M4：轮换后读取旧版本 segment 用）。
+    crypto_resolver: Option<CryptoResolver>,
+
+    /// 当前打开 segment 使用的 crypto（随 `wal_segment` 一起钉住）。
+    wal_segment_crypto: Option<Arc<dyn crate::encryption::WalCrypto>>,
+
 }
 
 impl WalReader {
@@ -684,6 +948,8 @@ impl WalReader {
         state: &TimelinePersistentState,
         start_pos: Lsn,
         wal_backup: Arc<WalBackup>,
+        crypto: Option<Arc<dyn crate::encryption::WalCrypto>>,
+        crypto_resolver: Option<CryptoResolver>,
     ) -> Result<Self> {
         if state.server.wal_seg_size == 0 || state.local_start_lsn == Lsn(0) {
             bail!("state uninitialized, no data to read");
@@ -718,7 +984,30 @@ impl WalReader {
             pg_version: PgMajorVersion::try_from(state.server.pg_version).unwrap(),
             system_id: state.server.system_id,
             timeline_start_segment: None,
+            crypto,
+            crypto_resolver,
+            wal_segment_crypto: None,
         })
+    }
+
+    /// 按版本解析 crypto：当前版本直接用 `self.crypto`；旧版本经 resolver。
+    async fn crypto_for_version(
+        &self,
+        version: u32,
+    ) -> Result<Option<Arc<dyn crate::encryption::WalCrypto>>> {
+        if let Some(c) = &self.crypto {
+            if c.key_version() == version {
+                return Ok(Some(c.clone()));
+            }
+            if let Some(resolver) = &self.crypto_resolver {
+                return resolver(version).await;
+            }
+            bail!(
+                "WAL key version {version} does not match current {} and no resolver",
+                c.key_version()
+            );
+        }
+        Ok(None)
     }
 
     /// Read WAL at current position into provided buf, returns number of bytes
@@ -788,8 +1077,31 @@ impl WalReader {
 
         // Read some data from the file.
         let buf = &mut buf[0..send_size];
+        // Record LSN before reading (used for tweak derivation in decryption)
+        let read_lsn = self.pos;
         let send_size = wal_segment.read_exact(buf).await?;
         self.pos += send_size as u64;
+
+        // Decrypt after reading (if crypto is enabled).
+        // The synthetic padding path above returns in-memory plaintext and
+        // never hits disk, so it correctly skips decryption.
+        if let Some(c) = &self.wal_segment_crypto {
+            let decrypted = match c.decrypt(read_lsn.0, &buf[..send_size]) {
+                Ok(d) => d,
+                Err(e) => {
+                    WAL_DECRYPT_ERRORS.inc();
+                    tracing::warn!(
+                        event = "wal.decrypt_error",
+                        component = "crypto",
+                        lsn = %read_lsn,
+                        error_msg = format!("{e:#}"),
+                        "WAL decryption failed"
+                    );
+                    return Err(e).context("WAL decryption failed");
+                }
+            };
+            buf[..send_size].copy_from_slice(&decrypted);
+        }
 
         // Decide whether to reuse this file. If we don't set wal_segment here
         // a new reader will be opened next time.
@@ -801,7 +1113,7 @@ impl WalReader {
     }
 
     /// Open WAL segment at the current position of the reader.
-    async fn open_segment(&self) -> Result<Pin<Box<dyn AsyncRead + Send + Sync>>> {
+    async fn open_segment(&mut self) -> Result<Pin<Box<dyn AsyncRead + Send + Sync>>> {
         let xlogoff = self.pos.segment_offset(self.wal_seg_size);
         let segno = self.pos.segment_number(self.wal_seg_size);
         let wal_file_name = XLogFileName(PG_TLI, segno, self.wal_seg_size);
@@ -810,7 +1122,9 @@ impl WalReader {
         if self.pos >= self.local_start_lsn {
             let res = open_wal_file(&self.timeline_dir, segno, self.wal_seg_size).await?;
             if let Some((mut file, _)) = res {
-                file.seek(SeekFrom::Start(xlogoff as u64)).await?;
+                let (prefix_len, version) = detect_segment_head(&mut file).await?;
+                self.wal_segment_crypto = self.crypto_for_version(version).await?;
+                file.seek(SeekFrom::Start((xlogoff + prefix_len) as u64)).await?;
                 return Ok(Box::pin(file));
             } else {
                 // NotFound is expected, fall through to remote read
@@ -820,11 +1134,26 @@ impl WalReader {
         // Try to open remote file, if remote reads are enabled
         if let Some(storage) = self.wal_backup.get_storage() {
             let remote_wal_file_path = self.remote_path.join(&wal_file_name);
-            return read_object(&storage, &remote_wal_file_path, xlogoff as u64).await;
+            // 远端 segment：先取头部检测前缀与密钥版本（一次小请求），再按偏移下载。
+            let mut head_stream = read_object(&storage, &remote_wal_file_path, 0).await?;
+            let mut head = [0u8; 8];
+            let n = head_stream.read(&mut head).await?;
+            let (prefix_len, version) = match detect_segment_encryption(&head[..n]) {
+                SegmentEncryption::Plaintext => (0, 1),
+                SegmentEncryption::Encrypted { version, prefix_len } => (prefix_len, version),
+            };
+            self.wal_segment_crypto = self.crypto_for_version(version).await?;
+            return read_object(
+                &storage,
+                &remote_wal_file_path,
+                (xlogoff + prefix_len) as u64,
+            )
+            .await;
         }
 
         bail!("WAL segment is not found")
     }
+
 }
 
 /// Helper function for opening WAL segment `segno` in `dir`. Returns file and
@@ -870,4 +1199,642 @@ pub fn wal_file_paths(
     let wal_file_path = timeline_dir.join(wal_file_name.clone());
     let wal_file_partial_path = timeline_dir.join(wal_file_name + ".partial");
     (wal_file_path, wal_file_partial_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encryption::{CtrWalCrypto, KmsWalCrypto, WalCrypto};
+    use neon_encryption::key::DataKey;
+    use postgres_ffi::v17::wal_generator::{LogicalMessageGenerator, WalGenerator};
+    use utils::id::{TenantId, TimelineId};
+
+    fn make_ttid() -> TenantTimelineId {
+        TenantTimelineId::new(
+            TenantId::from([0x11; 16]),
+            TimelineId::from([0x22; 16]),
+        )
+    }
+
+    fn make_state(ttid: &TenantTimelineId, start_lsn: Lsn) -> TimelinePersistentState {
+        let mut state = TimelinePersistentState::empty();
+        state.tenant_id = ttid.tenant_id;
+        state.timeline_id = ttid.timeline_id;
+        state.local_start_lsn = start_lsn;
+        state.timeline_start_lsn = start_lsn;
+        state
+    }
+
+    /// M1 端到端闭环：write_wal 加密落盘 → 磁盘是密文 → read_wal 解密还原明文。
+    #[tokio::test]
+    async fn encrypted_write_read_roundtrip() -> anyhow::Result<()> {
+        let tempdir = camino_tempfile::tempdir()?;
+        let timeline_dir = tempdir.path().join("timeline");
+        tokio::fs::create_dir_all(&timeline_dir).await?;
+
+        let ttid = make_ttid();
+        // Real PG WAL records start at 8-byte alignment, not 16-byte
+        // alignment. Use a start LSN that is 8 mod 16 like production
+        // (e.g. a checkpoint end LSN) to exercise mid-block encryption.
+        let start_lsn = Lsn(0x1008);
+        let state = make_state(&ttid, start_lsn);
+
+        let crypto: Arc<dyn WalCrypto> = Arc::new(CtrWalCrypto::test_default());
+        let mut storage =
+            PhysicalStorage::new(&ttid, &timeline_dir, &state, true, Some(crypto.clone()), None)
+                .await?;
+
+        // 初始化：truncate 到起始 LSN（清 pending 标志并建立 segment 文件）
+        storage.truncate_wal(start_lsn).await?;
+
+        // 生成若干条真实 WAL record
+        let mut generator = WalGenerator::new(
+            LogicalMessageGenerator::new(c"m1-test", b"encrypted payload"),
+            start_lsn,
+        );
+        let mut written = Vec::new();
+        let mut next_lsn = start_lsn;
+        for _ in 0..3 {
+            let (lsn, bytes) = generator.next().expect("wal generator exhausted");
+            assert_eq!(lsn, next_lsn);
+            storage.write_wal(lsn, &bytes).await?;
+            written.push((lsn, bytes.to_vec()));
+            next_lsn += bytes.len() as u64;
+        }
+
+        // 拼接写入的明文，应与读回一致（reader 可能一次读多/少，按 LSN 范围对拍）
+        let mut expected = Vec::new();
+        for (lsn, bytes) in &written {
+            let start_off = (lsn.0 - start_lsn.0) as usize;
+            while expected.len() < start_off + bytes.len() {
+                expected.push(0);
+            }
+            expected[start_off..start_off + bytes.len()].copy_from_slice(bytes);
+        }
+
+        // 读回并验证明文一致。读取缓冲只覆盖已写入区域：
+        // 未写入区域是 truncate 时扩展的全零字节，会被 XTS 解密成伪随机数据，
+        // 真实读取者只请求已写入 LSN 范围，不会读到它们。
+        let mut buf = vec![0u8; expected.len()];
+        let mut reader = WalReader::new(
+            &ttid,
+            timeline_dir.clone(),
+            &state,
+            start_lsn,
+            Arc::new(WalBackup::new(&crate::SafeKeeperConf::dummy()).await?),
+            Some(crypto.clone()),
+            None,
+        )?;
+        let n = reader.read(&mut buf).await?;
+        assert_eq!(n, expected.len(), "reader must return exactly the written bytes");
+        assert_eq!(
+            &buf[..n], &expected,
+            "decrypted WAL mismatch"
+        );
+        // 关键验证：磁盘上是密文，不是明文
+        // truncate 后 segment 处于 `.partial` 状态，读该文件验证
+        let segno = start_lsn.segment_number(storage.wal_seg_size);
+        let (_, partial_path) = wal_file_paths(&timeline_dir, segno, storage.wal_seg_size);
+        let path = partial_path;
+        let disk_bytes = tokio::fs::read(&path).await?;
+        let offset = start_lsn.segment_offset(storage.wal_seg_size);
+        assert!(
+            !disk_bytes[offset..offset + expected.len()].starts_with(&expected),
+            "disk must contain ciphertext, not plaintext"
+        );
+
+        // 再验证：不带 crypto 的 reader 读出来不是明文（证明磁盘确实加密）
+        let mut plain_reader = WalReader::new(
+            &ttid,
+            timeline_dir.clone(),
+            &state,
+            start_lsn,
+            Arc::new(WalBackup::new(&crate::SafeKeeperConf::dummy()).await?),
+            None,
+            None,
+        )?;
+        let mut raw_buf = vec![0u8; expected.len()];
+        let m = plain_reader.read(&mut raw_buf).await?;
+        assert_ne!(
+            &raw_buf[..m],
+            &expected,
+            "reader without crypto must see ciphertext"
+        );
+
+        // M4：验证 segment 文件头是明文版本前缀（NEK1 + version）
+        assert_eq!(
+            detect_segment_encryption(&disk_bytes[..WAL_SEGMENT_PREFIX_LEN]),
+            SegmentEncryption::Encrypted {
+                version: crypto.key_version(),
+                prefix_len: WAL_SEGMENT_PREFIX_LEN
+            },
+            "encrypted segment must carry NEK1 version prefix"
+        );
+
+        // M4：模拟重启 —— 设置 commit_lsn 后重新构造存储，
+        // find_end_of_wal 必须能跳过前缀扫描并找到正确终点。
+        let mut state2 = make_state(&ttid, start_lsn);
+        state2.commit_lsn = next_lsn;
+        let storage2 = PhysicalStorage::new(
+            &ttid,
+            &timeline_dir,
+            &state2,
+            true,
+            Some(crypto.clone()),
+            None,
+        )
+        .await?;
+        assert_eq!(
+            storage2.write_lsn, next_lsn,
+            "find_end_of_wal must scan prefixed segment correctly"
+        );
+        assert_eq!(storage2.flush_lsn, next_lsn);
+
+        Ok(())
+    }
+
+    /// M4 混合版本读取：第 1 段用 v1 加密、第 2 段用 v2 加密，统一读回必须全部正确。
+    #[tokio::test]
+    async fn mixed_version_segments_roundtrip() -> anyhow::Result<()> {
+        let tempdir = camino_tempfile::tempdir()?;
+        let timeline_dir = tempdir.path().join("timeline");
+        tokio::fs::create_dir_all(&timeline_dir).await?;
+
+        let ttid = make_ttid();
+        let start_lsn = Lsn(0x1000);
+
+        // 不同版本的两把密钥
+        let crypto_v1: Arc<dyn WalCrypto> = Arc::new(CtrWalCrypto::test_default());
+        let dk2 = DataKey::new([0x77; 32], 2);
+        let crypto_v2: Arc<dyn WalCrypto> = Arc::new(KmsWalCrypto::new(&dk2, [0x11; 16], [1, 2, 3, 4]));
+
+        // resolver：按版本返回对应 crypto
+        let resolver: CryptoResolver = {
+            let crypto_v1 = crypto_v1.clone();
+            let crypto_v2 = crypto_v2.clone();
+            Arc::new(move |version: u32| {
+            let v1 = crypto_v1.clone();
+            let v2 = crypto_v2.clone();
+            Box::pin(async move {
+                Ok(match version {
+                    1 => Some(v1 as Arc<dyn WalCrypto>),
+                    2 => Some(v2 as Arc<dyn WalCrypto>),
+                    _ => None,
+                })
+            })
+            })
+        };
+
+        // 探一条记录长度，据此把小 segment 设为 k 条记录正好一段
+        let mut probe = WalGenerator::new(
+            LogicalMessageGenerator::new(c"mix", b"payload"),
+            start_lsn,
+        );
+        let (_, first_bytes) = probe.next().expect("wal generator exhausted");
+        let rec_len = first_bytes.len() as u64;
+        let k = 8u64;
+        let mut state = make_state(&ttid, start_lsn);
+        state.server.wal_seg_size = (rec_len * k) as u32;
+        let boundary = start_lsn.0 + rec_len * k;
+
+        // 第 1 段：v1 写入恰好 k 条（到 segment 边界）
+        let mut storage1 =
+            PhysicalStorage::new(&ttid, &timeline_dir, &state, true, Some(crypto_v1.clone()), Some(resolver.clone()))
+                .await?;
+        storage1.truncate_wal(start_lsn).await?;
+        let mut generator = WalGenerator::new(
+            LogicalMessageGenerator::new(c"mix", b"payload"),
+            start_lsn,
+        );
+        let mut written = Vec::new();
+        let mut next_lsn = start_lsn;
+        for _ in 0..k {
+            let (lsn, bytes) = generator.next().expect("wal generator exhausted");
+            assert_eq!(lsn, next_lsn);
+            storage1.write_wal(lsn, &bytes).await?;
+            written.push((lsn, bytes.to_vec()));
+            next_lsn += bytes.len() as u64;
+        }
+        assert_eq!(next_lsn.0, boundary, "v1 must fill the first segment exactly");
+
+        // 第 2 段：v2 从 segment 边界继续写（新 segment 带 v2 前缀）
+        let mut storage2 =
+            PhysicalStorage::new(&ttid, &timeline_dir, &state, true, Some(crypto_v2.clone()), Some(resolver.clone()))
+                .await?;
+        storage2.truncate_wal(Lsn(boundary)).await?;
+        let mut generator2 = WalGenerator::new(
+            LogicalMessageGenerator::new(c"mix", b"payload"),
+            Lsn(boundary),
+        );
+        for _ in 0..k {
+            let (lsn, bytes) = generator2.next().expect("wal generator exhausted");
+            assert_eq!(lsn, next_lsn);
+            storage2.write_wal(lsn, &bytes).await?;
+            written.push((lsn, bytes.to_vec()));
+            next_lsn += bytes.len() as u64;
+        }
+
+        // 读回（当前 crypto=v2，旧段经 resolver 用 v1）：整段明文必须与写入一致
+        let mut expected = Vec::new();
+        for (_, bytes) in &written {
+            expected.extend_from_slice(bytes);
+        }
+        let mut buf = vec![0u8; expected.len()];
+        let mut reader = WalReader::new(
+            &ttid,
+            timeline_dir,
+            &state,
+            start_lsn,
+            Arc::new(WalBackup::new(&crate::SafeKeeperConf::dummy()).await?),
+            Some(crypto_v2.clone()),
+            Some(resolver),
+        )?;
+        let mut n = 0usize;
+        while n < expected.len() {
+            n += reader.read(&mut buf[n..]).await?;
+        }
+        assert_eq!(n, expected.len(), "reader must return all mixed-version bytes");
+        assert_eq!(&buf[..n], &expected[..], "mixed v1/v2 WAL mismatch");
+
+        Ok(())
+    }
+
+    /// 回归：位置可寻址 CTR 下，非 16B 倍数（8B）的加密 WAL 分块读取必须
+    /// 成功且内容正确，不误增解密错误计数（`safekeeper_wal_decrypt_errors_total`）。
+    #[tokio::test]
+    async fn wal_decrypt_short_chunk_succeeds() -> anyhow::Result<()> {
+        let tempdir = camino_tempfile::tempdir()?;
+        let timeline_dir = tempdir.path().join("timeline");
+        tokio::fs::create_dir_all(&timeline_dir).await?;
+
+        let ttid = make_ttid();
+        let start_lsn = Lsn(0x1000);
+        let state = make_state(&ttid, start_lsn);
+
+        let crypto: Arc<dyn WalCrypto> = Arc::new(CtrWalCrypto::test_default());
+        let mut storage = PhysicalStorage::new(
+            &ttid,
+            &timeline_dir,
+            &state,
+            true,
+            Some(crypto.clone()),
+            None,
+        )
+        .await?;
+        storage.truncate_wal(start_lsn).await?;
+        // 写入 8 字节明文 WAL（非 16B 倍数）
+        storage.write_wal(start_lsn, b"12345678").await?;
+        storage.flush_wal().await?;
+
+        let before = WAL_DECRYPT_ERRORS.get();
+        let mut reader = WalReader::new(
+            &ttid,
+            timeline_dir.clone(),
+            &state,
+            start_lsn,
+            Arc::new(WalBackup::new(&crate::SafeKeeperConf::dummy()).await?),
+            Some(crypto.clone()),
+            None,
+        )?;
+        let mut buf = vec![0u8; 8];
+        let n = reader.read(&mut buf).await?;
+        assert_eq!(n, 8);
+        assert_eq!(&buf[..n], b"12345678");
+        assert_eq!(WAL_DECRYPT_ERRORS.get(), before);
+        Ok(())
+    }
+
+    /// Regression: encrypted WAL must be readable back when records cross
+    /// segment boundaries and the reader uses fixed-size chunks that do not
+    /// align to record boundaries. Reproduces the production failure where
+    /// the interpreted WAL sender hit "invalid xlog page header".
+    /// Fixed by making the CTR keystream position-continuous (16B block +
+    /// intra-block byte offset derived from the absolute LSN), so any chunk
+    /// can be decrypted independently of record/write-buffer boundaries.
+    #[tokio::test]
+    async fn encrypted_streaming_read_across_segments() -> anyhow::Result<()> {
+        let tempdir = camino_tempfile::tempdir()?;
+        let timeline_dir = tempdir.path().join("timeline");
+        tokio::fs::create_dir_all(&timeline_dir).await?;
+
+        let ttid = make_ttid();
+        let start_lsn = Lsn(0x1000);
+        let crypto: Arc<dyn WalCrypto> = Arc::new(CtrWalCrypto::test_default());
+
+        // Probe record length from the generator.
+        let mut probe = WalGenerator::new(
+            LogicalMessageGenerator::new(c"repro", b"payload"),
+            start_lsn,
+        );
+        let (_, first_bytes) = probe.next().expect("wal generator exhausted");
+        let rec_len = first_bytes.len() as u64;
+        assert_eq!(rec_len % 8, 0);
+
+        // Real 16MB segments (default from `empty()`); records are written one
+        // per write_wal call, exactly like whole-record AppendRequests.
+        let state = make_state(&ttid, start_lsn);
+        assert_eq!(state.server.wal_seg_size, 16 * 1024 * 1024);
+
+        let mut storage = PhysicalStorage::new(
+            &ttid,
+            &timeline_dir,
+            &state,
+            true,
+            Some(crypto.clone()),
+            None,
+        )
+        .await?;
+        storage.truncate_wal(start_lsn).await?;
+
+        let n = 1000u64;
+        let mut generator = WalGenerator::new(
+            LogicalMessageGenerator::new(c"repro", b"payload"),
+            start_lsn,
+        );
+        let mut written = Vec::new();
+        let mut next_lsn = start_lsn;
+        for _ in 0..n {
+            let (lsn, bytes) = generator.next().expect("wal generator exhausted");
+            assert_eq!(lsn, next_lsn);
+            storage.write_wal(lsn, &bytes).await?;
+            written.push((lsn, bytes.to_vec()));
+            next_lsn += bytes.len() as u64;
+        }
+        storage.flush_wal().await?;
+
+        // Read back exactly like the streaming WAL sender: fixed 128-byte
+        // chunks that cross record and segment boundaries.
+        let mut reader = WalReader::new(
+            &ttid,
+            timeline_dir,
+            &state,
+            start_lsn,
+            Arc::new(WalBackup::new(&crate::SafeKeeperConf::dummy()).await?),
+            Some(crypto.clone()),
+            None,
+        )?;
+        const CHUNK: usize = 128;
+        let mut buf = vec![0u8; CHUNK];
+        let mut expected = Vec::new();
+        for (_, bytes) in &written {
+            expected.extend_from_slice(bytes);
+        }
+        let mut got = Vec::new();
+        while got.len() < expected.len() {
+            let nread = reader.read(&mut buf).await?;
+            assert!(nread > 0, "unexpected EOF before all records were read");
+            // The reader returns whole records and may overshoot the requested
+            // end; the streaming caller bounds the output by its end LSN.
+            let take = min(nread, expected.len() - got.len());
+            got.extend_from_slice(&buf[..take]);
+        }
+        assert_eq!(got.len(), expected.len());
+        if let Some(i) = got.iter().zip(expected.iter()).position(|(a, b)| a != b) {
+            panic!(
+                "first mismatch at byte {i} (lsn 0x{:X}): got {:02x?} expected {:02x?}",
+                start_lsn.0 + i as u64,
+                &got[i..(i + 32).min(got.len())],
+                &expected[i..(i + 32).min(expected.len())]
+            );
+        }
+        assert_eq!(
+            got, expected,
+            "streaming read of encrypted WAL must match written plaintext"
+        );
+
+        Ok(())
+    }
+
+    /// Regression: flush_wal must not bail when the last write completed a WAL
+    /// segment exactly at a segment boundary. In that case write_in_segment
+    /// fsyncs, renames and closes the segment file, leaving no open file, while
+    /// flush_record_lsn still lags behind write_record_lsn. This reproduces the
+    /// production failure "unexpected unflushed data with no open file" seen
+    /// once WAL crossed a 16MB segment boundary mid-stream.
+    #[tokio::test]
+    async fn flush_wal_at_segment_boundary() -> anyhow::Result<()> {
+        let tempdir = camino_tempfile::tempdir()?;
+        let timeline_dir = tempdir.path().join("timeline");
+        tokio::fs::create_dir_all(&timeline_dir).await?;
+
+        let ttid = make_ttid();
+        let start_lsn = Lsn(0x1000);
+        let crypto: Arc<dyn WalCrypto> = Arc::new(CtrWalCrypto::test_default());
+
+        // Probe record length; make one segment hold exactly `k` records.
+        let mut probe = WalGenerator::new(
+            LogicalMessageGenerator::new(c"reg", b"payload"),
+            start_lsn,
+        );
+        let (_, first_bytes) = probe.next().expect("wal generator exhausted");
+        let rec_len = first_bytes.len() as u64;
+        let k = 8u64;
+
+        let mut state = make_state(&ttid, start_lsn);
+        state.server.wal_seg_size = (rec_len * k) as u32;
+        let boundary = start_lsn.0 + rec_len * k;
+        let end_after_second_segment = start_lsn.0 + 2 * rec_len * k;
+
+        let mut storage = PhysicalStorage::new(
+            &ttid,
+            &timeline_dir,
+            &state,
+            true,
+            Some(crypto.clone()),
+            None,
+        )
+        .await?;
+        storage.truncate_wal(start_lsn).await?;
+
+        // Fill the first segment exactly up to the boundary WITHOUT flushing in
+        // between: write_lsn == write_record_lsn == boundary, but
+        // flush_record_lsn lags behind (the pre-fix bail condition).
+        let mut generator = WalGenerator::new(
+            LogicalMessageGenerator::new(c"reg", b"payload"),
+            start_lsn,
+        );
+        let mut written = Vec::new();
+        let mut next_lsn = start_lsn;
+        for _ in 0..k {
+            let (lsn, bytes) = generator.next().expect("wal generator exhausted");
+            assert_eq!(lsn, next_lsn);
+            storage.write_wal(lsn, &bytes).await?;
+            written.push((lsn, bytes.to_vec()));
+            next_lsn += bytes.len() as u64;
+        }
+        assert_eq!(
+            next_lsn.0, boundary,
+            "records must fill the first segment exactly"
+        );
+        assert_eq!(storage.write_lsn, Lsn(boundary));
+        assert_eq!(
+            storage.flush_lsn, Lsn(boundary),
+            "completed segment must advance flush_lsn"
+        );
+        assert!(
+            storage.flush_record_lsn < storage.write_record_lsn,
+            "test precondition: flush_record_lsn must lag write_record_lsn"
+        );
+
+        // The bug: this used to bail with "unexpected unflushed data with no
+        // open file" because self.file was None at a segment boundary.
+        storage.flush_wal().await?;
+        assert_eq!(storage.flush_record_lsn, storage.write_record_lsn);
+        assert_eq!(storage.flush_lsn, Lsn(boundary));
+
+        // Continue writing in the next segment and flush again.
+        for _ in 0..k {
+            let (lsn, bytes) = generator.next().expect("wal generator exhausted");
+            assert_eq!(lsn, next_lsn);
+            storage.write_wal(lsn, &bytes).await?;
+            written.push((lsn, bytes.to_vec()));
+            next_lsn += bytes.len() as u64;
+        }
+        storage.flush_wal().await?;
+        assert_eq!(storage.write_lsn, Lsn(end_after_second_segment));
+        assert_eq!(storage.flush_lsn, storage.write_lsn);
+        assert_eq!(storage.flush_record_lsn, storage.write_record_lsn);
+
+        // Read everything back across both segments; must match plaintext.
+        let mut expected = Vec::new();
+        for (_, bytes) in &written {
+            expected.extend_from_slice(bytes);
+        }
+        let mut buf = vec![0u8; expected.len()];
+        let mut reader = WalReader::new(
+            &ttid,
+            timeline_dir,
+            &state,
+            start_lsn,
+            Arc::new(WalBackup::new(&crate::SafeKeeperConf::dummy()).await?),
+            Some(crypto.clone()),
+            None,
+        )?;
+        let mut n = 0usize;
+        while n < expected.len() {
+            n += reader.read(&mut buf[n..]).await?;
+        }
+        assert_eq!(n, expected.len(), "reader must return all boundary bytes");
+        assert_eq!(&buf[..n], &expected[..], "WAL mismatch after boundary flush");
+
+        Ok(())
+    }
+
+    /// Perf probe (not a correctness test): measure safekeeper WAL write-path
+    /// stage costs with crypto disabled vs enabled, reusing the
+    /// `WAL_OP_STAGE_SECONDS` instrumentation. Run explicitly with:
+    /// `cargo test -p safekeeper --lib wal_write_stage_cost_probe -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn wal_write_stage_cost_probe() -> anyhow::Result<()> {
+        use std::collections::HashMap;
+
+        fn stage_stats() -> HashMap<String, (f64, u64)> {
+            let mut out = HashMap::new();
+            for mf in metrics::gather() {
+                if mf.get_name() != "safekeeper_wal_op_stage_seconds" {
+                    continue;
+                }
+                for m in mf.get_metric() {
+                    let op = m
+                        .get_label()
+                        .iter()
+                        .find(|l| l.get_name() == "operation")
+                        .map(|l| l.get_value().to_string())
+                        .unwrap_or_default();
+                    let h = m.get_histogram();
+                    out.insert(op, (h.get_sample_sum(), h.get_sample_count()));
+                }
+            }
+            out
+        }
+
+        async fn run_once(
+            encrypted: bool,
+            n: usize,
+            flush_every: usize,
+        ) -> anyhow::Result<(f64, u64, HashMap<String, (f64, u64)>)> {
+            let tempdir = camino_tempfile::tempdir()?;
+            let timeline_dir = tempdir.path().join("timeline");
+            tokio::fs::create_dir_all(&timeline_dir).await?;
+            let ttid = make_ttid();
+            let start_lsn = Lsn(0x1000);
+            let state = make_state(&ttid, start_lsn);
+            let crypto: Option<Arc<dyn WalCrypto>> = if encrypted {
+                Some(Arc::new(CtrWalCrypto::test_default()))
+            } else {
+                None
+            };
+            let mut storage = PhysicalStorage::new(&ttid, &timeline_dir, &state, true, crypto, None)
+                .await?;
+            storage.truncate_wal(start_lsn).await?;
+
+            let before = stage_stats();
+            let payload = vec![0xabu8; 6000];
+            let mut generator = WalGenerator::new(
+                LogicalMessageGenerator::new(c"probe", &payload),
+                start_lsn,
+            );
+            let mut next_lsn = start_lsn;
+            let t_total = Instant::now();
+            let mut flushes = 0u64;
+            for i in 0..n {
+                let (lsn, bytes) = generator.next().expect("wal generator exhausted");
+                assert_eq!(lsn, next_lsn);
+                storage.write_wal(lsn, &bytes).await?;
+                next_lsn += bytes.len() as u64;
+                if i % flush_every == flush_every - 1 {
+                    storage.flush_wal().await?;
+                    flushes += 1;
+                }
+            }
+            let total = t_total.elapsed().as_secs_f64();
+            let after = stage_stats();
+            let mut delta = HashMap::new();
+            for (k, v) in &after {
+                let b = before.get(k).copied().unwrap_or((0.0, 0));
+                delta.insert(k.clone(), (v.0 - b.0, v.1 - b.1));
+            }
+            Ok((total, flushes, delta))
+        }
+
+        const N: usize = 20000;
+        const FLUSH_EVERY: usize = 128;
+
+        let (plain_total, plain_flushes, plain_stages) = run_once(false, N, FLUSH_EVERY).await?;
+        let (enc_total, enc_flushes, enc_stages) = run_once(true, N, FLUSH_EVERY).await?;
+
+        println!("=== safekeeper WAL write path, {N} x 6KB records, flush every {FLUSH_EVERY} ===");
+        println!(
+            "{:<22} {:>12} {:>12} {:>12}",
+            "stage", "plain_avg_us", "enc_avg_us", "delta_us"
+        );
+        let mut keys: Vec<&String> = plain_stages
+            .keys()
+            .chain(enc_stages.keys())
+            .collect();
+        keys.sort();
+        keys.dedup();
+        for k in keys {
+            let (ps, pc) = plain_stages.get(k).copied().unwrap_or((0.0, 0));
+            let (es, ec) = enc_stages.get(k).copied().unwrap_or((0.0, 0));
+            let pavg = if pc > 0 { ps / pc as f64 * 1e6 } else { 0.0 };
+            let eavg = if ec > 0 { es / ec as f64 * 1e6 } else { 0.0 };
+            println!(
+                "{:<22} {:>12.2} {:>12.2} {:>12.2}",
+                k,
+                pavg,
+                eavg,
+                eavg - pavg
+            );
+        }
+        println!(
+            "write_wal total (wall): plain={plain_total:.3}s enc={enc_total:.3}s delta={:.3}s ({:+.1}%)",
+            enc_total - plain_total,
+            (enc_total - plain_total) / plain_total * 100.0
+        );
+        println!("flushes: plain={plain_flushes} enc={enc_flushes}");
+
+        Ok(())
+    }
 }

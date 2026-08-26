@@ -93,7 +93,18 @@ fn main() -> anyhow::Result<()> {
     let workdir = workdir
         .canonicalize_utf8()
         .with_context(|| format!("Error opening workdir '{workdir}'"))?;
-
+    let key_service_url = arg_matches
+        .get_one::<String>("key-service-url")
+        .cloned();
+    let key_service_token_file = arg_matches
+        .get_one::<String>("key-service-token-file")
+        .map(std::path::PathBuf::from);
+    let key_cache_cfg = neon_kms::CacheConfig::from_seconds(
+        *arg_matches.get_one::<usize>("key-cache-capacity").unwrap(),
+        *arg_matches.get_one::<u64>("key-cache-ttl-seconds").unwrap(),
+        *arg_matches.get_one::<u64>("key-cache-ttl-jitter-seconds").unwrap(),
+        *arg_matches.get_one::<u64>("key-cache-sweep-interval-seconds").unwrap(),
+    );
     let cfg_file_path = workdir.join("pageserver.toml");
     let identity_file_path = workdir.join("identity.toml");
 
@@ -101,7 +112,14 @@ fn main() -> anyhow::Result<()> {
     env::set_current_dir(&workdir)
         .with_context(|| format!("Failed to set application's current dir to '{workdir}'"))?;
 
-    let (conf, ignored) = initialize_config(&identity_file_path, &cfg_file_path, &workdir)?;
+    let (conf, ignored) = initialize_config(
+        &identity_file_path,
+        &cfg_file_path,
+        &workdir,
+        key_service_url,
+        key_service_token_file,
+        key_cache_cfg,
+    )?;
 
     // Initialize logging.
     //
@@ -228,6 +246,9 @@ fn initialize_config(
     identity_file_path: &Utf8Path,
     cfg_file_path: &Utf8Path,
     workdir: &Utf8Path,
+    key_service_url: Option<String>,
+    key_service_token_file: Option<std::path::PathBuf>,
+    key_cache_cfg: neon_kms::CacheConfig,
 ) -> anyhow::Result<(&'static PageServerConf, ignored_fields::Paths)> {
     // The deployment orchestrator writes out an indentity file containing the node id
     // for all pageservers. This file is the source of truth for the node id. In order
@@ -281,9 +302,30 @@ fn initialize_config(
         pageserver::config::ignored_fields::find(ondisk_toml, parsed_toml)
     };
 
+    // M6 key-service mode: fetch plaintext DEKs from the storage controller
+    // (no direct KMS access). Configured via --key-service-url.
+    let key_cache = Arc::new(neon_kms::KeyCache::new(
+        key_cache_cfg.capacity,
+        key_cache_cfg.ttl,
+        key_cache_cfg.jitter,
+    ));
+    let key_service = if let Some(ks_url) = key_service_url {
+        tracing::info!("using storage controller key service at {ks_url} (no direct KMS access)");
+        Some(neon_kms::KeyServiceClient::new(ks_url, key_service_token_file))
+    } else {
+        None
+    };
+
     // Construct the runtime god object (it's called PageServerConf but actually is just global shared state).
-    let conf = PageServerConf::parse_and_validate(identity.id, config_toml, workdir)
-        .context("runtime-validation of config toml")?;
+    let conf = PageServerConf::parse_and_validate(
+        identity.id,
+        config_toml,
+        workdir,
+        key_service,
+        key_cache,
+        key_cache_cfg.sweep_interval,
+    )
+    .context("runtime-validation of config toml")?;
     let conf = Box::leak(Box::new(conf));
 
     Ok((conf, ignored))
@@ -540,6 +582,20 @@ fn start_pageserver(
         conf,
     );
     deletion_workers.spawn_with(BACKGROUND_RUNTIME.handle());
+
+    // 后台密钥缓存清理：TTL 到期条目即使无访问也会被及时释放
+    // （间隔由 --key-cache-sweep-interval-seconds 配置；0 = 不启动）。
+    if let Some(sweep_interval) = conf.key_cache_sweep_interval {
+        let cache = Arc::clone(&conf.key_cache);
+        BACKGROUND_RUNTIME.handle().spawn(async move {
+            let mut ticker = tokio::time::interval(sweep_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                cache.purge_expired();
+            }
+        });
+    }
 
     // Up to this point no significant I/O has been done: this should have been fast.  Record
     // duration prior to starting I/O intensive phase of startup.
@@ -877,7 +933,6 @@ fn start_pageserver(
         // reach very far, and `task_mgr` is used instead. The plan is to change that over time.
         signal_cancel.cancelled().await;
 
-        shutdown_pageserver.cancel();
         pageserver::shutdown_pageserver(
             http_endpoint_listener,
             https_endpoint_listener,
@@ -949,6 +1004,50 @@ fn cli() -> Command {
                 .long("enabled-features")
                 .action(ArgAction::SetTrue)
                 .help("Show enabled compile time features"),
+        )
+        .arg(
+            Arg::new("key-service-url")
+                .long("key-service-url")
+                .help(
+                    "Storage controller key-service URL (M6): fetch plaintext DEKs from the \
+                     storage controller instead of direct KMS",
+                ),
+        )
+        .arg(
+            Arg::new("key-service-token-file")
+                .long("key-service-token-file")
+                .help(
+                    "Path to the application JWT token file used to authenticate with the \
+                     storage controller key service",
+                ),
+        )
+        .arg(
+            Arg::new("key-cache-capacity")
+                .long("key-cache-capacity")
+                .value_parser(clap::value_parser!(usize))
+                .default_value("1024")
+                .help("Plaintext DEK cache capacity (LRU)"),
+        )
+        .arg(
+            Arg::new("key-cache-ttl-seconds")
+                .long("key-cache-ttl-seconds")
+                .value_parser(clap::value_parser!(u64))
+                .default_value("3600")
+                .help("Plaintext DEK cache TTL in seconds (0 = never expire)"),
+        )
+        .arg(
+            Arg::new("key-cache-ttl-jitter-seconds")
+                .long("key-cache-ttl-jitter-seconds")
+                .value_parser(clap::value_parser!(u64))
+                .default_value("300")
+                .help("TTL jitter upper bound in seconds"),
+        )
+        .arg(
+            Arg::new("key-cache-sweep-interval-seconds")
+                .long("key-cache-sweep-interval-seconds")
+                .value_parser(clap::value_parser!(u64))
+                .default_value("60")
+                .help("Background cache sweep interval in seconds (0 = disable sweeper)"),
         )
 }
 

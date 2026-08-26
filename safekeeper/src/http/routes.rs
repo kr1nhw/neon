@@ -4,6 +4,8 @@ use std::io::Write as _;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 use http_utils::endpoint::{
     self, ChannelWriter, auth_middleware, check_permission_with, profile_cpu_handler,
     profile_heap_handler, prometheus_metrics_handler, request_span,
@@ -91,6 +93,63 @@ async fn tenant_delete_handler(mut request: Request<Body>) -> Result<Response<Bo
         .map(|(ttid, resp)| (format!("{}", ttid.timeline_id), *resp))
         .collect::<HashMap<String, TimelineDeleteResult>>();
     json_response(StatusCode::OK, response_body)
+}
+
+/// M6 推入式下发通道：接收外部推送的明文 DEK 并写入 KeyCache。
+#[derive(serde::Deserialize)]
+struct LakebaseKeyIngestRequest {
+    /// base64 编码的 DEK 明文（必须恰好 32B = AES-256；DEK 固定 32B，D-M4-3）
+    key: String,
+}
+
+async fn lakebase_key_ingest_handler(
+    mut request: Request<Body>,
+) -> Result<Response<Body>, ApiError> {
+    let tenant_id = parse_request_param(&request, "tenant_id")?;
+    let key_version: u32 = parse_request_param(&request, "key_version")?;
+    check_permission(&request, Some(tenant_id))?;
+    let body: LakebaseKeyIngestRequest = json_request(&mut request).await?;
+    let conf = get_conf(&request);
+    let key = BASE64
+        .decode(&body.key)
+        .map_err(|e| ApiError::BadRequest(anyhow::anyhow!("invalid base64 key: {e}")))?;
+    if key.len() != 32 {
+        return Err(ApiError::BadRequest(anyhow::anyhow!(
+            "key material must be exactly 32 bytes, got {}",
+            key.len()
+        )));
+    }
+    if conf.key_service.is_some() {
+        // M6 key-service mode: ingest straight into the shared plaintext
+        // cache (the key source is the storage controller, not the KMS).
+        let k1: [u8; 32] = key
+            .try_into()
+            .map_err(|_| ApiError::BadRequest(anyhow::anyhow!("key must be 32 bytes")))?;
+        let id = neon_kms::KeyId {
+            tenant_id: tenant_id.as_arr(),
+            version: key_version,
+        };
+        conf.key_cache.insert(
+            id,
+            neon_encryption::key::DataKey::new(k1, key_version),
+        );
+    } else {
+        return Err(ApiError::BadRequest(anyhow::anyhow!(
+            "key service is not configured"
+        )));
+    }
+    json_response(StatusCode::OK, serde_json::json!({ "status": "ok" }))
+}
+
+/// P1：加密子系统健康检查（KMS / key DB / 密钥缓存）。
+async fn health_handler(request: Request<Body>) -> Result<Response<Body>, ApiError> {
+    let conf = get_conf(&request);
+    let health = if conf.key_service.is_some() {
+        neon_kms::health::compute_key_service()
+    } else {
+        neon_kms::health::EncryptionHealth::disabled()
+    };
+    json_response(StatusCode::OK, health)
 }
 
 async fn timeline_create_handler(mut request: Request<Body>) -> Result<Response<Body>, ApiError> {
@@ -708,7 +767,7 @@ pub fn make_router(
     if conf.http_auth.is_some() {
         router = router.middleware(auth_middleware(|request| {
             const ALLOWLIST_ROUTES: &[&str] =
-                &["/v1/status", "/metrics", "/profile/cpu", "/profile/heap"];
+                &["/v1/status", "/v1/health", "/metrics", "/profile/cpu", "/profile/heap"];
             if ALLOWLIST_ROUTES.contains(&request.uri().path()) {
                 None
             } else {
@@ -739,6 +798,7 @@ pub fn make_router(
         .get("/profile/cpu", |r| request_span(r, profile_cpu_handler))
         .get("/profile/heap", |r| request_span(r, profile_heap_handler))
         .get("/v1/status", |r| request_span(r, status_handler))
+        .get("/v1/health", |r| request_span(r, health_handler))
         .put("/v1/failpoints", |r| {
             request_span(r, move |r| async {
                 check_permission(&r, None)?;
@@ -754,6 +814,9 @@ pub fn make_router(
         /* END_HADRON */
         .delete("/v1/tenant/:tenant_id", |r| {
             request_span(r, tenant_delete_handler)
+        })
+        .post("/internal/lakebase-keys/:tenant_id/versions/:key_version", |r| {
+            request_span(r, lakebase_key_ingest_handler)
         })
         // Will be used in the future instead of implicit timeline creation
         .post("/v1/tenant/timeline", |r| {

@@ -140,6 +140,31 @@ pub static WAL_STORAGE_OPERATION_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
     )
     .expect("Failed to register safekeeper_wal_storage_operation_seconds histogram vec")
 });
+/// Fine-grained per-stage timing for WAL hot paths (decode/encrypt/write/fsync/segment
+/// open/write/close). Buckets go down to microseconds so CPU-bound crypto stages are
+/// visible next to disk IO.
+pub static WAL_OP_STAGE_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
+    register_histogram_vec!(
+        "safekeeper_wal_op_stage_seconds",
+        "Seconds spent in fine-grained WAL operation stages per record/batch",
+        &["operation"],
+        vec![
+            1e-6, 2e-6, 5e-6, 1e-5, 2e-5, 5e-5, 1e-4, 2e-4, 5e-4, 1e-3, 2e-3, 5e-3, 1e-2,
+            5e-2, 1e-1, 5e-1, 1.0, 5.0,
+        ]
+    )
+    .expect("Failed to register safekeeper_wal_op_stage_seconds histogram vec")
+});
+
+/// WAL 解密失败计数（加密 WAL 读取路径；告警规则见 ops-monitoring.md
+/// §7.1 `CryptoDecryptErrors`）。
+pub static WAL_DECRYPT_ERRORS: Lazy<IntCounter> = Lazy::new(|| {
+    register_int_counter!(
+        "safekeeper_wal_decrypt_errors_total",
+        "Total number of WAL decryption failures while reading WAL"
+    )
+    .expect("Failed to register safekeeper_wal_decrypt_errors_total counter")
+});
 pub static MISC_OPERATION_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "safekeeper_misc_operation_seconds",

@@ -229,7 +229,7 @@ impl GlobalTimelines {
                         TimelineId::from_str(timeline_dir_entry.file_name().to_str().unwrap_or(""))
                     {
                         let ttid = TenantTimelineId::new(tenant_id, timeline_id);
-                        match Timeline::load_timeline(conf.clone(), ttid, wal_backup.clone()) {
+                        match Timeline::load_timeline(conf.clone(), ttid, wal_backup.clone()).await {
                             Ok(tli) => {
                                 let mut shared_state = tli.write_shared_state().await;
                                 self.state
@@ -463,7 +463,7 @@ impl GlobalTimelines {
         // Do the move.
         durable_rename(tmp_path, &timeline_path, !conf.no_sync).await?;
 
-        Timeline::load_timeline(conf, ttid, wal_backup)
+        Timeline::load_timeline(conf, ttid, wal_backup).await
     }
 
     /// Get a timeline from the global map. If it's not present, it doesn't exist on disk,
@@ -742,7 +742,16 @@ pub async fn validate_temp_timeline(
         }
     }
 
-    let wal_store = wal_storage::PhysicalStorage::new(&ttid, path, &control_store, conf.no_sync)?;
+    let crypto = conf.crypto_for(&ttid).await?;
+    let wal_store = wal_storage::PhysicalStorage::new(
+        &ttid,
+        path,
+        &control_store,
+        conf.no_sync,
+        crypto,
+        Some(wal_storage::make_crypto_resolver(Arc::new(conf.clone()), ttid)),
+    )
+    .await?;
 
     let commit_lsn = control_store.commit_lsn;
     let flush_lsn = wal_store.flush_lsn();

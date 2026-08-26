@@ -170,6 +170,14 @@ impl SafekeeperNode {
             args.push("--no-sync".to_owned());
         }
 
+        // 安全默认：safekeeper 加密默认开启，生产必须配置 --key-service-url。
+        // dev/测试需要明文时，通过 NEON_SAFEKEEPER_EXTRA_ARGS 显式传入
+        // "--enable-encryption=false"（与 pageserver 的 EXTRA_ARGS 钩子对称）；
+        // 提交的默认参数不含关闭开关，避免被误拷入生产。
+        if let Ok(extra) = std::env::var("NEON_SAFEKEEPER_EXTRA_ARGS") {
+            args.extend(extra.split_whitespace().map(|s| s.to_string()));
+        }
+
         let broker_endpoint = format!("{}", self.env.broker.client_url());
         args.extend(["--broker-endpoint".to_owned(), broker_endpoint]);
 

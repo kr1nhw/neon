@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 use bytes::Bytes;
 use enumset::EnumSet;
 use futures::future::join_all;
@@ -1311,6 +1313,68 @@ async fn tenant_delete_handler(
         .await?;
 
     json_response(StatusCode::OK, ())
+}
+
+/// P1：加密子系统健康检查（KMS / key DB / 密钥缓存）。
+async fn encryption_health_handler(
+    request: Request<Body>,
+    _cancel: CancellationToken,
+) -> Result<Response<Body>, ApiError> {
+    check_permission(&request, None)?;
+    let state = get_state(&request);
+    let health = if state.conf.key_service.is_some() {
+        neon_kms::health::compute_key_service()
+    } else {
+        neon_kms::health::EncryptionHealth::disabled()
+    };
+    json_response(StatusCode::OK, health)
+}
+
+/// M6 推入式下发通道：接收外部推送的明文 DEK 并写入 KeyCache。
+#[derive(serde::Deserialize)]
+struct LakebaseKeyIngestRequest {
+    /// base64 编码的 DEK 明文（必须恰好 32B = AES-256；DEK 固定 32B，D-M4-3）
+    key: String,
+}
+
+async fn lakebase_key_ingest_handler(
+    mut request: Request<Body>,
+    _cancel: CancellationToken,
+) -> Result<Response<Body>, ApiError> {
+    let tenant_id: TenantId = parse_request_param(&request, "tenant_id")?;
+    let key_version: u32 = parse_request_param(&request, "key_version")?;
+    check_permission(&request, Some(tenant_id))?;
+    let body = json_request::<LakebaseKeyIngestRequest>(&mut request).await?;
+    let state = get_state(&request);
+    let key = BASE64
+        .decode(&body.key)
+        .map_err(|e| ApiError::BadRequest(anyhow::anyhow!("invalid base64 key: {e}")))?;
+    if key.len() != 32 {
+        return Err(ApiError::BadRequest(anyhow::anyhow!(
+            "key material must be exactly 32 bytes, got {}",
+            key.len()
+        )));
+    }
+    if state.conf.key_service.is_some() {
+        // M6 key-service mode: ingest straight into the shared plaintext
+        // cache (the key source is the storage controller, not the KMS).
+        let k1: [u8; 32] = key.try_into().map_err(|_| {
+            ApiError::BadRequest(anyhow::anyhow!("key must be 32 bytes"))
+        })?;
+        let id = neon_kms::KeyId {
+            tenant_id: tenant_id.as_arr(),
+            version: key_version,
+        };
+        state
+            .conf
+            .key_cache
+            .insert(id, neon_encryption::key::DataKey::new(k1, key_version));
+    } else {
+        return Err(ApiError::BadRequest(anyhow::anyhow!(
+            "key service is not configured"
+        )));
+    }
+    json_response(StatusCode::OK, json!({ "status": "ok" }))
 }
 
 /// HTTP endpoint to query the current tenant_size of a tenant.
@@ -4026,6 +4090,10 @@ pub fn make_router(
         .get("/profile/cpu", |r| request_span(r, profile_cpu_handler))
         .get("/profile/heap", |r| request_span(r, profile_heap_handler))
         .get("/v1/status", |r| api_handler(r, status_handler))
+        .get("/v1/health", |r| api_handler(r, encryption_health_handler))
+        .post("/internal/lakebase-keys/:tenant_id/versions/:key_version", |r| {
+            api_handler(r, lakebase_key_ingest_handler)
+        })
         .put("/v1/failpoints", |r| {
             testing_api_handler("manage failpoints", r, failpoints_handler)
         })

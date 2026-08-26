@@ -777,6 +777,80 @@ impl Service {
         &self.http_client
     }
 
+    /// M6：注册/更新 DEK 版本（幂等 upsert，外部推入）并写审计。
+    pub async fn register_lakebase_key(
+        &self,
+        lakebase_tenant_id: String,
+        key_version: i32,
+        key_id: String,
+        enc_key: Vec<u8>,
+        plain_key: Vec<u8>,
+        requester: String,
+    ) -> anyhow::Result<()> {
+        self.persistence
+            .upsert_lakebase_key(&lakebase_tenant_id, key_version, &key_id, &enc_key, &plain_key)
+            .await?;
+        self.persistence
+            .insert_key_access_audit(
+                &lakebase_tenant_id,
+                None,
+                &requester,
+                "register",
+                Some(key_version),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// M6：注册/更新 Neon tenant -> LakeBase tenant 映射（幂等 upsert）并写审计。
+    pub async fn register_tenant_key_mapping(
+        &self,
+        neon_tenant_id: [u8; 16],
+        lakebase_tenant_id: String,
+        requester: String,
+    ) -> anyhow::Result<()> {
+        self.persistence
+            .upsert_tenant_key_mapping(&neon_tenant_id, &lakebase_tenant_id)
+            .await?;
+        self.persistence
+            .insert_key_access_audit(
+                &lakebase_tenant_id,
+                Some(&neon_tenant_id),
+                &requester,
+                "mapping",
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// M6 (key service): fetch the plaintext DEK for a Neon tenant (resolved
+    /// through the tenant -> LakeBase tenant mapping). Returns
+    /// `(lakebase_tenant_id, key_id, plain_key)` when registered.
+    pub async fn get_tenant_plain_key(
+        &self,
+        neon_tenant_id: [u8; 16],
+        key_version: i32,
+        requester: String,
+    ) -> anyhow::Result<Option<(String, String, Vec<u8>)>> {
+        let got = self
+            .persistence
+            .get_tenant_plain_key(&neon_tenant_id, key_version)
+            .await?;
+        if let Some((lakebase, _kid, _plain)) = &got {
+            self.persistence
+                .insert_key_access_audit(
+                    lakebase,
+                    Some(&neon_tenant_id),
+                    &requester,
+                    "get_plain",
+                    Some(key_version),
+                )
+                .await?;
+        }
+        Ok(got)
+    }
+
     /// Called once on startup, this function attempts to contact all pageservers to build an up-to-date
     /// view of the world, and determine which pageservers are responsive.
     #[instrument(skip_all)]
