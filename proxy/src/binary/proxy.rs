@@ -122,6 +122,15 @@ struct ProxyCliArgs {
     /// if this is not local proxy, this toggles whether we accept jwt or passwords for http
     #[clap(long, default_value_t = false, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
     is_auth_broker: bool,
+    /// Enable the LakeBase DB-encryption key refresh trigger (path B).
+    ///
+    /// When enabled, the proxy sends a `POST /internal/lakebase-keys/refresh`
+    /// request to the jobserver whenever a pg client connects directly to a
+    /// LakeBase database, so the jobserver can re-issue the DEK once its
+    /// freshness window (≈1h) has lapsed. The proxy only triggers the refresh;
+    /// it never touches the DEK plaintext. Disabled by default.
+    #[clap(long, default_value_t = false, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
+    lakebase_key_refresh: bool,
     /// path to TLS key for client postgres connections
     ///
     /// tls-key and tls-cert are for backwards compatibility, we can put all certs in one dir
@@ -757,6 +766,7 @@ fn build_config(args: &ProxyCliArgs) -> anyhow::Result<&'static ProxyConfig> {
         http_config,
         authentication_config,
         proxy_protocol_v2: args.proxy_protocol_v2,
+        lakebase_key_refresh: args.lakebase_key_refresh,
         handshake_timeout: args.handshake_timeout,
         wake_compute_retry_config: config::RetryConfig::parse(&args.wake_compute_retry)?,
         connect_compute_locks,

@@ -35,6 +35,7 @@ pub struct ProxyConfig {
     #[cfg(feature = "rest_broker")]
     pub rest_config: RestConfig,
     pub proxy_protocol_v2: ProxyProtocolV2,
+    pub lakebase_key_refresh: bool,
     pub handshake_timeout: Duration,
     pub wake_compute_retry_config: RetryConfig,
     pub connect_compute_locks: ApiLocks<Host>,
