@@ -323,6 +323,12 @@ steps:
               submodule: true
               submodule_with_remote: false
               path: ./code/pgvectorscale
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/timescale/pg_textsearch.git
+              tag: v1.4.0
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/pg_textsearch
           - hwcloud_artifact:
               action: download
           - artget:
