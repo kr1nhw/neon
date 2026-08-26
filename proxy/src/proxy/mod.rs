@@ -133,7 +133,7 @@ pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
             if let ControlPlaneClient::ProxyV1(api) = &**cp {
                 if let Some(db_id) = params.get("database").map(ToString::to_string) {
                     let client = api.clone();
-                    let tenant_id = ctx.get_project_id().map(ToString::to_string);
+                    let tenant_id = ctx.get_project_id().map(|s| s.to_string());
                     let session_id = ctx.session_id();
                     let trigger_reason = "direct connection";
                     tokio::spawn(async move {
