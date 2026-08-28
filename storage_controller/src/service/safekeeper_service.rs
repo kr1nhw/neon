@@ -738,6 +738,9 @@ impl Service {
         // Number of safekeepers in different AZs we are looking for
         let wanted_count = self.config.timeline_safekeeper_count;
 
+        // Phase 1: prefer cross-AZ placement. Pick at most one SK per AZ,
+        // greedily by utilization order. This gives fault isolation when the
+        // deployment has enough AZs.
         let mut sks = Vec::new();
         let mut azs = HashSet::new();
         for (_sk_util, sk_info, az_id) in all_safekeepers.iter() {
@@ -749,11 +752,29 @@ impl Service {
                 break;
             }
         }
+
+        // Phase 2: if cross-AZ selection didn't yield enough SKs (e.g. single-AZ
+        // or fewer AZs than wanted_count), backfill from the remaining SKs in
+        // the same AZs. This keeps cross-AZ preference while allowing single-AZ
+        // deployments to use SC's per-timeline SK placement.
+        if sks.len() < wanted_count {
+            let chosen_ids: HashSet<u64> = sks.iter().map(|s| s.id.0).collect();
+            for (_sk_util, sk_info, _az_id) in all_safekeepers.iter() {
+                if chosen_ids.contains(&sk_info.id.0) {
+                    continue;
+                }
+                sks.push(sk_info.clone());
+                if sks.len() == wanted_count {
+                    break;
+                }
+            }
+        }
+
         if sks.len() == wanted_count {
             Ok(sks)
         } else {
             Err(ApiError::InternalServerError(anyhow::anyhow!(
-                "couldn't find {wanted_count} safekeepers in different AZs for new timeline (found: {}, total active: {})",
+                "couldn't find {wanted_count} safekeepers for new timeline (found: {}, total active: {})",
                 sks.len(),
                 all_safekeepers.len(),
             )))
