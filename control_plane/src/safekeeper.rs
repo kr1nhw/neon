@@ -366,14 +366,22 @@ fn encryption_args(
                     conf.id
                 );
             };
+            args.push("--enable-encryption=true".to_owned());
             args.extend(["--key-service-url".to_owned(), url.to_string()]);
+            if let Some(token_file) = &conf.key_service_token_file {
+                args.extend(["--key-service-token-file".to_owned(), token_file.clone()]);
+            }
         }
         EncryptionMode::Default => {
             // Follow the safekeeper binary's secure default (encryption on).
             // Pass the URL when configured; without it the binary itself refuses
             // to start (fail-fast) rather than silently falling back to plaintext.
             if let Some(url) = &key_service_url {
+                args.push("--enable-encryption=true".to_owned());
                 args.extend(["--key-service-url".to_owned(), url.to_string()]);
+                if let Some(token_file) = &conf.key_service_token_file {
+                    args.extend(["--key-service-token-file".to_owned(), token_file.clone()]);
+                }
             }
         }
     }
