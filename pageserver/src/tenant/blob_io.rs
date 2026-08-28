@@ -324,7 +324,8 @@ async fn decrypt_blob_payload_inner(
             "encrypted blob payload too short",
         ));
     }
-    let desc = KeyDescriptor::from_bytes(&payload[..KEY_DESCRIPTOR_LEN]);
+    let desc = KeyDescriptor::from_bytes(&payload[..KEY_DESCRIPTOR_LEN])
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     if desc.is_unencrypted() {
         // 旧格式/未加密 blob：透传
         return Ok(());

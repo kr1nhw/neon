@@ -8,6 +8,25 @@ use crate::encryption::constants::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeyDescriptor(pub u32);
 
+/// 反序列化 KeyDescriptor 失败的错误。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyDescriptorError {
+    /// 输入字节数不足 4 字节。
+    TooShort { len: usize },
+}
+
+impl std::fmt::Display for KeyDescriptorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooShort { len } => {
+                write!(f, "KeyDescriptor requires 4 bytes, got {len}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for KeyDescriptorError {}
+
 impl KeyDescriptor {
     /// 编码 algorithm 和 key_version 为 KeyDescriptor
     pub fn encode(algorithm: u8, key_version: u32) -> Self {
@@ -20,10 +39,14 @@ impl KeyDescriptor {
         self.0.to_be_bytes()
     }
 
-    /// 从 4 字节（大端序）反序列化
-    pub fn from_bytes(b: &[u8]) -> Self {
-        assert!(b.len() >= 4, "KeyDescriptor requires 4 bytes");
-        KeyDescriptor(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    /// 从 4 字节（大端序）反序列化；输入不足 4 字节时返回错误而不是 panic。
+    pub fn from_bytes(b: &[u8]) -> Result<Self, KeyDescriptorError> {
+        let src = b
+            .get(..4)
+            .ok_or_else(|| KeyDescriptorError::TooShort { len: b.len() })?;
+        let mut bytes = [0u8; 4];
+        bytes.copy_from_slice(src);
+        Ok(KeyDescriptor(u32::from_be_bytes(bytes)))
     }
 
     /// 提取 algorithm 字段（bits 31..24）
@@ -63,8 +86,19 @@ mod tests {
         assert_eq!(kd.key_version(), 42);
 
         let bytes = kd.to_bytes();
-        let kd2 = KeyDescriptor::from_bytes(&bytes);
+        let kd2 = KeyDescriptor::from_bytes(&bytes).unwrap();
         assert_eq!(kd, kd2);
+    }
+
+    #[test]
+    fn from_bytes_rejects_short_input() {
+        for len in 0..4 {
+            let short = vec![0u8; len];
+            assert_eq!(
+                KeyDescriptor::from_bytes(&short),
+                Err(KeyDescriptorError::TooShort { len })
+            );
+        }
     }
 
     #[test]

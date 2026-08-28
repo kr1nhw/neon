@@ -335,7 +335,7 @@ mod tests {
         let id = id(1);
         cache.insert(id.clone(), dk(1));
         let k = cache.get(&id).expect("cached");
-        assert_eq!(k.k1, [1; 32]);
+        assert_eq!(k.key_bytes(), &[1; 32]);
     }
 
     #[test]

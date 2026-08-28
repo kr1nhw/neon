@@ -35,7 +35,7 @@ pub const DEK_VERSION: u32 = 1;
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct DataKey {
     /// AES-256 数据密钥（32B）。
-    pub k1: [u8; 32],
+    k1: [u8; 32],
     /// DEK 版本（key_version）。当前恒为 [`DEK_VERSION`]（=1，D-M4-3 不轮换）。
     pub version: u32,
 }
@@ -58,6 +58,11 @@ impl DataKey {
     pub fn to_bytes(&self) -> [u8; 32] {
         self.k1
     }
+
+    /// Get a reference to the key bytes.
+    pub fn key_bytes(&self) -> &[u8; 32] {
+        &self.k1
+    }
 }
 
 impl std::fmt::Debug for DataKey {
@@ -78,7 +83,7 @@ mod tests {
         let dk = DataKey::new([0x42; 32], DEK_VERSION);
         let bytes = dk.to_bytes();
         let recovered = DataKey::from_bytes(bytes, DEK_VERSION);
-        assert_eq!(recovered.k1, [0x42; 32]);
+        assert_eq!(recovered.key_bytes(), &[0x42; 32]);
         assert_eq!(recovered.version, DEK_VERSION);
     }
 }

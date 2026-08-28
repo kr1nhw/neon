@@ -586,15 +586,23 @@ fn start_pageserver(
     // 后台密钥缓存清理：TTL 到期条目即使无访问也会被及时释放
     // （间隔由 --key-cache-sweep-interval-seconds 配置；0 = 不启动）。
     if let Some(sweep_interval) = conf.key_cache_sweep_interval {
-        let cache = Arc::clone(&conf.key_cache);
-        BACKGROUND_RUNTIME.handle().spawn(async move {
-            let mut ticker = tokio::time::interval(sweep_interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                ticker.tick().await;
-                cache.purge_expired();
-            }
-        });
+        // 防御性检查：即使上游误构造出 Some(零间隔)（tokio 的
+        // interval 要求 period 非零），也绝不启动 0 间隔的定时器。
+        if sweep_interval.is_zero() {
+            tracing::warn!(
+                "key_cache_sweep_interval is zero; background key-cache sweeper disabled"
+            );
+        } else {
+            let cache = Arc::clone(&conf.key_cache);
+            BACKGROUND_RUNTIME.handle().spawn(async move {
+                let mut ticker = tokio::time::interval(sweep_interval);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    ticker.tick().await;
+                    cache.purge_expired();
+                }
+            });
+        }
     }
 
     // Up to this point no significant I/O has been done: this should have been fast.  Record

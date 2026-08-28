@@ -54,7 +54,7 @@ impl LayerCrypto {
         dk: DataKey,
         resolver: Option<Arc<LayerKeyResolver>>,
     ) -> Self {
-        let cipher = Aes256GcmSivCipher::new(&dk.k1);
+        let cipher = Aes256GcmSivCipher::new(dk.key_bytes());
         let key_version = dk.version;
         Self {
             cipher,
