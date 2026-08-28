@@ -233,7 +233,7 @@ pub async fn find_end_of_wal(
     data_dir: &Path,
     wal_seg_size: usize,
     start_lsn: Lsn, // start reading WAL at this point; must point at record start_lsn.
-    segment_info: Option<&(dyn Fn(&[u8]) -> (usize, u32) + Send + Sync)>,
+    segment_info: Option<&(dyn Fn(&[u8]) -> anyhow::Result<(usize, Option<u32>)> + Send + Sync)>,
     decryptor_for_version: Option<
         &(dyn Fn(
             u32,
@@ -271,28 +271,28 @@ pub async fn find_end_of_wal(
                 return Ok(result);
             }
             Some(mut segment) => {
-                // 检测明文前缀与密钥版本（加密 segment 前缀 "NEK1" + u32 版本；
-                // 数据从偏移 prefix_len 开始；明文/旧格式无前缀）。
+                // 检测明文前缀与密钥版本（加密 segment 前缀 "NEK1" + u32 版本，
+                // 数据从偏移 prefix_len 开始；明文 segment 无密钥版本）。
                 let (prefix_len, version) = match segment_info {
                     Some(f) => {
                         let mut head = [0u8; 8];
                         segment.seek(SeekFrom::Start(0))?;
                         let n = segment.read(&mut head)?;
-                        f(&head[..n])
+                        f(&head[..n])?
                     }
-                    None => (0, 1),
+                    None => (0, None),
                 };
-                // 按版本解析解密器（每版本缓存一次）。
-                let version_decryptor = match decryptor_for_version {
-                    Some(resolve) => {
-                        if !version_decryptors.contains_key(&version) {
-                            if let Some(d) = resolve(version).await? {
-                                version_decryptors.insert(version, d);
+                // 按版本解析解密器（每版本缓存一次）；明文 segment 无版本，不解密。
+                let version_decryptor = match (decryptor_for_version, version) {
+                    (Some(resolve), Some(v)) => {
+                        if !version_decryptors.contains_key(&v) {
+                            if let Some(d) = resolve(v).await? {
+                                version_decryptors.insert(v, d);
                             }
                         }
-                        version_decryptors.get(&version).map(|d| d.as_ref())
+                        version_decryptors.get(&v).map(|d| d.as_ref())
                     }
-                    None => None,
+                    _ => None,
                 };
                 let seg_offs = curr_lsn.segment_offset(wal_seg_size);
                 segment.seek(SeekFrom::Start(seg_offs as u64 + prefix_len as u64))?;

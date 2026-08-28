@@ -84,21 +84,21 @@ pub fn make_crypto_resolver(
 }
 
 /// 供 `find_end_of_wal` 使用的每 segment 信息检测：返回 `(prefix_len, key_version)`。
-fn segment_info_for(head: &[u8]) -> (usize, u32) {
-    match detect_segment_encryption(head) {
-        SegmentEncryption::Plaintext => (0, 1),
-        SegmentEncryption::Encrypted { version, prefix_len } => (prefix_len, version),
-    }
+fn segment_info_for(head: &[u8]) -> anyhow::Result<(usize, Option<u32>)> {
+    Ok(match detect_segment_encryption(head)? {
+        SegmentEncryption::Plaintext => (0, None),
+        SegmentEncryption::Encrypted { version, prefix_len } => (prefix_len, Some(version)),
+    })
 }
 
 /// 读取 segment 文件头并检测加密形态，返回 `(prefix_len, key_version)`。
-async fn detect_segment_head(file: &mut File) -> Result<(usize, u32)> {
+async fn detect_segment_head(file: &mut File) -> Result<(usize, Option<u32>)> {
     let mut head = [0u8; 8];
     file.seek(SeekFrom::Start(0)).await?;
     let n = file.read(&mut head).await?;
-    Ok(match detect_segment_encryption(&head[..n]) {
-        SegmentEncryption::Plaintext => (0, 1),
-        SegmentEncryption::Encrypted { version, prefix_len } => (prefix_len, version),
+    Ok(match detect_segment_encryption(&head[..n])? {
+        SegmentEncryption::Plaintext => (0, None),
+        SegmentEncryption::Encrypted { version, prefix_len } => (prefix_len, Some(version)),
     })
 }
 
@@ -260,10 +260,18 @@ impl PhysicalStorage {
         } else {
             let version = PgMajorVersion::try_from(state.server.pg_version).unwrap();
             // 每 segment 检测 `(prefix_len, key_version)`。
-            let segment_info: Option<&(dyn Fn(&[u8]) -> (usize, u32) + Send + Sync)> = crypto
-                .as_ref()
-                .map(|_| &segment_info_for as &(dyn Fn(&[u8]) -> (usize, u32) + Send + Sync));
+            let segment_info: Option<
+                &(dyn Fn(&[u8]) -> anyhow::Result<(usize, Option<u32>)> + Send + Sync),
+            > = crypto.as_ref().map(|_| {
+                &segment_info_for
+                    as &(dyn Fn(&[u8]) -> anyhow::Result<(usize, Option<u32>)> + Send + Sync)
+            });
             // 按版本异步解析解密器：当前版本直接用 crypto，旧版本经 resolver 取 DK。
+            // crypto 为 Some 时才构造 resolver；当前密钥版本直接取自 crypto，不回退默认 version 1。
+            let current_key_version = crypto
+                .as_ref()
+                .expect("decryptor resolver is only built when crypto is enabled")
+                .key_version();
             let decryptor_resolver: Option<VersionDecryptorResolver> = crypto.as_ref().map(|_| {
                 let crypto = crypto.clone();
                 let resolver = crypto_resolver.clone();
@@ -281,7 +289,7 @@ impl PhysicalStorage {
                     let crypto = crypto.clone();
                     let resolver = resolver.clone();
                     Box::pin(async move {
-                        let c = if ver == crypto.as_ref().map(|c| c.key_version()).unwrap_or(1) {
+                        let c = if ver == current_key_version {
                             crypto.clone()
                         } else if let Some(r) = resolver {
                             r(ver).await?
@@ -421,7 +429,10 @@ impl PhysicalStorage {
         for path in [&wal_file_path, &wal_file_partial_path] {
             if let Ok(mut file) = File::open(path).await {
                 let (_, version) = detect_segment_head(&mut file).await?;
-                return self.crypto_for_version(version).await;
+                return match version {
+                    Some(v) => self.crypto_for_version(v).await,
+                    None => Ok(None),
+                };
             }
         }
         // 新 segment：当前版本
@@ -520,8 +531,11 @@ impl PhysicalStorage {
             let (mut file, is_partial) = self.open_or_create(segno).await?;
             assert!(is_partial, "unexpected write into non-partial segment file");
             let (prefix_len, version) = detect_segment_head(&mut file).await?;
-            // 钉住该 segment 的密钥版本（轮换只影响新建 segment）。
-            self.file_crypto = self.crypto_for_version(version).await?;
+            // 钉住该 segment 的密钥版本（轮换只影响新建 segment）；明文 segment 不设 crypto。
+            self.file_crypto = match version {
+                Some(v) => self.crypto_for_version(v).await?,
+                None => None,
+            };
             file.seek(SeekFrom::Start((xlogoff + prefix_len) as u64)).await?;
             file
         };
@@ -1123,7 +1137,10 @@ impl WalReader {
             let res = open_wal_file(&self.timeline_dir, segno, self.wal_seg_size).await?;
             if let Some((mut file, _)) = res {
                 let (prefix_len, version) = detect_segment_head(&mut file).await?;
-                self.wal_segment_crypto = self.crypto_for_version(version).await?;
+                self.wal_segment_crypto = match version {
+                    Some(v) => self.crypto_for_version(v).await?,
+                    None => None,
+                };
                 file.seek(SeekFrom::Start((xlogoff + prefix_len) as u64)).await?;
                 return Ok(Box::pin(file));
             } else {
@@ -1138,11 +1155,14 @@ impl WalReader {
             let mut head_stream = read_object(&storage, &remote_wal_file_path, 0).await?;
             let mut head = [0u8; 8];
             let n = head_stream.read(&mut head).await?;
-            let (prefix_len, version) = match detect_segment_encryption(&head[..n]) {
-                SegmentEncryption::Plaintext => (0, 1),
-                SegmentEncryption::Encrypted { version, prefix_len } => (prefix_len, version),
+            let (prefix_len, version) = match detect_segment_encryption(&head[..n])? {
+                SegmentEncryption::Plaintext => (0, None),
+                SegmentEncryption::Encrypted { version, prefix_len } => (prefix_len, Some(version)),
             };
-            self.wal_segment_crypto = self.crypto_for_version(version).await?;
+            self.wal_segment_crypto = match version {
+                Some(v) => self.crypto_for_version(v).await?,
+                None => None,
+            };
             return read_object(
                 &storage,
                 &remote_wal_file_path,
@@ -1323,7 +1343,7 @@ mod tests {
 
         // M4：验证 segment 文件头是明文版本前缀（NEK1 + version）
         assert_eq!(
-            detect_segment_encryption(&disk_bytes[..WAL_SEGMENT_PREFIX_LEN]),
+            detect_segment_encryption(&disk_bytes[..WAL_SEGMENT_PREFIX_LEN]).unwrap(),
             SegmentEncryption::Encrypted {
                 version: crypto.key_version(),
                 prefix_len: WAL_SEGMENT_PREFIX_LEN

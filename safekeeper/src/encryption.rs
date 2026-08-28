@@ -20,7 +20,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 /// 不再保留 64B k1‖k2 兼容。
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct SkDk {
-    pub k1: [u8; 32],
+    k1: [u8; 32],
 }
 
 impl SkDk {
@@ -37,6 +37,11 @@ impl SkDk {
     /// Convert to a 32-byte array
     pub fn to_bytes(&self) -> [u8; 32] {
         self.k1
+    }
+
+    /// Get a reference to the key bytes.
+    pub fn key_bytes(&self) -> &[u8; 32] {
+        &self.k1
     }
 }
 
@@ -61,7 +66,7 @@ impl BaseIv {
 pub const WAL_SEGMENT_SIZE: u64 = 16 * 1024 * 1024;
 
 /// M4：加密 WAL segment 的明文版本前缀长度（`[magic "NEK1" 4B][key_version u32 BE 4B]`）。
-/// 前缀在 segment 文件创建时写入一次，旧格式加密 segment（无前缀）按 version=1 兼容。
+/// 前缀在 segment 文件创建时写入一次。
 pub const WAL_SEGMENT_PREFIX_LEN: usize = 8;
 
 /// 加密 segment 前缀魔数。
@@ -91,25 +96,25 @@ pub fn encode_segment_prefix(version: u32) -> [u8; WAL_SEGMENT_PREFIX_LEN] {
 ///
 /// - `"NEK1"` → 新格式加密 segment，版本取 `[4..8]`，数据从偏移 8 开始；
 /// - XLOG 魔数 → 明文 segment；
-/// - 其他 → 旧格式加密 segment（M1，无前缀），按 version=1、偏移 0 处理。
-pub fn detect_segment_encryption(head: &[u8]) -> SegmentEncryption {
+/// - 其他 → 无法识别的 segment 头，返回错误（不再按旧格式 v1 猜测）。
+pub fn detect_segment_encryption(head: &[u8]) -> Result<SegmentEncryption, EncryptionError> {
+    // NEK1 self-describes a new-format encrypted segment, whose 8-byte
+    // plaintext prefix (magic + key version) is part of the format contract.
+    // A shorter head means the segment file is truncated/corrupt; surface an
+    // error instead of silently defaulting to version 1.
     if head.len() >= 4 && head[..4] == WAL_SEGMENT_MAGIC {
-        let version = if head.len() >= 8 {
-            u32::from_be_bytes(head[4..8].try_into().unwrap())
-        } else {
-            1
-        };
-        SegmentEncryption::Encrypted {
+        if head.len() < WAL_SEGMENT_PREFIX_LEN {
+            return Err(EncryptionError::TruncatedSegmentHeader(head.len()));
+        }
+        let version = u32::from_be_bytes(head[4..8].try_into().unwrap());
+        Ok(SegmentEncryption::Encrypted {
             version,
             prefix_len: WAL_SEGMENT_PREFIX_LEN,
-        }
+        })
     } else if head.len() >= 2 && head[..2] == XLOG_PAGE_MAGIC_LE {
-        SegmentEncryption::Plaintext
+        Ok(SegmentEncryption::Plaintext)
     } else {
-        SegmentEncryption::Encrypted {
-            version: 1,
-            prefix_len: 0,
-        }
+        Err(EncryptionError::UnsupportedSegmentFormat)
     }
 }
 
@@ -150,9 +155,7 @@ pub trait WalCrypto: Send + Sync + std::fmt::Debug {
     fn encrypt(&self, lsn: u64, plaintext: &[u8]) -> Result<Vec<u8>, EncryptionError>;
     fn decrypt(&self, lsn: u64, ciphertext: &[u8]) -> Result<Vec<u8>, EncryptionError>;
     /// 本 crypto 实例对应的数据密钥版本（写入 segment 前缀用）。
-    fn key_version(&self) -> u32 {
-        1
-    }
+    fn key_version(&self) -> u32;
 }
 
 /// Adapter that wraps a `WalCrypto` trait object as a `postgres_ffi::WalDecryptor`.
@@ -195,6 +198,16 @@ pub enum EncryptionError {
 
     #[error("AES-CTR decryption failed: {0}")]
     DecryptionFailed(String),
+
+    #[error(
+        "truncated encrypted segment header: NEK1 magic present but only {0} bytes read (need at least 8)"
+    )]
+    TruncatedSegmentHeader(usize),
+
+    #[error(
+        "unrecognized WAL segment header: neither NEK1 magic nor XLOG page magic; legacy M1 prefixless encrypted segments are no longer supported"
+    )]
+    UnsupportedSegmentFormat,
 }
 
 /// Core AES-256-CTR WAL crypto engine (production path).
@@ -248,6 +261,10 @@ impl CtrWalCrypto {
 }
 
 impl WalCrypto for CtrWalCrypto {
+    fn key_version(&self) -> u32 {
+        neon_encryption::key::DEK_VERSION
+    }
+
     fn encrypt(&self, lsn: u64, plaintext: &[u8]) -> Result<Vec<u8>, EncryptionError> {
         if plaintext.is_empty() {
             return Err(EncryptionError::DataTooShort(0));
@@ -255,7 +272,7 @@ impl WalCrypto for CtrWalCrypto {
 
         let segment_number = self.segment_number(lsn);
         let segment_id = derive_segment_id(self.timeline_id, segment_number);
-        let cipher = Aes256CtrCipher::new(&self.sk_dk.k1);
+        let cipher = Aes256CtrCipher::new(self.sk_dk.key_bytes());
         let mut ciphertext = plaintext.to_vec();
 
         let base_block = self.block_index(lsn);
@@ -276,7 +293,7 @@ impl WalCrypto for CtrWalCrypto {
 
         let segment_number = self.segment_number(lsn);
         let segment_id = derive_segment_id(self.timeline_id, segment_number);
-        let cipher = Aes256CtrCipher::new(&self.sk_dk.k1);
+        let cipher = Aes256CtrCipher::new(self.sk_dk.key_bytes());
         let mut plaintext = ciphertext.to_vec();
 
         let base_block = self.block_index(lsn);
@@ -375,7 +392,7 @@ mod tests {
         assert_eq!(u32::from_be_bytes(prefix[4..].try_into().unwrap()), 2);
 
         assert_eq!(
-            detect_segment_encryption(&prefix),
+            detect_segment_encryption(&prefix).unwrap(),
             SegmentEncryption::Encrypted {
                 version: 2,
                 prefix_len: WAL_SEGMENT_PREFIX_LEN
@@ -387,20 +404,40 @@ mod tests {
     fn test_detect_plaintext_xlog_magic() {
         // XLOG_PAGE_MAGIC = 0xD100，小端存储 → 前两字节 00 D1
         let head = [0x00, 0xD1, 0x00, 0x00];
-        assert_eq!(detect_segment_encryption(&head), SegmentEncryption::Plaintext);
+        assert_eq!(
+            detect_segment_encryption(&head).unwrap(),
+            SegmentEncryption::Plaintext
+        );
     }
 
     #[test]
-    fn test_detect_legacy_encrypted_defaults_to_v1() {
-        // 旧格式（M1）加密 segment：首字节是密文，非 NEK1 也非 XLOG 魔数 → v1 + 无前缀
+    fn test_detect_unknown_head_errors() {
+        // 既非 NEK1 也非 XLOG 魔数的头部是未知/损坏格式，必须报错，
+        // 不再按旧格式 M1 静默假设 version=1。
         let head = [0xA3, 0x7F, 0x11, 0x55];
-        assert_eq!(
+        assert!(matches!(
             detect_segment_encryption(&head),
-            SegmentEncryption::Encrypted {
-                version: 1,
-                prefix_len: 0
-            }
-        );
+            Err(EncryptionError::UnsupportedSegmentFormat)
+        ));
+        // 空头部同样报错。
+        assert!(matches!(
+            detect_segment_encryption(&[]),
+            Err(EncryptionError::UnsupportedSegmentFormat)
+        ));
+    }
+
+    #[test]
+    fn test_detect_truncated_nek1_errors() {
+        // NEK1 magic without the full 8-byte prefix must be an error, not a
+        // silent fallback to version 1 (truncated/corrupt segment).
+        let mut head = [0u8; WAL_SEGMENT_PREFIX_LEN];
+        head[..4].copy_from_slice(&WAL_SEGMENT_MAGIC);
+        for len in 4..WAL_SEGMENT_PREFIX_LEN {
+            assert!(matches!(
+                detect_segment_encryption(&head[..len]),
+                Err(EncryptionError::TruncatedSegmentHeader(_))
+            ));
+        }
     }
 
     #[test]
@@ -411,7 +448,7 @@ mod tests {
         let bytes = sk_dk.to_bytes();
         let recovered = SkDk::from_bytes(bytes);
 
-        assert_eq!(recovered.k1, k1);
+        assert_eq!(recovered.key_bytes(), &k1);
     }
 
     #[test]
