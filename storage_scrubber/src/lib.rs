@@ -267,6 +267,10 @@ impl BucketConfig {
                 config.container_name, config.storage_account, config.container_region
             ),
             RemoteStorageKind::GCS(config) => format!("bucket {}", config.bucket_name),
+            RemoteStorageKind::OBS(config) => format!(
+                "bucket {}, endpoint {}, region {}",
+                config.bucket_name, config.endpoint, config.bucket_region
+            ),
         }
     }
     pub fn bucket_name(&self) -> Option<&str> {
@@ -383,6 +387,9 @@ async fn init_remote(
         }
         RemoteStorageKind::LocalFs { .. } => (),
         RemoteStorageKind::GCS(config) => {
+            config.prefix_in_bucket.get_or_insert(default_prefix);
+        }
+        RemoteStorageKind::OBS(config) => {
             config.prefix_in_bucket.get_or_insert(default_prefix);
         }
     }

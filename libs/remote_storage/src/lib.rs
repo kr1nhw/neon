@@ -15,6 +15,7 @@ mod error;
 mod gcs_bucket;
 mod local_fs;
 mod metrics;
+mod obs_bucket;
 mod s3_bucket;
 mod simulate_failures;
 mod support;
@@ -46,9 +47,12 @@ use tracing::info;
 pub use self::azure_blob::AzureBlobStorage;
 pub use self::gcs_bucket::GCSBucket;
 pub use self::local_fs::LocalFs;
+pub use self::obs_bucket::OBSBucket;
 pub use self::s3_bucket::S3Bucket;
 pub use self::simulate_failures::UnreliableWrapper;
-pub use crate::config::{AzureConfig, GCSConfig, RemoteStorageConfig, RemoteStorageKind, S3Config};
+pub use crate::config::{
+    AzureConfig, GCSConfig, ObsConfig, RemoteStorageConfig, RemoteStorageKind, S3Config,
+};
 
 /// Default concurrency limit for S3 operations
 ///
@@ -84,6 +88,14 @@ pub const MAX_KEYS_PER_DELETE_S3: usize = 1000;
 pub const MAX_KEYS_PER_DELETE_AZURE: usize = 256;
 
 pub const MAX_KEYS_PER_DELETE_GCS: usize = 1000;
+
+/// OBS supports up to 1000 objects per batch delete request.
+/// <https://support.huaweicloud.com/intl/en-us/api-obs/obs_02_0009.html>
+pub const MAX_KEYS_PER_DELETE_OBS: usize = 1000;
+
+/// Default concurrency limit for OBS operations.
+/// Set analogously to the S3 limit.
+pub const DEFAULT_REMOTE_STORAGE_OBS_CONCURRENCY_LIMIT: usize = 100;
 
 const REMOTE_STORAGE_PREFIX_SEPARATOR: char = '/';
 
@@ -530,6 +542,7 @@ pub enum GenericRemoteStorage<Other: Clone = Arc<UnreliableWrapper>> {
     AzureBlob(Arc<AzureBlobStorage>),
     Unreliable(Other),
     GCS(Arc<GCSBucket>),
+    OBS(Arc<OBSBucket>),
 }
 
 impl<Other: RemoteStorage> GenericRemoteStorage<Arc<Other>> {
@@ -547,6 +560,7 @@ impl<Other: RemoteStorage> GenericRemoteStorage<Arc<Other>> {
             Self::AzureBlob(s) => s.list(prefix, mode, max_keys, cancel).await,
             Self::Unreliable(s) => s.list(prefix, mode, max_keys, cancel).await,
             Self::GCS(s) => s.list(prefix, mode, max_keys, cancel).await,
+            Self::OBS(s) => s.list(prefix, mode, max_keys, cancel).await,
         }
     }
 
@@ -565,6 +579,7 @@ impl<Other: RemoteStorage> GenericRemoteStorage<Arc<Other>> {
             Self::AzureBlob(s) => Box::pin(s.list_streaming(prefix, mode, max_keys, cancel)),
             Self::Unreliable(s) => Box::pin(s.list_streaming(prefix, mode, max_keys, cancel)),
             Self::GCS(s) => Box::pin(s.list_streaming(prefix, mode, max_keys, cancel)),
+            Self::OBS(s) => Box::pin(s.list_streaming(prefix, mode, max_keys, cancel)),
         }
     }
 
@@ -582,6 +597,7 @@ impl<Other: RemoteStorage> GenericRemoteStorage<Arc<Other>> {
             Self::AzureBlob(s) => s.list_versions(prefix, mode, max_keys, cancel).await,
             Self::Unreliable(s) => s.list_versions(prefix, mode, max_keys, cancel).await,
             Self::GCS(s) => s.list_versions(prefix, mode, max_keys, cancel).await,
+            Self::OBS(s) => s.list_versions(prefix, mode, max_keys, cancel).await,
         }
     }
 
@@ -597,6 +613,7 @@ impl<Other: RemoteStorage> GenericRemoteStorage<Arc<Other>> {
             Self::AzureBlob(s) => s.head_object(key, cancel).await,
             Self::Unreliable(s) => s.head_object(key, cancel).await,
             Self::GCS(s) => s.head_object(key, cancel).await,
+            Self::OBS(s) => s.head_object(key, cancel).await,
         }
     }
 
@@ -615,6 +632,7 @@ impl<Other: RemoteStorage> GenericRemoteStorage<Arc<Other>> {
             Self::AzureBlob(s) => s.upload(from, data_size_bytes, to, metadata, cancel).await,
             Self::Unreliable(s) => s.upload(from, data_size_bytes, to, metadata, cancel).await,
             Self::GCS(s) => s.upload(from, data_size_bytes, to, metadata, cancel).await,
+            Self::OBS(s) => s.upload(from, data_size_bytes, to, metadata, cancel).await,
         }
     }
 
@@ -631,6 +649,7 @@ impl<Other: RemoteStorage> GenericRemoteStorage<Arc<Other>> {
             Self::AzureBlob(s) => s.download(from, opts, cancel).await,
             Self::Unreliable(s) => s.download(from, opts, cancel).await,
             Self::GCS(s) => s.download(from, opts, cancel).await,
+            Self::OBS(s) => s.download(from, opts, cancel).await,
         }
     }
 
@@ -646,6 +665,7 @@ impl<Other: RemoteStorage> GenericRemoteStorage<Arc<Other>> {
             Self::AzureBlob(s) => s.delete(path, cancel).await,
             Self::Unreliable(s) => s.delete(path, cancel).await,
             Self::GCS(s) => s.delete(path, cancel).await,
+            Self::OBS(s) => s.delete(path, cancel).await,
         }
     }
 
@@ -661,6 +681,7 @@ impl<Other: RemoteStorage> GenericRemoteStorage<Arc<Other>> {
             Self::AzureBlob(s) => s.delete_objects(paths, cancel).await,
             Self::Unreliable(s) => s.delete_objects(paths, cancel).await,
             Self::GCS(s) => s.delete_objects(paths, cancel).await,
+            Self::OBS(s) => s.delete_objects(paths, cancel).await,
         }
     }
 
@@ -672,6 +693,7 @@ impl<Other: RemoteStorage> GenericRemoteStorage<Arc<Other>> {
             Self::AzureBlob(s) => s.max_keys_per_delete(),
             Self::Unreliable(s) => s.max_keys_per_delete(),
             Self::GCS(s) => s.max_keys_per_delete(),
+            Self::OBS(s) => s.max_keys_per_delete(),
         }
     }
 
@@ -687,6 +709,7 @@ impl<Other: RemoteStorage> GenericRemoteStorage<Arc<Other>> {
             Self::AzureBlob(s) => s.delete_prefix(prefix, cancel).await,
             Self::Unreliable(s) => s.delete_prefix(prefix, cancel).await,
             Self::GCS(s) => s.delete_prefix(prefix, cancel).await,
+            Self::OBS(s) => s.delete_prefix(prefix, cancel).await,
         }
     }
 
@@ -703,6 +726,7 @@ impl<Other: RemoteStorage> GenericRemoteStorage<Arc<Other>> {
             Self::AzureBlob(s) => s.copy(from, to, cancel).await,
             Self::Unreliable(s) => s.copy(from, to, cancel).await,
             Self::GCS(s) => s.copy(from, to, cancel).await,
+            Self::OBS(s) => s.copy(from, to, cancel).await,
         }
     }
 
@@ -733,6 +757,10 @@ impl<Other: RemoteStorage> GenericRemoteStorage<Arc<Other>> {
                     .await
             }
             Self::GCS(s) => {
+                s.time_travel_recover(prefix, timestamp, done_if_after, cancel, complexity_limit)
+                    .await
+            }
+            Self::OBS(s) => {
                 s.time_travel_recover(prefix, timestamp, done_if_after, cancel, complexity_limit)
                     .await
             }
@@ -810,6 +838,18 @@ impl GenericRemoteStorage {
                 );
                 Self::GCS(Arc::new(GCSBucket::new(gcs_config, timeout).await?))
             }
+            RemoteStorageKind::OBS(obs_config) => {
+                let access_key_id = std::env::var("OBS_ACCESS_KEY_ID")
+                    .unwrap_or_else(|_| "<none>".into());
+                info!(
+                    "Using OBS bucket '{}' at endpoint '{}' in region '{}' as a remote storage, prefix in bucket: '{:?}', access_key_id: {access_key_id}",
+                    obs_config.bucket_name,
+                    obs_config.endpoint,
+                    obs_config.bucket_region,
+                    obs_config.prefix_in_bucket,
+                );
+                Self::OBS(Arc::new(OBSBucket::new(obs_config, timeout).await?))
+            }
         })
     }
 
@@ -846,6 +886,7 @@ impl GenericRemoteStorage {
             Self::AzureBlob(s) => Some(s.container_name()),
             Self::Unreliable(_s) => None,
             Self::GCS(s) => Some(s.bucket_name()),
+            Self::OBS(s) => Some(s.bucket_name()),
         }
     }
 }
