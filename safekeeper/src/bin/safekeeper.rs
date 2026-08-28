@@ -273,7 +273,7 @@ struct Args {
     enable_encryption: bool,
     /// Storage controller key-service URL (M6): fetch plaintext DEKs from
     /// the storage controller instead of the KMS. Requires --enable-encryption.
-    #[arg(long)]
+    #[arg(long, required_if_eq("enable_encryption", "true"))]
     key_service_url: Option<url::Url>,
     /// 访问 storage controller key service 时使用的应用 JWT 令牌文件
     /// （B17：控制面/管理面持私钥签发 scope=admin 的 JWT；SC 配公钥验证）。
