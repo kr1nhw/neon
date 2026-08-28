@@ -11,23 +11,45 @@
 use aes_gcm_siv::aead::generic_array::GenericArray;
 use aes_gcm_siv::aead::{Aead, KeyInit, Payload};
 use aes_gcm_siv::Aes256GcmSiv;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::Zeroize;
 
 /// GCM-SIV 认证 tag 长度（字节）。
 pub const TAG_LEN: usize = 16;
 /// GCM-SIV nonce 长度（字节）。
 pub const NONCE_LEN: usize = 12;
 
-/// AES-256-GCM-SIV 加密实例（持有 32B 密钥）。
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+/// AES-256-GCM-SIV 加密实例（持有预计算的 cipher 实例 + 原始密钥用于 drop 时擦除）。
+///
+/// cipher 缓存避免每次加解密重复执行密钥扩展；key 保留原始密钥材料，
+/// 通过 ZeroizeOnDrop 确保结构体 drop 时密钥被显式清零。
+/// （Aes256GcmSiv 内部未启用 aes 的 zeroize feature，不会自行擦除。）
+#[derive(Clone)]
 pub struct Aes256GcmSivCipher {
+    /// 预计算的 cipher 实例。
+    cipher: Aes256GcmSiv,
+    /// 原始 32B 密钥材料，drop 时通过 ZeroizeOnDrop 自动清零。
     key: [u8; 32],
+}
+
+impl Zeroize for Aes256GcmSivCipher {
+    fn zeroize(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+impl Drop for Aes256GcmSivCipher {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
 }
 
 impl Aes256GcmSivCipher {
     /// 创建新的 GCM-SIV 密码实例。`key` 为 32 字节 AES-256 密钥。
     pub fn new(key: &[u8; 32]) -> Self {
-        Self { key: *key }
+        Self {
+            cipher: Aes256GcmSiv::new_from_slice(key).expect("AES-256 key"),
+            key: *key,
+        }
     }
 
     /// 加密：返回 `密文 ‖ tag(16B)`（GCM-SIV 认证 tag 附于密文尾部）。
@@ -40,9 +62,8 @@ impl Aes256GcmSivCipher {
         plaintext: &[u8],
         aad: &[u8],
     ) -> Vec<u8> {
-        let cipher = Aes256GcmSiv::new_from_slice(&self.key).expect("AES-256 key");
         let nonce = GenericArray::from_slice(nonce);
-        cipher
+        self.cipher
             .encrypt(nonce, Payload { msg: plaintext, aad })
             .expect("GCM-SIV encryption failed")
     }
@@ -54,9 +75,8 @@ impl Aes256GcmSivCipher {
         ciphertext_and_tag: &[u8],
         aad: &[u8],
     ) -> Result<Vec<u8>, aes_gcm_siv::aead::Error> {
-        let cipher = Aes256GcmSiv::new_from_slice(&self.key).expect("AES-256 key");
         let nonce = GenericArray::from_slice(nonce);
-        cipher.decrypt(nonce, Payload { msg: ciphertext_and_tag, aad })
+        self.cipher.decrypt(nonce, Payload { msg: ciphertext_and_tag, aad })
     }
 }
 
