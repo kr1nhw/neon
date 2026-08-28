@@ -874,11 +874,30 @@ impl ImageLayerWriterInner {
         let uncompressed_len = img.len() as u64;
         self.uncompressed_bytes += uncompressed_len;
         self.num_keys += 1;
-        let enc = self.crypto.as_deref().map(|crypto| BlobEncryptionCtx {
-            crypto,
-            key,
-            lsn: self.lsn,
-        });
+        let resolved: Option<Arc<LayerCrypto>>;
+        let enc = match &self.crypto {
+            Some(current) => {
+                let version = self
+                    .conf
+                    .version_for_lsn(&self.tenant_shard_id.tenant_id, self.lsn);
+                resolved = Some(if version == current.key_version() {
+                    current.clone()
+                } else {
+                    Arc::new(
+                        current
+                            .cipher_for_version(version)
+                            .await
+                            .map_err(PutError::Other)?,
+                    )
+                });
+                Some(BlobEncryptionCtx {
+                    crypto: resolved.as_ref().expect("resolved"),
+                    key,
+                    lsn: self.lsn,
+                })
+            }
+            None => None,
+        };
         let (_img, res) = self
             .blob_writer
             .write_blob_maybe_compressed(img.slice_len(), ctx, compression, enc)

@@ -399,6 +399,7 @@ impl DeltaLayer {
 ///
 struct DeltaLayerWriterInner {
     pub path: Utf8PathBuf,
+    conf: &'static PageServerConf,
     timeline_id: TimelineId,
     tenant_shard_id: TenantShardId,
 
@@ -466,6 +467,7 @@ impl DeltaLayerWriterInner {
 
         Ok(Self {
             path,
+            conf,
             timeline_id,
             tenant_shard_id,
             key_start,
@@ -523,11 +525,26 @@ impl DeltaLayerWriterInner {
         );
         // We don't want to use compression in delta layer creation
         let compression = ImageCompressionAlgorithm::Disabled;
-        let enc = self.crypto.as_deref().map(|crypto| BlobEncryptionCtx {
-            crypto,
-            key,
-            lsn,
-        });
+        let resolved: Option<Arc<LayerCrypto>>;
+        let enc = match &self.crypto {
+            Some(current) => {
+                let version = self.conf.version_for_lsn(&self.tenant_shard_id.tenant_id, lsn);
+                resolved = Some(if version == current.key_version() {
+                    current.clone()
+                } else {
+                    match current.cipher_for_version(version).await {
+                        Ok(c) => Arc::new(c),
+                        Err(e) => return (val, Err(PutError::Other(e))),
+                    }
+                });
+                Some(BlobEncryptionCtx {
+                    crypto: resolved.as_ref().expect("resolved"),
+                    key,
+                    lsn,
+                })
+            }
+            None => None,
+        };
         let (val, res) = self
             .blob_writer
             .write_blob_maybe_compressed(val, ctx, compression, enc)

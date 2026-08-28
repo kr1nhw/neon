@@ -6,9 +6,10 @@
 
 pub mod ignored_fields;
 
+use std::collections::HashMap;
 use std::env;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
@@ -20,6 +21,7 @@ use pageserver_api::config::{
 };
 use pageserver_api::models::ImageCompressionAlgorithm;
 use pageserver_api::shard::TenantShardId;
+use utils::lsn::Lsn;
 use utils::id::TenantId;
 use pem::Pem;
 use postgres_backend::AuthType;
@@ -274,6 +276,23 @@ pub struct PageServerConf {
     /// entries; `None` = no sweeper). Mirrors safekeeper's
     /// `SafeKeeperConf::key_cache_sweep_interval`.
     pub key_cache_sweep_interval: Option<Duration>,
+
+    /// Per-tenant current DEK version (updated by ingest switch directives;
+    /// empty = unknown, resolved lazily from the storage controller).
+    pub key_versions: Arc<RwLock<HashMap<TenantId, u32>>>,
+
+    /// Per-tenant key rotation records (previous/current version + switch LSN),
+    /// used by compaction to pick the encryption version per blob LSN.
+    pub key_rotations: Arc<RwLock<HashMap<TenantId, KeyRotation>>>,
+}
+
+/// 一次 DEK 轮换记录：`switch_lsn` 为该租户实际开始用新版本的位置
+/// （记录式，不是预测）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyRotation {
+    pub previous: u32,
+    pub current: u32,
+    pub switch_lsn: Option<Lsn>,
 }
 
 /// Token for authentication to safekeepers
@@ -522,6 +541,8 @@ impl PageServerConf {
             key_service,
             key_cache,
             key_cache_sweep_interval,
+            key_versions: Arc::new(RwLock::new(HashMap::new())),
+            key_rotations: Arc::new(RwLock::new(HashMap::new())),
 
             // ------------------------------------------------------------
             // fields that require additional validation or custom handling
@@ -662,8 +683,12 @@ impl PageServerConf {
         tenant_id: &TenantId,
     ) -> anyhow::Result<Option<Arc<crate::encryption::layer::LayerCrypto>>> {
         if let Some(ks) = &self.key_service {
+            let version = match self.current_key_version(tenant_id) {
+                Some(v) => v,
+                None => self.refresh_current_key_version(tenant_id).await?,
+            };
             let dk = self
-                .key_service_data_key(tenant_id, 1)
+                .key_service_data_key(tenant_id, version)
                 .await?;
             let resolver = crate::encryption::layer::LayerKeyResolver::new(
                 ks.clone(),
@@ -676,6 +701,70 @@ impl PageServerConf {
         } else {
             Ok(None)
         }
+    }
+
+    /// Current DEK version for a tenant; `None` when no switch directive has
+    /// been applied yet (caller may query the storage controller).
+    pub fn current_key_version(&self, tenant_id: &TenantId) -> Option<u32> {
+        self.key_versions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(tenant_id)
+            .copied()
+    }
+
+    /// Record/switch the tenant's current DEK version (ingest switch directive).
+    pub fn set_current_key_version(&self, tenant_id: TenantId, version: u32) {
+        let previous = self.current_key_version(&tenant_id).unwrap_or(1);
+        self.key_versions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tenant_id, version);
+        self.key_rotations
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                tenant_id,
+                KeyRotation {
+                    previous,
+                    current: version,
+                    switch_lsn: None,
+                },
+            );
+    }
+
+    /// 记录租户实际开始用新版本的 LSN（第一次新写入时记录，之后不再覆盖）。
+    pub fn record_switch_lsn(&self, tenant_id: TenantId, lsn: Lsn) {
+        let mut guard = self.key_rotations.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(rot) = guard.get_mut(&tenant_id) {
+            if rot.switch_lsn.is_none() {
+                rot.switch_lsn = Some(lsn);
+            }
+        }
+    }
+
+    /// 版本由数据 LSN 决定：`lsn >= switch_lsn` 用当前版本，否则用上一版本；
+    /// 无轮换记录时恒为 1。
+    pub fn version_for_lsn(&self, tenant_id: &TenantId, lsn: Lsn) -> u32 {
+        let guard = self.key_rotations.read().unwrap_or_else(|e| e.into_inner());
+        match guard.get(tenant_id) {
+            Some(rot) => match rot.switch_lsn {
+                Some(s) if lsn >= s => rot.current,
+                _ => rot.previous,
+            },
+            None => 1,
+        }
+    }
+
+    /// Cold-start recovery: query the storage controller for the tenant's
+    /// current version and cache it locally.
+    pub async fn refresh_current_key_version(&self, tenant_id: &TenantId) -> anyhow::Result<u32> {
+        let version = match &self.key_service {
+            Some(ks) => ks.fetch_current_version(&tenant_id.as_arr()).await?,
+            None => 1,
+        };
+        self.set_current_key_version(*tenant_id, version);
+        Ok(version)
     }
 
     /// Resolve a plaintext DEK in key-service mode: LRU cache first, then
@@ -808,9 +897,40 @@ mod tests {
     use pageserver_api::config::{DiskUsageEvictionTaskConfig, EvictionOrder};
     use rstest::rstest;
     use std::sync::Arc;
-    use utils::{id::NodeId, serde_percent::Percent};
+    use utils::{id::NodeId, lsn::Lsn, serde_percent::Percent};
 
     use super::PageServerConf;
+
+    #[test]
+    fn key_rotation_version_for_lsn() {
+        use utils::id::TenantId;
+
+        let conf = PageServerConf::dummy_conf(Utf8PathBuf::from(format!(
+            "{}/ps-conf-test-{}",
+            std::env::temp_dir().display(),
+            std::process::id()
+        )));
+        let tenant = TenantId::generate();
+
+        // 无轮换：恒为 1
+        assert_eq!(conf.version_for_lsn(&tenant, Lsn(0x1000)), 1);
+
+        // 切换指令到达：current=2，边界未记录前一律按 previous
+        conf.set_current_key_version(tenant, 2);
+        assert_eq!(conf.version_for_lsn(&tenant, Lsn(0x1000)), 1);
+
+        // 记录边界（第一个新写入的 LSN）：边界前 previous、边界起 current
+        conf.record_switch_lsn(tenant, Lsn(0x2000));
+        assert_eq!(conf.version_for_lsn(&tenant, Lsn(0x1FFF)), 1);
+        assert_eq!(conf.version_for_lsn(&tenant, Lsn(0x2000)), 2);
+        assert_eq!(conf.version_for_lsn(&tenant, Lsn(0x3000)), 2);
+
+        // 再次轮换：previous=2, current=3
+        conf.set_current_key_version(tenant, 3);
+        conf.record_switch_lsn(tenant, Lsn(0x4000));
+        assert_eq!(conf.version_for_lsn(&tenant, Lsn(0x2000)), 2);
+        assert_eq!(conf.version_for_lsn(&tenant, Lsn(0x4000)), 3);
+    }
 
     #[test]
     fn test_minimal_config_toml_is_valid() {
