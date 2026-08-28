@@ -2,8 +2,11 @@
 
 extern crate hyper0 as hyper;
 
+use std::collections::HashMap;
+use std::sync::RwLock;
 use std::time::Duration;
 
+use anyhow::Context;
 use camino::Utf8PathBuf;
 use once_cell::sync::Lazy;
 use pem::Pem;
@@ -12,7 +15,7 @@ use storage_broker::Uri;
 use tokio::runtime::Runtime;
 use url::Url;
 use utils::auth::SwappableJwtAuth;
-use utils::id::NodeId;
+use utils::id::{NodeId, TenantId, TenantTimelineId};
 use utils::logging::SecretString;
 
 mod auth;
@@ -21,6 +24,7 @@ pub mod control_file;
 pub mod control_file_upgrade;
 pub mod copy_timeline;
 pub mod debug_dump;
+pub mod encryption;
 pub mod hadron;
 pub mod handler;
 pub mod http;
@@ -151,9 +155,139 @@ pub struct SafeKeeperConf {
     pub use_https_safekeeper_api: bool,
     pub enable_tls_wal_service_api: bool,
     pub force_metric_collection_on_scrape: bool,
+    /// WAL encryption crypto instance. None = no encryption (backward compatible).
+    pub encryption: Option<Arc<dyn crate::encryption::WalCrypto>>,
+    /// M6 key-service mode: plaintext DEKs are fetched from the storage
+    /// controller instead of the KMS.
+    pub key_service: Option<neon_kms::KeyServiceClient>,
+    /// Shared plaintext DEK cache used in key-service mode and by the M6
+    /// ingest channel.
+    pub key_cache: Arc<neon_kms::KeyCache>,
+    /// 后台缓存清理间隔（`None` = 不启动 sweeper；由
+    /// `--key-cache-sweep-interval-seconds` 配置）。
+    pub key_cache_sweep_interval: Option<Duration>,
+
+    /// Per-tenant current DEK version (updated by ingest switch directives;
+    /// empty = unknown, resolved lazily from the storage controller).
+    pub key_versions: Arc<RwLock<HashMap<TenantId, u32>>>,
 }
 
 impl SafeKeeperConf {
+    /// Resolve the WAL crypto instance for a timeline.
+    ///
+    /// In key-service mode the per-tenant SK-DK is fetched from the storage
+    /// controller; otherwise the statically configured crypto instance is
+    /// returned.
+    pub async fn crypto_for(
+        &self,
+        ttid: &TenantTimelineId,
+    ) -> anyhow::Result<Option<Arc<dyn crate::encryption::WalCrypto>>> {
+        if self.key_service.is_some() {
+            let version = match self.current_key_version(&ttid.tenant_id) {
+                Some(v) => v,
+                None => self.refresh_current_key_version(&ttid.tenant_id).await?,
+            };
+            let dk = self
+                .key_service_data_key(&ttid.tenant_id, version)
+                .await?;
+            let base_iv = neon_kms::derive_base_iv(&ttid.tenant_id.as_arr());
+            let mut timeline_id = [0u8; 4];
+            timeline_id.copy_from_slice(&ttid.timeline_id.as_arr()[0..4]);
+            return Ok(Some(Arc::new(crate::encryption::KmsWalCrypto::new(
+                &dk, base_iv, timeline_id,
+            ))))
+        } else {
+            Ok(self.encryption.clone())
+        }
+    }
+
+    /// Current DEK version for a tenant; `None` when no switch directive has
+    /// been applied yet (caller may query the storage controller).
+    pub fn current_key_version(&self, tenant_id: &TenantId) -> Option<u32> {
+        self.key_versions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(tenant_id)
+            .copied()
+    }
+
+    /// Record/switch the tenant's current DEK version (ingest switch directive).
+    pub fn set_current_key_version(&self, tenant_id: TenantId, version: u32) {
+        self.key_versions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tenant_id, version);
+    }
+
+    /// Cold-start recovery: query the storage controller for the tenant's
+    /// current version and cache it locally.
+    pub async fn refresh_current_key_version(&self, tenant_id: &TenantId) -> anyhow::Result<u32> {
+        let version = match &self.key_service {
+            Some(ks) => ks.fetch_current_version(&tenant_id.as_arr()).await?,
+            // 非 key-service 模式不维护版本状态；唯一调用方保证 key_service 存在。
+            None => anyhow::bail!("key service not configured; cannot resolve current key version"),
+        };
+        self.set_current_key_version(*tenant_id, version);
+        Ok(version)
+    }
+
+    /// 按密钥版本解析 WAL crypto（M4：轮换后读取旧版本 segment 用）。
+    ///
+    /// key-service 模式下按 (tenant, version) 从 storage controller 取对应版本 DEK；
+    /// 未启用 key-service 时（硬编码密钥）版本固定为 1，返回当前 crypto。
+    pub async fn crypto_for_version(
+        &self,
+        ttid: &TenantTimelineId,
+        version: u32,
+    ) -> anyhow::Result<Option<Arc<dyn crate::encryption::WalCrypto>>> {
+        if self.key_service.is_some() {
+            let dk = self
+                .key_service_data_key(&ttid.tenant_id, version)
+                .await?;
+            let base_iv = neon_kms::derive_base_iv(&ttid.tenant_id.as_arr());
+            let mut timeline_id = [0u8; 4];
+            timeline_id.copy_from_slice(&ttid.timeline_id.as_arr()[0..4]);
+            Ok(Some(Arc::new(crate::encryption::KmsWalCrypto::new(
+                &dk,
+                base_iv,
+                timeline_id,
+            ))))
+        } else {
+            Ok(self.encryption.clone())
+        }
+    }
+
+    /// Resolve a plaintext DEK in key-service mode: LRU cache first, then
+    /// fetch from the storage controller (never from the KMS).
+    async fn key_service_data_key(
+        &self,
+        tenant_id: &TenantId,
+        version: u32,
+    ) -> anyhow::Result<neon_encryption::key::DataKey> {
+        use neon_encryption::key::DataKey;
+        use neon_kms::KeyId;
+
+        let id = KeyId {
+            tenant_id: tenant_id.as_arr(),
+            version,
+        };
+        if let Some(k) = self.key_cache.get(&id) {
+            return Ok((*k).clone());
+        }
+
+        let ks = self
+            .key_service
+            .as_ref()
+            .context("key service not configured")?;
+        let key = ks.fetch_plain_key(&tenant_id.as_arr(), version).await?;
+        let k1: [u8; 32] = key
+            .try_into()
+            .map_err(|v: Vec<u8>| anyhow::anyhow!("key service returned {} bytes, expected 32", v.len()))?;
+        let dk = DataKey::new(k1, version);
+        self.key_cache.insert(id, dk.clone());
+        Ok(dk)
+    }
+
     pub fn dummy() -> Self {
         SafeKeeperConf {
             workdir: Utf8PathBuf::from("./"),
@@ -208,6 +342,15 @@ impl SafeKeeperConf {
             enable_pull_timeline_on_startup: false,
             hcc_base_url: None,
             /* END_HADRON */
+            encryption: None,
+            key_service: None,
+            key_cache: Arc::new(neon_kms::KeyCache::new(
+                1024,
+                Some(Duration::from_secs(3600)),
+                Duration::from_secs(300),
+            )),
+            key_cache_sweep_interval: Some(Duration::from_secs(60)),
+            key_versions: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 }

@@ -62,8 +62,9 @@ use super::{
 };
 use crate::config::PageServerConf;
 use crate::context::{PageContentKind, RequestContext, RequestContextBuilder};
+use crate::encryption::layer::LayerCrypto;
 use crate::page_cache::{self, FileId, PAGE_SZ};
-use crate::tenant::blob_io::BlobWriter;
+use crate::tenant::blob_io::{BlobEncryptionCtx, BlobWriter};
 use crate::tenant::block_io::{BlockBuf, BlockCursor, BlockLease, BlockReader, FileBlockReader};
 use crate::tenant::disk_btree::{
     DiskBtreeBuilder, DiskBtreeIterator, DiskBtreeReader, VisitDirection,
@@ -239,6 +240,9 @@ pub struct DeltaLayerInner {
     file: Arc<VirtualFile>,
     file_id: FileId,
 
+    /// Layer blob 加密实例（per-tenant）。None = 未开启加密（明文 layer）。
+    crypto: Option<Arc<LayerCrypto>>,
+
     layer_key_range: Range<Key>,
     layer_lsn_range: Range<Lsn>,
 
@@ -332,7 +336,7 @@ impl DeltaLayer {
     async fn load_inner(&self, ctx: &RequestContext) -> anyhow::Result<Arc<DeltaLayerInner>> {
         let path = self.path();
 
-        let loaded = DeltaLayerInner::load(&path, None, None, ctx).await?;
+        let loaded = DeltaLayerInner::load(&path, None, None, None, ctx).await?;
 
         // not production code
         let actual_layer_name = LayerName::from_str(path.file_name().unwrap()).unwrap();
@@ -395,6 +399,7 @@ impl DeltaLayer {
 ///
 struct DeltaLayerWriterInner {
     pub path: Utf8PathBuf,
+    conf: &'static PageServerConf,
     timeline_id: TimelineId,
     tenant_shard_id: TenantShardId,
 
@@ -404,6 +409,9 @@ struct DeltaLayerWriterInner {
     tree: DiskBtreeBuilder<BlockBuf, DELTA_KEY_SIZE>,
 
     blob_writer: BlobWriter<TempVirtualFile>,
+
+    /// Layer blob 加密实例（per-tenant）。None = 未开启加密。
+    crypto: Option<Arc<LayerCrypto>>,
 
     // Number of key-lsns in the layer.
     num_keys: usize,
@@ -455,14 +463,18 @@ impl DeltaLayerWriterInner {
         let block_buf = BlockBuf::new();
         let tree_builder = DiskBtreeBuilder::new(block_buf);
 
+        let crypto = conf.layer_crypto_for(&tenant_shard_id.tenant_id).await?;
+
         Ok(Self {
             path,
+            conf,
             timeline_id,
             tenant_shard_id,
             key_start,
             lsn_range,
             tree: tree_builder,
             blob_writer,
+            crypto,
             num_keys: 0,
         })
     }
@@ -513,9 +525,29 @@ impl DeltaLayerWriterInner {
         );
         // We don't want to use compression in delta layer creation
         let compression = ImageCompressionAlgorithm::Disabled;
+        let resolved: Option<Arc<LayerCrypto>>;
+        let enc = match &self.crypto {
+            Some(current) => {
+                let version = self.conf.version_for_lsn(&self.tenant_shard_id.tenant_id, lsn);
+                resolved = Some(if version == current.key_version() {
+                    current.clone()
+                } else {
+                    match current.cipher_for_version(version).await {
+                        Ok(c) => Arc::new(c),
+                        Err(e) => return (val, Err(PutError::Other(e))),
+                    }
+                });
+                Some(BlobEncryptionCtx {
+                    crypto: resolved.as_ref().expect("resolved"),
+                    key,
+                    lsn,
+                })
+            }
+            None => None,
+        };
         let (val, res) = self
             .blob_writer
-            .write_blob_maybe_compressed(val, ctx, compression)
+            .write_blob_maybe_compressed(val, ctx, compression, enc)
             .await;
         let res = res.map_err(PutError::WriteBlob);
         let off = match res {
@@ -814,6 +846,7 @@ impl DeltaLayerInner {
         path: &Utf8Path,
         summary: Option<Summary>,
         max_vectored_read_bytes: Option<MaxVectoredReadBytes>,
+        crypto: Option<Arc<LayerCrypto>>,
         ctx: &RequestContext,
     ) -> anyhow::Result<Self> {
         let file = Arc::new(
@@ -856,6 +889,7 @@ impl DeltaLayerInner {
             file_id,
             index_start_blk: actual_summary.index_start_blk,
             index_root_blk: actual_summary.index_root_blk,
+            crypto,
             max_vectored_read_bytes,
             layer_key_range: actual_summary.key_range,
             layer_lsn_range: actual_summary.lsn_range,
@@ -1042,6 +1076,7 @@ impl DeltaLayerInner {
 
             let read_extend_residency = this.clone();
             let read_from = self.file.clone();
+            let crypto = self.crypto.clone();
             let read_ctx = ctx.attached_child();
             reconstruct_state
                 .spawn_io(async move {
@@ -1055,7 +1090,7 @@ impl DeltaLayerInner {
                             for meta in blobs_buf.blobs.iter().rev() {
                                 let io = ios.remove(&(meta.meta.key, meta.meta.lsn)).unwrap();
 
-                                let blob_read = meta.read(&view).await;
+                                let blob_read = meta.read(&view, crypto.as_deref()).await;
                                 let blob_read = match blob_read {
                                     Ok(buf) => buf,
                                     Err(e) => {
@@ -1110,6 +1145,8 @@ impl DeltaLayerInner {
                     let delta_key = DeltaKey::from_slice(key);
                     let val_ref = ValueRef {
                         blob_ref: BlobRef(value),
+                        key: delta_key.key(),
+                        lsn: delta_key.lsn(),
                         layer: self,
                     };
                     let pos = BlobRef(value).pos();
@@ -1290,7 +1327,7 @@ impl DeltaLayerInner {
                     let key = blob.meta.key;
                     let lsn = blob.meta.lsn;
 
-                    let data = blob.read(&view).await?;
+                    let data = blob.read(&view, self.crypto.as_deref()).await?;
 
                     #[cfg(debug_assertions)]
                     Value::des(&data)
@@ -1493,6 +1530,8 @@ pub struct DeltaEntry<'a> {
 /// Reference to an on-disk value
 pub struct ValueRef<'a> {
     blob_ref: BlobRef,
+    key: Key,
+    lsn: Lsn,
     layer: &'a DeltaLayerInner,
 }
 
@@ -1508,7 +1547,12 @@ impl ValueRef<'_> {
         let reader = BlockCursor::new(crate::tenant::block_io::BlockReaderRef::Adapter(Adapter(
             self.layer,
         )));
-        let buf = reader.read_blob(self.blob_ref.pos(), ctx).await?;
+        let enc = self.layer.crypto.as_deref().map(|crypto| BlobEncryptionCtx {
+            crypto,
+            key: self.key,
+            lsn: self.lsn,
+        });
+        let buf = reader.read_blob(self.blob_ref.pos(), ctx, enc).await?;
         Ok(buf)
     }
 }
@@ -1594,7 +1638,7 @@ impl DeltaLayerIterator<'_> {
             .await?;
         let view = BufView::new_slice(&blobs_buf.buf);
         for meta in blobs_buf.blobs.iter() {
-            let blob_read = meta.read(&view).await?;
+            let blob_read = meta.read(&view, self.delta_layer.crypto.as_deref()).await?;
             let value = Value::des(&blob_read)?;
 
             next_batch.push_back((meta.meta.key, meta.meta.lsn, value));
@@ -1972,7 +2016,7 @@ pub(crate) mod test {
                     .await?;
                 let view = BufView::new_slice(&blobs_buf.buf);
                 for meta in blobs_buf.blobs.iter() {
-                    let value = meta.read(&view).await?;
+                    let value = meta.read(&view, inner.crypto.as_deref()).await?;
                     assert_eq!(
                         &value[..],
                         &entries_meta.index[&(meta.meta.key, meta.meta.lsn)]
@@ -2197,10 +2241,11 @@ pub(crate) mod test {
 
             scratch_left.clear();
             let src_cursor = source_reader.block_cursor();
-            let left = src_cursor.read_blob_into_buf(src.2.pos(), &mut scratch_left, ctx);
+            let left = src_cursor.read_blob_into_buf(src.2.pos(), &mut scratch_left, ctx, None);
             scratch_right.clear();
             let trunc_cursor = truncated_reader.block_cursor();
-            let right = trunc_cursor.read_blob_into_buf(truncated.2.pos(), &mut scratch_right, ctx);
+            let right =
+                trunc_cursor.read_blob_into_buf(truncated.2.pos(), &mut scratch_right, ctx, None);
 
             tokio::try_join!(left, right).unwrap();
 

@@ -16,6 +16,14 @@ use utils::lsn::Lsn;
 
 pub use postgres_versioninfo::PgMajorVersion;
 
+/// Trait for decrypting WAL data during recovery scanning (find_end_of_wal).
+/// Implemented by the safekeeper encryption module to support encrypted WAL.
+/// Defined here (outside the version macro) so all PG versions share one trait.
+pub trait WalDecryptor: Send + Sync {
+    /// Decrypt `ciphertext` at the given `lsn` offset.
+    fn decrypt(&self, lsn: u64, ciphertext: &[u8]) -> anyhow::Result<Vec<u8>>;
+}
+
 macro_rules! postgres_ffi {
     ($version:ident) => {
         #[path = "."]

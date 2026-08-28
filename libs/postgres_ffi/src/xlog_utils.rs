@@ -24,13 +24,18 @@ use bytes::BytesMut;
 use bytes::{Buf, Bytes};
 
 use serde::Serialize;
+use std::collections::HashMap;
 use std::ffi::{CString, OsStr};
+use std::future::Future;
 use std::fs::File;
 use std::io::prelude::*;
 use std::io::ErrorKind;
 use std::io::SeekFrom;
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::SystemTime;
+use anyhow::Context;
 use utils::bin_ser::DeserializeError;
 use utils::bin_ser::SerializeError;
 
@@ -224,10 +229,23 @@ pub use timestamp_conversions::{to_pg_timestamp, try_from_pg_timestamp};
 // start_lsn must point to some previously known record boundary (beginning of
 // the next record). If no valid record after is found, start_lsn is returned
 // back.
-pub fn find_end_of_wal(
+pub async fn find_end_of_wal(
     data_dir: &Path,
     wal_seg_size: usize,
     start_lsn: Lsn, // start reading WAL at this point; must point at record start_lsn.
+    segment_info: Option<&(dyn Fn(&[u8]) -> anyhow::Result<(usize, Option<u32>)> + Send + Sync)>,
+    decryptor_for_version: Option<
+        &(dyn Fn(
+            u32,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = anyhow::Result<Option<Arc<dyn crate::WalDecryptor>>>>
+                    + Send
+                    + 'static,
+            >,
+        > + Send
+            + Sync),
+    >,
 ) -> anyhow::Result<Lsn> {
     let mut result = start_lsn;
     let mut curr_lsn = start_lsn;
@@ -236,6 +254,7 @@ pub fn find_end_of_wal(
     tracing::debug!("find_end_of_wal PG_VERSION: {}", pg_version);
 
     let mut decoder = WalStreamDecoder::new(start_lsn, pg_version);
+    let mut version_decryptors: HashMap<u32, Arc<dyn crate::WalDecryptor>> = HashMap::new();
 
     // loop over segments
     loop {
@@ -252,8 +271,31 @@ pub fn find_end_of_wal(
                 return Ok(result);
             }
             Some(mut segment) => {
+                // 检测明文前缀与密钥版本（加密 segment 前缀 "NEK1" + u32 版本，
+                // 数据从偏移 prefix_len 开始；明文 segment 无密钥版本）。
+                let (prefix_len, version) = match segment_info {
+                    Some(f) => {
+                        let mut head = [0u8; 8];
+                        segment.seek(SeekFrom::Start(0))?;
+                        let n = segment.read(&mut head)?;
+                        f(&head[..n])?
+                    }
+                    None => (0, None),
+                };
+                // 按版本解析解密器（每版本缓存一次）；明文 segment 无版本，不解密。
+                let version_decryptor = match (decryptor_for_version, version) {
+                    (Some(resolve), Some(v)) => {
+                        if !version_decryptors.contains_key(&v) {
+                            if let Some(d) = resolve(v).await? {
+                                version_decryptors.insert(v, d);
+                            }
+                        }
+                        version_decryptors.get(&v).map(|d| d.as_ref())
+                    }
+                    _ => None,
+                };
                 let seg_offs = curr_lsn.segment_offset(wal_seg_size);
-                segment.seek(SeekFrom::Start(seg_offs as u64))?;
+                segment.seek(SeekFrom::Start(seg_offs as u64 + prefix_len as u64))?;
                 // loop inside segment
                 while curr_lsn.segment_number(wal_seg_size) == segno {
                     let bytes_read = segment.read(&mut buf)?;
@@ -266,8 +308,18 @@ pub fn find_end_of_wal(
                         );
                         return Ok(result);
                     }
+
+                    // Decrypt before feeding to decoder (if encryption is enabled).
+                    // The decoder needs plaintext to parse WAL record boundaries.
+                    let plaintext = match version_decryptor {
+                        Some(d) => d
+                            .decrypt(curr_lsn.0, &buf[0..bytes_read])
+                            .context("WAL decryption in find_end_of_wal failed")?,
+                        None => buf[0..bytes_read].to_vec(),
+                    };
+
                     curr_lsn += bytes_read as u64;
-                    decoder.feed_bytes(&buf[0..bytes_read]);
+                    decoder.feed_bytes(&plaintext);
 
                     // advance result past all completely read records
                     loop {

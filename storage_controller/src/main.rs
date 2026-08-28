@@ -90,6 +90,15 @@ struct Cli {
     #[arg(long)]
     peer_jwt_token: Option<String>,
 
+    /// URL prefix of lakebase-admin (management plane) decrypt endpoint.
+    /// When set, SC may fetch plaintext DEKs on demand when its LRU misses.
+    #[arg(long)]
+    lakebase_admin_url: Option<String>,
+
+    /// Token for authenticating with the lakebase-admin decrypt endpoint.
+    #[arg(long)]
+    lakebase_admin_token: Option<String>,
+
     /// URL to control plane storage API prefix
     #[arg(long)]
     control_plane_url: Option<String>,
@@ -256,6 +265,7 @@ struct Secrets {
     safekeeper_jwt_token: Option<String>,
     control_plane_jwt_token: Option<String>,
     peer_jwt_token: Option<String>,
+    lakebase_admin_token: Option<String>,
 }
 
 const POSTHOG_CONFIG_ENV: &str = "POSTHOG_CONFIG";
@@ -266,6 +276,7 @@ impl Secrets {
     const SAFEKEEPER_JWT_TOKEN_ENV: &'static str = "SAFEKEEPER_JWT_TOKEN";
     const CONTROL_PLANE_JWT_TOKEN_ENV: &'static str = "CONTROL_PLANE_JWT_TOKEN";
     const PEER_JWT_TOKEN_ENV: &'static str = "PEER_JWT_TOKEN";
+    const LAKEBASE_ADMIN_TOKEN_ENV: &'static str = "LAKEBASE_ADMIN_TOKEN";
     const PUBLIC_KEY_ENV: &'static str = "PUBLIC_KEY";
 
     /// Load secrets from, in order of preference:
@@ -300,6 +311,10 @@ impl Secrets {
                 Self::CONTROL_PLANE_JWT_TOKEN_ENV,
             ),
             peer_jwt_token: Self::load_secret(&args.peer_jwt_token, Self::PEER_JWT_TOKEN_ENV),
+            lakebase_admin_token: Self::load_secret(
+                &args.lakebase_admin_token,
+                Self::LAKEBASE_ADMIN_TOKEN_ENV,
+            ),
         };
 
         Ok(this)
@@ -434,6 +449,9 @@ async fn async_main() -> anyhow::Result<()> {
         safekeeper_jwt_token: secrets.safekeeper_jwt_token,
         control_plane_jwt_token: secrets.control_plane_jwt_token,
         peer_jwt_token: secrets.peer_jwt_token,
+        lakebase_admin_url: args.lakebase_admin_url,
+        lakebase_admin_token: secrets.lakebase_admin_token,
+        key_material_cache_capacity: 1024,
         control_plane_url: args.control_plane_url,
         max_offline_interval: args
             .max_offline_interval

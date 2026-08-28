@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::Deref;
+use std::time::Instant;
 
 use bytes::Bytes;
 use pageserver_api::key::Key;
@@ -26,7 +27,9 @@ use utils::lsn::Lsn;
 use utils::vec_map::VecMap;
 
 use crate::context::RequestContext;
-use crate::tenant::blob_io::{BYTE_UNCOMPRESSED, BYTE_ZSTD, Header};
+use crate::encryption::layer::LayerCrypto;
+use crate::metrics::BLOB_OP_STAGE_SECONDS;
+use crate::tenant::blob_io::{BYTE_UNCOMPRESSED, BYTE_ZSTD, Header, decrypt_blob_payload};
 use crate::virtual_file::{self, IoBufferMut, VirtualFile};
 
 /// Metadata bundled with the start and end offset of a blob.
@@ -123,17 +126,43 @@ pub struct VectoredBlob {
 
 impl VectoredBlob {
     /// Reads a decompressed view of the blob.
-    pub(crate) async fn read<'a>(&self, buf: &BufView<'a>) -> Result<BufView<'a>, std::io::Error> {
+    pub(crate) async fn read<'a>(
+        &self,
+        buf: &BufView<'a>,
+        crypto: Option<&LayerCrypto>,
+    ) -> Result<BufView<'a>, std::io::Error> {
         let view = buf.view(self.data_start..self.end);
 
+        // 加密 blob：先解密（去 [KeyDescriptor][orig_len] 前缀），再解压。
+        let decrypted = if let Some(crypto) = crypto {
+            let mut data = view.to_vec();
+            decrypt_blob_payload(crypto, self.meta.key, self.meta.lsn, &mut data).await?;
+            Some(Bytes::from(data))
+        } else {
+            None
+        };
+
         match self.compression_bits {
-            BYTE_UNCOMPRESSED => Ok(view),
+            BYTE_UNCOMPRESSED => {
+                if let Some(data) = decrypted {
+                    Ok(BufView::new_bytes(data))
+                } else {
+                    Ok(view)
+                }
+            }
             BYTE_ZSTD => {
+                let t_decompress = Instant::now();
                 let mut decompressed_vec = Vec::new();
                 let mut decoder =
                     async_compression::tokio::write::ZstdDecoder::new(&mut decompressed_vec);
-                decoder.write_all(&view).await?;
+                match &decrypted {
+                    Some(data) => decoder.write_all(data).await?,
+                    None => decoder.write_all(&view).await?,
+                }
                 decoder.flush().await?;
+                BLOB_OP_STAGE_SECONDS
+                    .with_label_values(&["read.decompress"])
+                    .observe(t_decompress.elapsed().as_secs_f64());
                 // Zero-copy conversion from `Vec` to `Bytes`
                 Ok(BufView::new_bytes(Bytes::from(decompressed_vec)))
             }
@@ -980,7 +1009,7 @@ mod tests {
             assert_eq!(result.blobs.len(), 1);
             let read_blob = &result.blobs[0];
             let view = BufView::new_slice(&result.buf);
-            let read_buf = read_blob.read(&view).await?;
+            let read_buf = read_blob.read(&view, None).await?;
             assert_eq!(
                 &blob[..],
                 &read_buf[..],

@@ -1,0 +1,291 @@
+﻿//! M6 key-service client: fetch plaintext DEKs from the storage controller
+//! instead of talking to the KMS directly (S-5 / key-service mode).
+//!
+//! **Key-material hygiene**: the plaintext DEK is parsed and used only in
+//! memory. It is never written to logs, metrics labels/values, health output,
+//! or error messages. Error paths carry only the tenant id (explicitly kept in
+//! plaintext for alert routing) plus a short truncated server summary; any
+//! response body is treated as untrusted and truncated defensively.
+//!
+//! The storage controller exposes
+//! `GET /internal/tenant-keys/{neon_tenant_id}/versions/{key_version}`
+//! returning the base64 plaintext DEK (registered via
+//! `PUT /internal/lakebase-keys/...` + `PUT /internal/tenant-key-mapping/...`).
+//! Shared by safekeeper and pageserver.
+
+use anyhow::{Context, Result};
+use base64::Engine;
+use reqwest::StatusCode;
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// Client for the storage controller's internal tenant-key endpoint.
+#[derive(Clone, Debug)]
+pub struct KeyServiceClient {
+    endpoint: String,
+    http: reqwest::Client,
+    /// 搴旂敤 JWT 浠ょ墝鏂囦欢锛圔17锛夛細绛惧彂鏂癸紙鎺у埗闈?绠＄悊闈級鎸佺閽ョ鍙?
+    /// `scope=admin` 鐨?JWT锛孲C 閰嶅叕閽ラ獙璇侊紱鑺傜偣姣忔璇锋眰鍓嶉噸璇讳互鏀寔杞崲銆?
+    /// `None` = 涓嶆敞鍏?Authorization 澶达紙dev 鏃犻壌鏉冩ā寮忓吋瀹癸級銆?
+    token_file: Option<PathBuf>,
+}
+
+impl KeyServiceClient {
+    pub fn new(endpoint: impl Into<String>, token_file: Option<PathBuf>) -> Self {
+        Self {
+            endpoint: endpoint.into().trim_end_matches('/').to_string(),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .build()
+                .expect("build key service http client"),
+            token_file,
+        }
+    }
+
+    /// 璇诲彇骞舵牸寮忓寲 `Authorization: Bearer <token>` 澶淬€?
+    ///
+    /// token 鏂囦欢閰嶇疆浜嗕絾璇诲彇澶辫触鏃惰繑鍥為敊璇€斺€斿畞鍙け璐ワ紝涔熶笉闈欓粯鍙戞湭閴存潈璇锋眰銆?
+    fn bearer_header(&self) -> anyhow::Result<Option<String>> {
+        let Some(path) = &self.token_file else {
+            return Ok(None);
+        };
+        let token = std::fs::read_to_string(path)
+            .with_context(|| format!("read key service token file {}", path.display()))?;
+        let token = token.trim();
+        if token.is_empty() {
+            anyhow::bail!("key service token file {} is empty", path.display());
+        }
+        Ok(Some(format!("Bearer {token}")))
+    }
+
+    /// Fetch the plaintext DEK (32 bytes) for a Neon tenant + version from the
+    /// storage controller.
+    pub async fn fetch_plain_key(
+        &self,
+        tenant_id: &[u8; 16],
+        key_version: u32,
+    ) -> Result<Vec<u8>> {
+        let tenant_hex = hex::encode(tenant_id);
+        let started = std::time::Instant::now();
+        // Cold-start race: on node restart the storage controller may not have
+        // bound its HTTP port yet. Retry network/timeout errors briefly so the
+        // first DEK fetch can land once SC is ready; non-network errors
+        // (not_found/http_error/parse) fail immediately.
+        const MAX_ATTEMPTS: u32 = 5;
+        let mut outcome = self
+            .fetch_plain_key_inner(&tenant_hex, key_version)
+            .await;
+        for attempt in 1..MAX_ATTEMPTS {
+            let retryable = match &outcome {
+                Err(e) => {
+                    matches!(classify_key_service_error(e), "network" | "timeout")
+                }
+                Ok(_) => false,
+            };
+            if !retryable {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(300 * attempt as u64)).await;
+            outcome = self
+                .fetch_plain_key_inner(&tenant_hex, key_version)
+                .await;
+        }
+        let latency = started.elapsed();
+        let (ok, class, msg) = match &outcome {
+            Ok(_) => (true, None, None),
+            Err(e) => (
+                false,
+                Some(classify_key_service_error(e)),
+                Some(crate::metrics::truncate_msg(&format!("{e:#}"))),
+            ),
+        };
+        crate::metrics::record_key_service_request(&tenant_hex, ok, class, msg, latency);
+        outcome
+    }
+
+    async fn fetch_plain_key_inner(
+        &self,
+        tenant_hex: &str,
+        key_version: u32,
+    ) -> Result<Vec<u8>> {
+        let url = format!(
+            "{}/internal/tenant-keys/{}/versions/{}",
+            self.endpoint, tenant_hex, key_version
+        );
+        let mut req = self.http.get(&url);
+        if let Some(bearer) = self.bearer_header()? {
+            req = req.header("Authorization", bearer);
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("key service GET {url}"))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .unwrap_or_else(|_| "<non-utf8 body>".to_string());
+        if status == StatusCode::NOT_FOUND {
+            anyhow::bail!(
+                "key service: no plaintext key for tenant {tenant_hex} version {key_version}"
+            );
+        }
+        if !status.is_success() {
+            // The response body is server-controlled and may contain internal
+            // details; keep only a short summary. It must never include key
+            // material (defensive truncation regardless).
+            // UTF-8 安全截断：在字节边界处截断，避免破坏多字节字符。
+            let mut end = 120.min(text.len());
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let brief = &text[..end];
+            anyhow::bail!("key service: HTTP {status}: {brief}");
+        }
+        let v: serde_json::Value = serde_json::from_str(&text)
+            .with_context(|| format!("parse key service response: {text}"))?;
+        let b64 = v["plain_key"]
+            .as_str()
+            .context("plain_key missing in key service response")?;
+        let key = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .context("decode plain_key (base64)")?;
+        if key.len() != 32 {
+            anyhow::bail!(
+                "key service returned {} bytes for tenant {tenant_hex}, expected 32",
+                key.len()
+            );
+        }
+        Ok(key)
+    }
+
+    /// Fetch the tenant's current (active) DEK version from the storage
+    /// controller. Used by nodes on cold start / after restart when the
+    /// pushed "current version" state was lost.
+    pub async fn fetch_current_version(&self, tenant_id: &[u8; 16]) -> Result<u32> {
+        let tenant_hex = hex::encode(tenant_id);
+        let url = format!("{}/internal/tenant-keys/{}/current", self.endpoint, tenant_hex);
+        let mut req = self.http.get(&url);
+        if let Some(bearer) = self.bearer_header()? {
+            req = req.header("Authorization", bearer);
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("key service GET {url}"))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .unwrap_or_else(|_| "<non-utf8 body>".to_string());
+        if !status.is_success() {
+            // UTF-8 安全截断：在字节边界处截断，避免破坏多字节字符。
+            let mut end = 120.min(text.len());
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let brief = &text[..end];
+            anyhow::bail!("key service: HTTP {status}: {brief}");
+        }
+        let v: serde_json::Value = serde_json::from_str(&text)
+            .with_context(|| format!("parse key service response: {text}"))?;
+        let version = v["key_version"]
+            .as_u64()
+            .context("key_version missing in key service response")? as u32;
+        Ok(version)
+    }
+}
+
+/// Classify a key-service failure for metrics/alerting:
+/// not_found / http_error / network / timeout / parse / client.
+fn classify_key_service_error(e: &anyhow::Error) -> &'static str {
+    let msg = format!("{e:#}");
+    if msg.contains("no plaintext key") {
+        return "not_found";
+    }
+    if let Some(re) = e.chain().find_map(|c| c.downcast_ref::<reqwest::Error>()) {
+        if re.is_timeout() {
+            return "timeout";
+        }
+        if re.is_connect() || re.is_request() {
+            return "network";
+        }
+        return "http_error";
+    }
+    if msg.contains("HTTP ") {
+        return "http_error";
+    }
+    if msg.contains("plain_key missing")
+        || msg.contains("decode plain_key")
+        || msg.contains("expected 32")
+    {
+        return "parse";
+    }
+    "client"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn serve_once(resp_body: String, status: u16) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn fetch_plain_key_parses_base64_dek() {
+        let dek = [0x42u8; 32];
+        let body = json!({
+            "key_version": 1,
+            "key_id": "tdk",
+            "plain_key": base64::engine::general_purpose::STANDARD.encode(&dek),
+        })
+        .to_string();
+        let endpoint = serve_once(body, 200).await;
+        let client = KeyServiceClient::new(endpoint, None);
+        let got = client.fetch_plain_key(&[1u8; 16], 1).await.unwrap();
+        assert_eq!(got, dek);
+    }
+
+    #[tokio::test]
+    async fn fetch_plain_key_404_is_error() {
+        let endpoint = serve_once(r#"{"error":"not found"}"#.to_string(), 404).await;
+        let client = KeyServiceClient::new(endpoint, None);
+        let err = client.fetch_plain_key(&[2u8; 16], 1).await.unwrap_err();
+        assert!(err.to_string().contains("no plaintext key"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn fetch_current_version_parses() {
+        let endpoint = serve_once(r#"{"key_version":3}"#.to_string(), 200).await;
+        let client = KeyServiceClient::new(endpoint, None);
+        let version = client.fetch_current_version(&[1u8; 16]).await.unwrap();
+        assert_eq!(version, 3);
+    }
+}
+

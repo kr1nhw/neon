@@ -50,6 +50,8 @@ itertools.workspace = true
 jsonwebtoken.workspace = true
 md5.workspace = true
 metrics.workspace = true
+neon-encryption.workspace = true
+neon-kms.workspace = true
 nix.workspace = true
 num_cpus.workspace = true # hack to get the number of worker threads tokio uses
 num-traits.workspace = true
@@ -83,6 +85,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 serde_path_to_error.workspace = true
 serde_with.workspace = true
 serde.workspace = true
+sha2.workspace = true
 smallvec.workspace = true
 storage_broker.workspace = true
 strum_macros.workspace = true
@@ -111,12 +114,13 @@ wal_decoder.workspace = true
 walkdir.workspace = true
 workspace_hack.workspace = true
 twox-hash.workspace = true
+zeroize.workspace = true
+base64.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 procfs.workspace = true
 
 [dev-dependencies]
-base64.workspace = true
 criterion.workspace = true
 hex-literal.workspace = true
 tokio = { workspace = true, features = ["process", "sync", "fs", "rt", "io-util", "time", "test-util"] }

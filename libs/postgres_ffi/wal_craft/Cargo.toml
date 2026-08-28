@@ -14,5 +14,6 @@ postgres_ffi.workspace = true
 camino-tempfile.workspace = true
 
 [dev-dependencies]
+futures.workspace = true
 regex.workspace = true
 utils.workspace = true

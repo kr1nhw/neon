@@ -15,6 +15,7 @@ testing = []
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 bytes.workspace = true
 camino.workspace = true
 chrono.workspace = true
@@ -32,13 +33,14 @@ humantime-serde.workspace = true
 itertools.workspace = true
 json-structural-diff.workspace = true
 lasso.workspace = true
+lru.workspace = true
 once_cell.workspace = true
 pageserver_api.workspace = true
 pageserver_client.workspace = true
 postgres_connection.workspace = true
 posthog_client_lite.workspace = true
 rand.workspace = true
-reqwest = { workspace = true, features = ["stream"] }
+reqwest = { workspace = true, features = ["stream", "json"] }
 routerify.workspace = true
 safekeeper_api.workspace = true
 safekeeper_client.workspace = true
@@ -60,6 +62,7 @@ strum.workspace = true
 strum_macros.workspace = true
 tokio-postgres.workspace = true
 tokio-postgres-rustls.workspace = true
+zeroize.workspace = true
 
 diesel = { version = "2.2.6", features = [
     "serde_json",

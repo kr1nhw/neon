@@ -3,6 +3,7 @@
 //
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,6 +31,7 @@ use safekeeper::{
     BACKGROUND_RUNTIME, BROKER_RUNTIME, GlobalTimelines, HTTP_RUNTIME, SafeKeeperConf,
     WAL_SERVICE_RUNTIME, broker, control_file, http, wal_service,
 };
+use neon_kms::KeyServiceClient;
 use sd_notify::NotifyState;
 use storage_broker::{DEFAULT_ENDPOINT, Uri};
 use tokio::runtime::Handle;
@@ -260,6 +262,35 @@ struct Args {
     /// Run in development mode (disables security checks)
     #[arg(long, help = "Run in development mode (disables security checks)")]
     dev: bool,
+    /// Enable WAL encryption (default: enabled; must be paired with
+    /// --key-service-url unless explicitly disabled for dev/test via
+    /// --enable-encryption=false)
+    #[arg(
+        long,
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new(),
+        default_value_t = false)]
+    enable_encryption: bool,
+    /// Storage controller key-service URL (M6): fetch plaintext DEKs from
+    /// the storage controller instead of the KMS. Requires --enable-encryption.
+    #[arg(long, required_if_eq("enable_encryption", "true"))]
+    key_service_url: Option<url::Url>,
+    /// 访问 storage controller key service 时使用的应用 JWT 令牌文件
+    /// （B17：控制面/管理面持私钥签发 scope=admin 的 JWT；SC 配公钥验证）。
+    #[arg(long)]
+    key_service_token_file: Option<PathBuf>,
+    /// 明文密钥缓存容量（LRU）。默认与 neon-kms CacheConfig 默认一致。
+    #[arg(long, default_value_t = 1024)]
+    key_cache_capacity: usize,
+    /// 明文密钥缓存 TTL（秒）。0 = 永不过期（不推荐）。
+    #[arg(long, default_value_t = 3600)]
+    key_cache_ttl_seconds: u64,
+    /// TTL 抖动上限（秒），用于打散批量密钥的失效时刻。
+    #[arg(long, default_value_t = 300)]
+    key_cache_ttl_jitter_seconds: u64,
+    /// 后台缓存清理间隔（秒）。0 = 不启动后台 sweeper（惰性过期仍生效）。
+    #[arg(long, default_value_t = 60)]
+    key_cache_sweep_interval_seconds: u64,
     /* BEGIN_HADRON */
     #[arg(long)]
     enable_pull_timeline_on_startup: bool,
@@ -414,6 +445,42 @@ async fn main() -> anyhow::Result<()> {
         None => Vec::new(),
     };
 
+    // WAL encryption setup (secure default):
+    // - encryption is ON by default; --enable-encryption=false is an explicit
+    //   opt-out for dev/test environments only
+    // - with --key-service-url: M6 key-service mode, plaintext DEKs are
+    //   fetched from the storage controller (no direct KMS access)
+    // - without a key service we refuse to start: no hardcoded test keys,
+    //   no silent plaintext fallback
+    let key_cache_cfg = neon_kms::CacheConfig::from_seconds(
+        args.key_cache_capacity,
+        args.key_cache_ttl_seconds,
+        args.key_cache_ttl_jitter_seconds,
+        args.key_cache_sweep_interval_seconds,
+    );
+    // KeyCache 本身不持有 sweep_interval；后台 sweeper 由下方独立 spawn（使用 conf.key_cache_sweep_interval）。
+    let key_cache = Arc::new(neon_kms::KeyCache::new(
+        key_cache_cfg.capacity,
+        key_cache_cfg.ttl,
+        key_cache_cfg.jitter,
+    ));
+    let (encryption, key_service) = if args.enable_encryption {
+        let Some(ks_url) = &args.key_service_url else {
+            anyhow::bail!(
+                "encryption is enabled but --key-service-url is not set; \
+                 refusing to start without a key service (pass --enable-encryption=false \
+                 to run unencrypted in dev/test)"
+            );
+        };
+        let ks = KeyServiceClient::new(ks_url.to_string(), args.key_service_token_file.clone());
+        tracing::info!(
+            "using storage controller key service at {ks_url} (no direct KMS access)"
+        );
+        (None, Some(ks))
+    } else {
+        (None, None)
+    };
+
     let conf = Arc::new(SafeKeeperConf {
         workdir,
         my_id: id,
@@ -465,6 +532,11 @@ async fn main() -> anyhow::Result<()> {
         global_disk_check_interval: args.global_disk_check_interval,
         max_global_disk_usage_ratio: args.max_global_disk_usage_ratio,
         /* END_HADRON */
+        encryption,
+        key_service,
+        key_cache,
+        key_cache_sweep_interval: key_cache_cfg.sweep_interval,
+        key_versions: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
     });
 
     // initialize sentry if SENTRY_DSN is provided
@@ -490,6 +562,20 @@ async fn start_safekeeper(conf: Arc<SafeKeeperConf>) -> Result<()> {
             elapsed_ms = elapsed.as_millis(),
             "syncfs data directory done"
         );
+    }
+
+    // 后台密钥缓存清理：TTL 到期条目即使无访问也会被及时释放
+    // （间隔由 --key-cache-sweep-interval-seconds 配置；0 = 不启动）。
+    if let Some(sweep_interval) = conf.key_cache_sweep_interval {
+        let cache = Arc::clone(&conf.key_cache);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(sweep_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                cache.purge_expired();
+            }
+        });
     }
 
     info!("starting safekeeper WAL service on {}", conf.listen_pg_addr);

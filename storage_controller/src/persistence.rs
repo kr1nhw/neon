@@ -133,6 +133,12 @@ pub(crate) enum DatabaseOperation {
     UpdateTimelineMembership,
     UpdateCplaneNotifiedGeneration,
     UpdateSkSetNotifiedGeneration,
+    RegisterLakebaseKey,
+    RegisterTenantKeyMapping,
+    GetActiveKeyVersion,
+    ListNeonTenantsForLakebase,
+    GetTenantPlainKey,
+    InsertKeyAccessAudit,
     GetTimeline,
     InsertTimelineReconcile,
     RemoveTimelineReconcile,
@@ -373,6 +379,274 @@ impl Persistence {
             Box::pin(async move {
                 diesel::insert_into(crate::schema::nodes::table)
                     .values(np)
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    /// M6：注册/更新 DEK 版本（幂等 upsert：已存在则更新 key_id / enc_key / is_active）。
+    /// plaintext DEK 不落库（合规），仅经内存 LRU（KeyMaterialCache）转发/兜底。
+    ///
+    /// 方案 A：状态写入（upsert + 取消其它 active 版本）与审计写入放在同一个
+    /// serializable 事务中原子提交，任何一步失败整体回滚，避免"key 已提交但
+    /// 审计缺失"的不一致。
+    pub(crate) async fn register_lakebase_key_with_audit(
+        &self,
+        lakebase_tenant_id: &str,
+        key_version: i32,
+        key_id: &str,
+        enc_key: &[u8],
+        is_active: bool,
+        requester: &str,
+    ) -> DatabaseResult<()> {
+        use crate::schema::{key_access_audit::dsl as audit, lakebase_keys::dsl as lk};
+
+        let (tenant, ver, kid, enc, req) = (
+            lakebase_tenant_id.to_string(),
+            key_version,
+            key_id.to_string(),
+            enc_key.to_vec(),
+            requester.to_string(),
+        );
+        self.with_measured_conn(DatabaseOperation::RegisterLakebaseKey, move |conn| {
+            let tenant = tenant.clone();
+            let kid = kid.clone();
+            let enc = enc.clone();
+            let req = req.clone();
+            Box::pin(async move {
+                diesel::insert_into(crate::schema::lakebase_keys::table)
+                    .values((
+                        lk::lakebase_tenant_id.eq(&tenant),
+                        lk::key_version.eq(&ver),
+                        lk::key_id.eq(&kid),
+                        lk::enc_key.eq(&enc),
+                        lk::is_active.eq(is_active),
+                    ))
+                    .on_conflict((lk::lakebase_tenant_id, lk::key_version))
+                    .do_update()
+                    .set((
+                        lk::key_id.eq(&kid),
+                        lk::enc_key.eq(&enc),
+                        lk::is_active.eq(is_active),
+                        lk::updated_at.eq(diesel::dsl::now),
+                    ))
+                    .execute(conn)
+                    .await?;
+                if is_active {
+                    // 每租户只有一个 active 版本：激活新版本时取消其它版本。
+                    diesel::update(crate::schema::lakebase_keys::table)
+                        .filter(lk::lakebase_tenant_id.eq(&tenant))
+                        .filter(lk::key_version.ne(&ver))
+                        .set(lk::is_active.eq(false))
+                        .execute(conn)
+                        .await?;
+                }
+                // 与状态写入同一事务：注册成功必须伴随审计记录。
+                diesel::insert_into(crate::schema::key_access_audit::table)
+                    .values((
+                        audit::lakebase_tenant_id.eq(&tenant),
+                        audit::neon_tenant_id.eq(None::<Vec<u8>>),
+                        audit::requester.eq(&req),
+                        audit::action.eq("register"),
+                        audit::key_version.eq(Some(ver)),
+                    ))
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    /// 返回租户当前 active 的 DEK 版本（无则 None）。
+    pub(crate) async fn get_active_key_version(
+        &self,
+        lakebase_tenant_id: &str,
+    ) -> DatabaseResult<Option<i32>> {
+        use crate::schema::lakebase_keys::dsl as lk;
+
+        let tenant = lakebase_tenant_id.to_string();
+        self.with_measured_conn(DatabaseOperation::GetActiveKeyVersion, move |conn| {
+            let tenant = tenant.clone();
+            Box::pin(async move {
+                let ver: Option<i32> = lk::lakebase_keys
+                    .select(lk::key_version)
+                    .filter(lk::lakebase_tenant_id.eq(&tenant))
+                    .filter(lk::is_active.eq(true))
+                    .first(conn)
+                    .await
+                    .optional()?;
+                Ok(ver)
+            })
+        })
+        .await
+    }
+
+    /// M6：注册/更新 Neon tenant -> LakeBase tenant 映射（幂等 upsert）。
+    ///
+    /// 方案 A：映射写入与审计写入放在同一个 serializable 事务中原子提交。
+    pub(crate) async fn upsert_tenant_key_mapping_with_audit(
+        &self,
+        neon_tenant_id: &[u8; 16],
+        lakebase_tenant_id: &str,
+        requester: &str,
+    ) -> DatabaseResult<()> {
+        use crate::schema::{key_access_audit::dsl as audit, tenant_key_mapping::dsl as tkm};
+
+        let (neon, lakebase, req) = (
+            neon_tenant_id.to_vec(),
+            lakebase_tenant_id.to_string(),
+            requester.to_string(),
+        );
+        self.with_measured_conn(DatabaseOperation::RegisterTenantKeyMapping, move |conn| {
+            let neon = neon.clone();
+            let lakebase = lakebase.clone();
+            let req = req.clone();
+            Box::pin(async move {
+                diesel::insert_into(crate::schema::tenant_key_mapping::table)
+                    .values((
+                        tkm::neon_tenant_id.eq(&neon),
+                        tkm::lakebase_tenant_id.eq(&lakebase),
+                    ))
+                    .on_conflict(tkm::neon_tenant_id)
+                    .do_update()
+                    .set(tkm::lakebase_tenant_id.eq(&lakebase))
+                    .execute(conn)
+                    .await?;
+                // 与映射写入同一事务：映射变更必须伴随审计记录。
+                diesel::insert_into(crate::schema::key_access_audit::table)
+                    .values((
+                        audit::lakebase_tenant_id.eq(&lakebase),
+                        audit::neon_tenant_id.eq(Some(neon.clone())),
+                        audit::requester.eq(&req),
+                        audit::action.eq("mapping"),
+                        audit::key_version.eq(None::<i32>),
+                    ))
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    /// 反查：一个 lakebase 租户下所有 neon tenant id（用于 SC 向节点下发 DEK）。
+    pub(crate) async fn list_neon_tenants_for_lakebase(
+        &self,
+        lakebase_tenant_id: &str,
+    ) -> DatabaseResult<Vec<Vec<u8>>> {
+        use crate::schema::tenant_key_mapping::dsl as tkm;
+
+        let lakebase = lakebase_tenant_id.to_string();
+        self.with_measured_conn(DatabaseOperation::ListNeonTenantsForLakebase, move |conn| {
+            let lakebase = lakebase.clone();
+            Box::pin(async move {
+                let rows: Vec<Vec<u8>> = tkm::tenant_key_mapping
+                    .select(tkm::neon_tenant_id)
+                    .filter(tkm::lakebase_tenant_id.eq(&lakebase))
+                    .load(conn)
+                    .await?;
+                Ok(rows)
+            })
+        })
+        .await
+    }
+
+    /// 解析 neon tenant 对应的 lakebase tenant（映射表反查）。
+    pub(crate) async fn get_lakebase_tenant_for_neon(
+        &self,
+        neon_tenant_id: &[u8; 16],
+    ) -> DatabaseResult<Option<String>> {
+        use crate::schema::tenant_key_mapping::dsl as tkm;
+
+        let neon = neon_tenant_id.to_vec();
+        self.with_measured_conn(DatabaseOperation::GetActiveKeyVersion, move |conn| {
+            let neon = neon.clone();
+            Box::pin(async move {
+                let lakebase: Option<String> = tkm::tenant_key_mapping
+                    .select(tkm::lakebase_tenant_id)
+                    .filter(tkm::neon_tenant_id.eq(&neon))
+                    .first(conn)
+                    .await
+                    .optional()?;
+                Ok(lakebase)
+            })
+        })
+        .await
+    }
+
+    /// M6 (key service): resolve a Neon tenant to its LakeBase tenant via
+    /// `tenant_key_mapping`, then return the key metadata (`key_id`) for a
+    /// version. Plaintext DEK is served from the in-memory `KeyMaterialCache`
+    /// (SC never persists plaintext keys); returns `(lakebase, key_id)`.
+    pub(crate) async fn get_tenant_key_metadata(
+        &self,
+        neon_tenant_id: &[u8; 16],
+        key_version: i32,
+    ) -> DatabaseResult<Option<(String, String)>> {
+        use crate::schema::{lakebase_keys::dsl as lk, tenant_key_mapping::dsl as tkm};
+
+        let neon = neon_tenant_id.to_vec();
+        self.with_measured_conn(DatabaseOperation::GetTenantPlainKey, move |conn| {
+            let neon = neon.clone();
+            Box::pin(async move {
+                let lakebase: Option<String> = tkm::tenant_key_mapping
+                    .select(tkm::lakebase_tenant_id)
+                    .filter(tkm::neon_tenant_id.eq(&neon))
+                    .first(conn)
+                    .await
+                    .optional()?;
+                let Some(lakebase) = lakebase else {
+                    return Ok(None);
+                };
+                let row: Option<String> = lk::lakebase_keys
+                    .select(lk::key_id)
+                    .filter(lk::lakebase_tenant_id.eq(&lakebase))
+                    .filter(lk::key_version.eq(&key_version))
+                    .first(conn)
+                    .await
+                    .optional()?;
+                Ok(row.map(|kid| (lakebase, kid)))
+            })
+        })
+        .await
+    }
+
+    /// Write a key access audit entry (metadata only, never key material).
+    pub(crate) async fn insert_key_access_audit(
+        &self,
+        lakebase_tenant_id: &str,
+        neon_tenant_id: Option<&[u8; 16]>,
+        requester: &str,
+        action: &str,
+        key_version: Option<i32>,
+    ) -> DatabaseResult<()> {
+        use crate::schema::key_access_audit::dsl as audit;
+
+        let (tenant, requester_str, action_str, kv, neon) = (
+            lakebase_tenant_id.to_string(),
+            requester.to_string(),
+            action.to_string(),
+            key_version,
+            neon_tenant_id.map(|n| n.to_vec()),
+        );
+        self.with_measured_conn(DatabaseOperation::InsertKeyAccessAudit, move |conn| {
+            let tenant = tenant.clone();
+            let neon = neon.clone();
+            let requester_str = requester_str.clone();
+            let action_str = action_str.clone();
+            Box::pin(async move {
+                diesel::insert_into(crate::schema::key_access_audit::table)
+                    .values((
+                        audit::lakebase_tenant_id.eq(&tenant),
+                        audit::neon_tenant_id.eq(&neon),
+                        audit::requester.eq(&requester_str),
+                        audit::action.eq(&action_str),
+                        audit::key_version.eq(&kv),
+                    ))
                     .execute(conn)
                     .await?;
                 Ok(())
@@ -2723,4 +2997,184 @@ pub(crate) struct TimelineImportPersistence {
     pub(crate) tenant_id: String,
     pub(crate) timeline_id: String,
     pub(crate) shard_statuses: serde_json::Value,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 环境变量指定测试数据库 URL（本地/测试机的 postgres），未设置时跳过。
+    const TEST_DB_ENV: &str = "TEST_DATABASE_URL";
+
+    /// 同一测试库上并发跑迁移会竞态（pg_type 唯一键冲突），用进程内锁串行化。
+    static MIGRATION_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+        std::sync::OnceLock::new();
+
+    async fn test_persistence() -> Option<Persistence> {
+        let url = match std::env::var(TEST_DB_ENV) {
+            Ok(u) if !u.is_empty() => u,
+            _ => {
+                eprintln!("skipping M6 persistence tests: {TEST_DB_ENV} not set");
+                return None;
+            }
+        };
+        let _guard = MIGRATION_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+        let p = Persistence::new(url).await;
+        p.migration_run().await.expect("migrations must apply");
+        Some(p)
+    }
+
+    /// M6：lakebase_keys 幂等 upsert（同版本覆盖 key_id/enc；新版本新增行），
+    /// 且每次注册在同一事务内写入审计（register）。
+    #[tokio::test]
+    async fn test_lakebase_key_upsert_idempotent() -> anyhow::Result<()> {
+        let Some(p) = test_persistence().await else {
+            return Ok(());
+        };
+        use crate::schema::{key_access_audit::dsl as audit, lakebase_keys::dsl as lk};
+
+        let tenant = format!("lakebase-test-{}", std::process::id());
+        p.register_lakebase_key_with_audit(&tenant, 1, "key-v1", b"enc-1", true, "test-requester")
+            .await?;
+        // 同版本再次 upsert：应覆盖 enc_key/plain_key，不新增行。
+        p.register_lakebase_key_with_audit(&tenant, 1, "key-v1", b"enc-1b", true, "test-requester")
+            .await?;
+        // 新版本：新增一行。
+        p.register_lakebase_key_with_audit(&tenant, 2, "key-v2", b"enc-2", true, "test-requester")
+            .await?;
+
+        let mut conn = p.connection_pool.dedicated_connection().await?;
+        let rows = lk::lakebase_keys
+            .filter(lk::lakebase_tenant_id.eq(&tenant))
+            .select((lk::key_version, lk::key_id, lk::enc_key, lk::is_active))
+            .order_by(lk::key_version.asc())
+            .load::<(i32, String, Vec<u8>, bool)>(&mut conn)
+            .await?;
+
+        assert_eq!(rows.len(), 2, "one tenant must have exactly two versions");
+        assert_eq!(rows[0].1, "key-v1");
+        assert_eq!(rows[0].2, b"enc-1b", "same-version upsert must overwrite enc_key");
+        assert!(!rows[0].3, "v1 must be deactivated when v2 is activated");
+        assert_eq!(rows[1].1, "key-v2");
+        assert!(rows[1].3, "v2 must be active");
+        assert_eq!(
+            p.get_active_key_version(&tenant).await?,
+            Some(2),
+            "active version must be the latest activated version"
+        );
+
+        // 方案 A：每次注册都必须有对应审计记录（与 key 行同一事务）。
+        let audit_rows: Vec<(String, Option<i32>)> = audit::key_access_audit
+            .filter(audit::lakebase_tenant_id.eq(&tenant))
+            .select((audit::action, audit::key_version))
+            .load::<(String, Option<i32>)>(&mut conn)
+            .await?;
+        assert_eq!(
+            audit_rows.len(),
+            3,
+            "three register calls must produce three audit rows"
+        );
+        assert!(
+            audit_rows.iter().all(|(a, _)| a == "register"),
+            "all audit rows from register must have action=register"
+        );
+        Ok(())
+    }
+
+    /// M6：tenant_key_mapping 幂等 upsert（重复推入不新增行，更新映射生效），
+    /// 且每次注册在同一事务内写入审计（mapping）。
+    #[tokio::test]
+    async fn test_tenant_key_mapping_idempotent() -> anyhow::Result<()> {
+        let Some(p) = test_persistence().await else {
+            return Ok(());
+        };
+        use crate::schema::{key_access_audit::dsl as audit, tenant_key_mapping::dsl as tkm};
+
+        let neon = [0xabu8; 16];
+        // 清掉历史运行残留的审计行（neon id 固定），保证下面的计数断言精确。
+        let mut conn = p.connection_pool.dedicated_connection().await?;
+        diesel::delete(
+            audit::key_access_audit.filter(audit::neon_tenant_id.eq(Some(neon.to_vec()))),
+        )
+        .execute(&mut conn)
+        .await?;
+        p.upsert_tenant_key_mapping_with_audit(&neon, "lakebase-a", "test-requester")
+            .await?;
+        p.upsert_tenant_key_mapping_with_audit(&neon, "lakebase-a", "test-requester")
+            .await?;
+        p.upsert_tenant_key_mapping_with_audit(&neon, "lakebase-b", "test-requester")
+            .await?;
+
+        let rows = tkm::tenant_key_mapping
+            .filter(tkm::neon_tenant_id.eq(neon.to_vec()))
+            .select(tkm::lakebase_tenant_id)
+            .load::<String>(&mut conn)
+            .await?;
+
+        assert_eq!(rows.len(), 1, "mapping upsert must keep exactly one row");
+        assert_eq!(rows[0], "lakebase-b", "mapping update must take effect");
+
+        // 方案 A：每次映射变更都必须有对应审计记录（与 mapping 行同一事务）。
+        let audit_rows: Vec<(String, Option<Vec<u8>>)> = audit::key_access_audit
+            .filter(
+                audit::lakebase_tenant_id
+                    .eq("lakebase-a")
+                    .or(audit::lakebase_tenant_id.eq("lakebase-b")),
+            )
+            .filter(audit::neon_tenant_id.eq(Some(neon.to_vec())))
+            .select((audit::action, audit::neon_tenant_id))
+            .load::<(String, Option<Vec<u8>>)>(&mut conn)
+            .await?;
+        assert_eq!(
+            audit_rows.len(),
+            3,
+            "three mapping calls must produce three audit rows"
+        );
+        assert!(
+            audit_rows.iter().all(|(a, _)| a == "mapping"),
+            "all audit rows from mapping must have action=mapping"
+        );
+        Ok(())
+    }
+
+    /// M6：key_access_audit 只落元数据（requester/action/版本），不存 key 内容。
+    #[tokio::test]
+    async fn test_key_access_audit_metadata_only() -> anyhow::Result<()> {
+        let Some(p) = test_persistence().await else {
+            return Ok(());
+        };
+        use crate::schema::key_access_audit::dsl as audit;
+
+        let tenant = format!("lakebase-audit-{}", std::process::id());
+        let neon = [0x42u8; 16];
+        p.insert_key_access_audit(&tenant, Some(&neon), "lakebase-ops", "register", Some(1))
+            .await?;
+        p.insert_key_access_audit(&tenant, None, "lakebase-ops", "rotate", None)
+            .await?;
+
+        let mut conn = p.connection_pool.dedicated_connection().await?;
+        let rows = audit::key_access_audit
+            .filter(audit::lakebase_tenant_id.eq(&tenant))
+            .select((
+                audit::requester,
+                audit::action,
+                audit::neon_tenant_id,
+                audit::key_version,
+            ))
+            .order_by(audit::id.asc())
+            .load::<(String, String, Option<Vec<u8>>, Option<i32>)>(&mut conn)
+            .await?;
+
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "lakebase-ops");
+        assert_eq!(rows[0].1, "register");
+        assert_eq!(rows[0].3, Some(1));
+        assert_eq!(rows[1].1, "rotate");
+        assert_eq!(rows[1].2, None);
+        assert_eq!(rows[1].3, None);
+        Ok(())
+    }
 }

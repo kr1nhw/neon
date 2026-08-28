@@ -198,6 +198,15 @@ pub fn run_server(os: NodeOs, disk: Arc<SafekeeperDisk>) -> Result<()> {
         global_disk_check_interval: Duration::from_secs(10),
         max_global_disk_usage_ratio: 0.0,
         /* END_HADRON */
+        encryption: None,
+        key_service: None,
+        key_cache: Arc::new(neon_kms::KeyCache::new(
+            1024,
+            Some(Duration::from_secs(3600)),
+            Duration::from_secs(300),
+        )),
+        key_cache_sweep_interval: None,
+        key_versions: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
     };
 
     let mut global = GlobalMap::new(disk, conf.clone())?;

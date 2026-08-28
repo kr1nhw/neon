@@ -61,8 +61,9 @@ use super::{
 };
 use crate::config::PageServerConf;
 use crate::context::{PageContentKind, RequestContext, RequestContextBuilder};
+use crate::encryption::layer::LayerCrypto;
 use crate::page_cache::{self, FileId, PAGE_SZ};
-use crate::tenant::blob_io::BlobWriter;
+use crate::tenant::blob_io::{BlobEncryptionCtx, BlobWriter};
 use crate::tenant::block_io::{BlockBuf, FileBlockReader};
 use crate::tenant::disk_btree::{
     DiskBtreeBuilder, DiskBtreeIterator, DiskBtreeReader, VisitDirection,
@@ -179,6 +180,9 @@ pub struct ImageLayerInner {
     file: Arc<VirtualFile>,
     file_id: FileId,
 
+    /// Layer blob 加密实例（per-tenant）。None = 未开启加密（明文 layer）。
+    crypto: Option<Arc<LayerCrypto>>,
+
     max_vectored_read_bytes: Option<MaxVectoredReadBytes>,
 }
 
@@ -290,8 +294,15 @@ impl ImageLayer {
     async fn load_inner(&self, ctx: &RequestContext) -> Result<ImageLayerInner> {
         let path = self.path();
 
-        let loaded =
-            ImageLayerInner::load(&path, self.desc.image_layer_lsn(), None, None, ctx).await?;
+        let loaded = ImageLayerInner::load(
+            &path,
+            self.desc.image_layer_lsn(),
+            None,
+            None,
+            None,
+            ctx,
+        )
+        .await?;
 
         // not production code
         let actual_layer_name = LayerName::from_str(path.file_name().unwrap()).unwrap();
@@ -401,6 +412,7 @@ impl ImageLayerInner {
         lsn: Lsn,
         summary: Option<Summary>,
         max_vectored_read_bytes: Option<MaxVectoredReadBytes>,
+        crypto: Option<Arc<LayerCrypto>>,
         ctx: &RequestContext,
     ) -> anyhow::Result<Self> {
         let file = Arc::new(
@@ -444,6 +456,7 @@ impl ImageLayerInner {
             lsn,
             file,
             file_id,
+            crypto,
             max_vectored_read_bytes,
             key_range: actual_summary.key_range,
         })
@@ -638,6 +651,7 @@ impl ImageLayerInner {
 
             let read_extend_residency = this.clone();
             let read_from = self.file.clone();
+            let crypto = self.crypto.clone();
             let read_ctx = ctx.attached_child();
             reconstruct_state
                 .spawn_io(async move {
@@ -651,7 +665,7 @@ impl ImageLayerInner {
                             for meta in blobs_buf.blobs.iter() {
                                 let io: OnDiskValueIo =
                                     ios.remove(&(meta.meta.key, meta.meta.lsn)).unwrap();
-                                let img_buf = meta.read(&view).await;
+                                let img_buf = meta.read(&view, crypto.as_deref()).await;
 
                                 let img_buf = match img_buf {
                                     Ok(img_buf) => img_buf,
@@ -755,6 +769,9 @@ struct ImageLayerWriterInner {
     blob_writer: BlobWriter<TempVirtualFile>,
     tree: DiskBtreeBuilder<BlockBuf, KEY_SIZE>,
 
+    /// Layer blob 加密实例（per-tenant）。None = 未开启加密。
+    crypto: Option<Arc<LayerCrypto>>,
+
     #[cfg(feature = "testing")]
     last_written_key: Key,
 }
@@ -812,6 +829,8 @@ impl ImageLayerWriterInner {
         let block_buf = BlockBuf::new();
         let tree_builder = DiskBtreeBuilder::new(block_buf);
 
+        let crypto = conf.layer_crypto_for(&tenant_shard_id.tenant_id).await?;
+
         let writer = Self {
             conf,
             path,
@@ -825,6 +844,7 @@ impl ImageLayerWriterInner {
             uncompressed_bytes_eligible: 0,
             uncompressed_bytes_chosen: 0,
             num_keys: 0,
+            crypto,
             #[cfg(feature = "testing")]
             last_written_key: Key::MIN,
         };
@@ -854,9 +874,33 @@ impl ImageLayerWriterInner {
         let uncompressed_len = img.len() as u64;
         self.uncompressed_bytes += uncompressed_len;
         self.num_keys += 1;
+        let resolved: Option<Arc<LayerCrypto>>;
+        let enc = match &self.crypto {
+            Some(current) => {
+                let version = self
+                    .conf
+                    .version_for_lsn(&self.tenant_shard_id.tenant_id, self.lsn);
+                resolved = Some(if version == current.key_version() {
+                    current.clone()
+                } else {
+                    Arc::new(
+                        current
+                            .cipher_for_version(version)
+                            .await
+                            .map_err(PutError::Other)?,
+                    )
+                });
+                Some(BlobEncryptionCtx {
+                    crypto: resolved.as_ref().expect("resolved"),
+                    key,
+                    lsn: self.lsn,
+                })
+            }
+            None => None,
+        };
         let (_img, res) = self
             .blob_writer
-            .write_blob_maybe_compressed(img.slice_len(), ctx, compression)
+            .write_blob_maybe_compressed(img.slice_len(), ctx, compression, enc)
             .await;
         // TODO: re-use the buffer for `img` further upstack
         let (off, compression_info) = res.map_err(PutError::WriteBlob)?;
@@ -1196,7 +1240,9 @@ impl ImageLayerIterator<'_> {
             .await?;
         let view = BufView::new_slice(&blobs_buf.buf);
         for meta in blobs_buf.blobs.iter() {
-            let img_buf = meta.read(&view).await?;
+            let img_buf = meta
+                .read(&view, self.image_layer.crypto.as_deref())
+                .await?;
             next_batch.push_back((
                 meta.meta.key,
                 self.image_layer.lsn,

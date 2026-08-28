@@ -25,7 +25,7 @@ use control_plane::endpoint::{
 use control_plane::endpoint_storage::{ENDPOINT_STORAGE_DEFAULT_ADDR, EndpointStorage};
 use control_plane::local_env;
 use control_plane::local_env::{
-    EndpointStorageConf, InitForceMode, LocalEnv, NeonBroker, NeonLocalInitConf,
+    EncryptionMode, EndpointStorageConf, InitForceMode, LocalEnv, NeonBroker, NeonLocalInitConf,
     NeonLocalInitPageserverConf, SafekeeperConf,
 };
 use control_plane::pageserver::PageServerNode;
@@ -117,6 +117,16 @@ struct InitCmdArgs {
 
     #[clap(long)]
     config: Option<PathBuf>,
+
+    /// Encryption mode for the safekeepers created by this init
+    /// (default: follow the safekeeper binary's secure default).
+    #[clap(long, value_enum, default_value = "default")]
+    safekeeper_encryption: EncryptionMode,
+
+    /// Storage controller key-service URL for the safekeepers created by this
+    /// init (required when safekeeper encryption is enabled).
+    #[clap(long)]
+    safekeeper_key_service_url: Option<url::Url>,
 
     /// Force initialization even if the repository is not empty.
     #[clap(long, default_value = "must-not-exist")]
@@ -469,6 +479,8 @@ struct SafekeeperStartCmdArgs {
     id: NodeId,
 
     /// Additional safekeeper invocation options, e.g. -e=--http-auth-public-key-path=foo.
+    /// Explicit operator input only: passed through unvalidated and overrides
+    /// the structured encryption config from .neon/config / env overrides.
     #[clap(short = 'e', long = "safekeeper-extra-opt")]
     extra_opt: Vec<String>,
 
@@ -504,6 +516,8 @@ struct SafekeeperRestartCmdArgs {
     stop_mode: StopMode,
 
     /// Additional safekeeper invocation options, e.g. -e=--http-auth-public-key-path=foo.
+    /// Explicit operator input only: passed through unvalidated and overrides
+    /// the structured encryption config from .neon/config / env overrides.
     #[clap(short = 'e', long = "safekeeper-extra-opt")]
     extra_opt: Vec<String>,
 
@@ -957,6 +971,15 @@ fn handle_init(args: &InitCmdArgs) -> anyhow::Result<LocalEnv> {
                 "Cannot specify both --num-pageservers and --config, use key `pageservers` in the --config file instead"
             );
         }
+        if args.safekeeper_encryption != EncryptionMode::Default
+            || args.safekeeper_key_service_url.is_some()
+        {
+            bail!(
+                "Cannot specify --safekeeper-encryption/--safekeeper-key-service-url together \
+                 with --config, use keys `encryption` / `key_service_url` in the --config file \
+                 instead"
+            );
+        }
         // load and parse the file
         let contents = std::fs::read_to_string(config_path).with_context(|| {
             format!(
@@ -977,6 +1000,8 @@ fn handle_init(args: &InitCmdArgs) -> anyhow::Result<LocalEnv> {
                 id: DEFAULT_SAFEKEEPER_ID,
                 pg_port: DEFAULT_SAFEKEEPER_PG_PORT,
                 http_port: DEFAULT_SAFEKEEPER_HTTP_PORT,
+                encryption: args.safekeeper_encryption,
+                key_service_url: args.safekeeper_key_service_url.clone(),
                 ..Default::default()
             }],
             pageservers: (0..args.num_pageservers.unwrap_or(1))
@@ -994,6 +1019,7 @@ fn handle_init(args: &InitCmdArgs) -> anyhow::Result<LocalEnv> {
                         pg_auth_type: AuthType::Trust,
                         http_auth_type: AuthType::Trust,
                         grpc_auth_type: AuthType::Trust,
+                        key_service_url: None,
                         other: Default::default(),
                         // Typical developer machines use disks with slow fsync, and we don't care
                         // about data integrity: disable disk syncs.

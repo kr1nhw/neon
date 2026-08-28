@@ -1,0 +1,11 @@
+[package]
+name = "neon-encryption"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+[dependencies]
+aes = "0.8"
+ctr = "0.9"
+aes-gcm-siv = "0.11"
+zeroize = { workspace = true, features = ["derive"] }

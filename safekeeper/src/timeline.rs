@@ -322,8 +322,12 @@ impl SharedState {
     }
 
     /// Restore SharedState from control file. If file doesn't exist, bails out.
-    pub fn restore(conf: &SafeKeeperConf, ttid: &TenantTimelineId) -> Result<Self> {
-        let timeline_dir = get_timeline_dir(conf, ttid);
+    pub async fn restore(
+        conf: Arc<SafeKeeperConf>,
+        ttid: &TenantTimelineId,
+        crypto: Option<Arc<dyn crate::encryption::WalCrypto>>,
+    ) -> Result<Self> {
+        let timeline_dir = get_timeline_dir(&conf, ttid);
         let control_store = control_file::FileStorage::restore_new(&timeline_dir, conf.no_sync)?;
         if control_store.server.wal_seg_size == 0 {
             bail!(TimelineError::UninitializedWalSegSize(*ttid));
@@ -336,7 +340,10 @@ impl SharedState {
                     &timeline_dir,
                     &control_store,
                     conf.no_sync,
-                )?;
+                    crypto,
+                    Some(wal_storage::make_crypto_resolver(conf.clone(), *ttid)),
+                )
+                .await?;
                 StateSK::Loaded(SafeKeeper::new(
                     TimelineState::new(control_store),
                     wal_store,
@@ -536,14 +543,17 @@ impl Timeline {
     }
 
     /// Load existing timeline from disk.
-    pub fn load_timeline(
+    pub async fn load_timeline(
         conf: Arc<SafeKeeperConf>,
         ttid: TenantTimelineId,
         wal_backup: Arc<WalBackup>,
     ) -> Result<Arc<Timeline>> {
-        let _enter = info_span!("load_timeline", timeline = %ttid.timeline_id).entered();
+        // Fetch the per-tenant WAL crypto before entering the (non-Send)
+        // tracing span, since the KMS/DB round-trip is an await point.
+        let crypto = conf.crypto_for(&ttid).await?;
 
-        let shared_state = SharedState::restore(conf.as_ref(), &ttid)?;
+        let shared_state = SharedState::restore(conf.clone(), &ttid, crypto).await?;
+        let _enter = info_span!("load_timeline", timeline = %ttid.timeline_id).entered();
         let timeline_dir = get_timeline_dir(conf.as_ref(), &ttid);
         let remote_path = remote_timeline_path(&ttid)?;
 
@@ -1137,6 +1147,7 @@ impl WalResidentTimeline {
 
     pub async fn get_walreader(&self, start_lsn: Lsn) -> Result<WalReader> {
         let (_, persisted_state) = self.get_state().await;
+        let crypto = self.conf.crypto_for(&self.ttid).await?;
 
         WalReader::new(
             &self.ttid,
@@ -1144,6 +1155,8 @@ impl WalResidentTimeline {
             &persisted_state,
             start_lsn,
             self.wal_backup.clone(),
+            crypto,
+            Some(wal_storage::make_crypto_resolver(self.conf.clone(), self.ttid)),
         )
     }
 
@@ -1246,6 +1259,7 @@ impl ManagerTimeline {
 
     /// Try to switch state Offloaded->Present.
     pub(crate) async fn switch_to_present(&self) -> anyhow::Result<()> {
+        let crypto = self.conf.crypto_for(&self.ttid).await?;
         let mut shared = self.write_shared_state().await;
 
         // trying to restore WAL storage
@@ -1254,7 +1268,13 @@ impl ManagerTimeline {
             &self.timeline_dir,
             shared.sk.state(),
             self.conf.no_sync,
-        )?;
+            crypto,
+            Some(wal_storage::make_crypto_resolver(
+                self.conf.clone(),
+                self.ttid,
+            )),
+        )
+        .await?;
 
         // updating control file
         let mut pstate = shared.sk.state_mut().start_change();

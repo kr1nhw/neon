@@ -3,6 +3,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use base64::Engine as _;
 use control_plane::storage_controller::{AttachHookRequest, InspectRequest};
 use futures::Future;
 use http_utils::endpoint::{
@@ -52,6 +53,205 @@ use crate::service::{
     LeadershipStatus, RECONCILE_TIMEOUT, STARTUP_RECONCILE_TIMEOUT, Service,
     TenantMutationLocations,
 };
+
+#[derive(serde::Deserialize)]
+struct RegisterLakebaseKeyRequest {
+    key_version: i32,
+    key_id: String,
+    /// base64（CMK 封装的 DEK）
+    enc_key: String,
+    /// base64（32B DEK 明文，S-1 兜底；DEK 固定 32B，D-M4-3）
+    plain_key: String,
+}
+
+#[derive(serde::Deserialize)]
+struct RegisterTenantKeyMappingRequest {
+    neon_tenant_id: String,
+    lakebase_tenant_id: String,
+}
+
+fn requester_from_claims(req: &Request<Body>) -> String {
+    req.context::<utils::auth::Claims>()
+        .as_ref()
+        .map(audit_requester)
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Stable audit string for a requester identity.
+///
+/// Only tenant/endpoint/scope are recorded, so adding fields to `Claims` will
+/// not silently widen what lands in `key_access_audit.requester`.
+fn audit_requester(claims: &utils::auth::Claims) -> String {
+    format!(
+        "tenant={} endpoint={} scope={}",
+        claims
+            .tenant_id
+            .map(|t| t.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+        claims
+            .endpoint_id
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+        claims.scope
+    )
+}
+
+fn decode_b64_field(value: &str, field: &str) -> Result<Vec<u8>, ApiError> {
+    base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .map_err(|e| ApiError::BadRequest(anyhow::anyhow!("invalid base64 in {field}: {e}")))
+}
+
+/// M6：注册/更新 DEK 版本（幂等 upsert，外部推入）。
+async fn handle_lakebase_key_register(req: Request<Body>) -> Result<Response<Body>, ApiError> {
+    check_permissions(&req, Scope::Admin)?;
+
+    let mut req = match maybe_forward(req).await {
+        ForwardOutcome::Forwarded(res) => {
+            return res;
+        }
+        ForwardOutcome::NotForwarded(req) => req,
+    };
+
+    let lakebase_tenant_id: String = parse_request_param(&req, "lakebase_tenant_id")?;
+    let key_version: i32 = parse_request_param(&req, "key_version")?;
+    let body = json_request::<RegisterLakebaseKeyRequest>(&mut req).await?;
+    if body.key_version != key_version {
+        return Err(ApiError::BadRequest(anyhow::anyhow!(
+            "key_version mismatch: path={key_version} body={}",
+            body.key_version
+        )));
+    }
+    let enc_key = decode_b64_field(&body.enc_key, "enc_key")?;
+    let plain_key = decode_b64_field(&body.plain_key, "plain_key")?;
+    if plain_key.len() != 32 {
+        return Err(ApiError::BadRequest(anyhow::anyhow!(
+            "plain_key must be exactly 32 bytes (AES-256 DEK), got {}",
+            plain_key.len()
+        )));
+    }
+    let requester = requester_from_claims(&req);
+
+    get_state(&req)
+        .service
+        .register_lakebase_key(
+            lakebase_tenant_id,
+            key_version,
+            body.key_id,
+            enc_key,
+            plain_key,
+            true,
+            requester,
+        )
+        .await
+        .map_err(ApiError::InternalServerError)?;
+
+    json_response(StatusCode::OK, serde_json::json!({"status": "ok"}))
+}
+
+/// M6：注册/更新 Neon tenant -> LakeBase tenant 映射（幂等 upsert）。
+async fn handle_tenant_key_mapping_register(req: Request<Body>) -> Result<Response<Body>, ApiError> {
+    check_permissions(&req, Scope::Admin)?;
+
+    let mut req = match maybe_forward(req).await {
+        ForwardOutcome::Forwarded(res) => {
+            return res;
+        }
+        ForwardOutcome::NotForwarded(req) => req,
+    };
+
+    let neon_tenant_id: TenantId = parse_request_param(&req, "neon_tenant_id")?;
+    let body = json_request::<RegisterTenantKeyMappingRequest>(&mut req).await?;
+    if body.neon_tenant_id != neon_tenant_id.to_string() {
+        return Err(ApiError::BadRequest(anyhow::anyhow!(
+            "neon_tenant_id mismatch: path={} body={}",
+            neon_tenant_id, body.neon_tenant_id
+        )));
+    }
+    let requester = requester_from_claims(&req);
+
+    get_state(&req)
+        .service
+        .register_tenant_key_mapping(
+            neon_tenant_id.as_arr(),
+            body.lakebase_tenant_id,
+            requester,
+        )
+        .await
+        .map_err(ApiError::InternalServerError)?;
+
+    json_response(StatusCode::OK, serde_json::json!({"status": "ok"}))
+}
+
+/// M6 (key service): storage nodes fetch the plaintext DEK for a Neon tenant
+/// without direct KMS access. The tenant is resolved through
+/// `tenant_key_mapping`; the plaintext key is returned base64-encoded (never
+/// logged). 404 when the tenant mapping or key version is not registered.
+async fn handle_tenant_key_get(req: Request<Body>) -> Result<Response<Body>, ApiError> {
+    check_permissions(&req, Scope::Admin)?;
+
+    let mut req = match maybe_forward(req).await {
+        ForwardOutcome::Forwarded(res) => {
+            return res;
+        }
+        ForwardOutcome::NotForwarded(req) => req,
+    };
+
+    let neon_tenant_id: TenantId = parse_request_param(&req, "neon_tenant_id")?;
+    let key_version: i32 = parse_request_param(&req, "key_version")?;
+    let requester = requester_from_claims(&req);
+
+    let Some((_lakebase, key_id, plain_key)) = get_state(&req)
+        .service
+        .get_tenant_plain_key(neon_tenant_id.as_arr(), key_version, requester)
+        .await
+        .map_err(ApiError::InternalServerError)?
+    else {
+        return Err(ApiError::NotFound(anyhow::anyhow!(
+            "no plaintext key registered for tenant {neon_tenant_id} version {key_version}"
+        )
+        .into()));
+    };
+
+    json_response(
+        StatusCode::OK,
+        serde_json::json!({
+            "key_version": key_version,
+            "key_id": key_id,
+            "plain_key": base64::engine::general_purpose::STANDARD.encode(&plain_key),
+        }),
+    )
+}
+
+/// M6 (key service): return the tenant's current (active) DEK version. Used by
+/// nodes on cold start / after restart when pushed current-version state was
+/// lost.
+async fn handle_tenant_key_current(req: Request<Body>) -> Result<Response<Body>, ApiError> {
+    check_permissions(&req, Scope::Admin)?;
+
+    let req = match maybe_forward(req).await {
+        ForwardOutcome::Forwarded(res) => {
+            return res;
+        }
+        ForwardOutcome::NotForwarded(req) => req,
+    };
+
+    let neon_tenant_id: TenantId = parse_request_param(&req, "neon_tenant_id")?;
+
+    let Some(version) = get_state(&req)
+        .service
+        .get_current_key_version(neon_tenant_id.as_arr())
+        .await
+        .map_err(ApiError::InternalServerError)?
+    else {
+        return Err(ApiError::NotFound(anyhow::anyhow!(
+            "no key mapping for tenant {neon_tenant_id}"
+        )
+        .into()));
+    };
+
+    json_response(StatusCode::OK, serde_json::json!({ "key_version": version }))
+}
 
 /// State available to HTTP request handlers
 pub struct HttpState {
@@ -2442,6 +2642,35 @@ pub fn make_router(
                 RequestName("v1_safekeeper_scheduling_policy"),
             )
         })
+        // M6：密钥服务化管理面接口（外部推入，仅 2 个）
+        .put("/internal/lakebase-keys/:lakebase_tenant_id/versions/:key_version", |r| {
+            named_request_span(
+                r,
+                handle_lakebase_key_register,
+                RequestName("internal_lakebase_keys_register"),
+            )
+        })
+        .put("/internal/tenant-key-mapping/:neon_tenant_id", |r| {
+            named_request_span(
+                r,
+                handle_tenant_key_mapping_register,
+                RequestName("internal_tenant_key_mapping_register"),
+            )
+        })
+        .get("/internal/tenant-keys/:neon_tenant_id/versions/:key_version", |r| {
+            named_request_span(
+                r,
+                handle_tenant_key_get,
+                RequestName("internal_tenant_keys_get"),
+            )
+        })
+        .get("/internal/tenant-keys/:neon_tenant_id/current", |r| {
+            named_request_span(
+                r,
+                handle_tenant_key_current,
+                RequestName("internal_tenant_keys_current"),
+            )
+        })
         // Tenant Shard operations
         .put("/control/v1/tenant/:tenant_shard_id/migrate", |r| {
             tenant_service_handler(
@@ -2684,7 +2913,7 @@ pub fn make_router(
 #[cfg(test)]
 mod test {
 
-    use super::path_without_ids;
+    use super::*;
 
     #[test]
     fn test_path_without_ids() {
@@ -2705,6 +2934,22 @@ mod test {
                 "/v1/tenant/1a2b3344556677881122334455667788-0108/timeline/AA223344556677881122334455667788?parameter=foo"
             ),
             "/v1/tenant//timeline/"
+        );
+    }
+
+    #[test]
+    fn test_audit_requester_formats_claims_fields() {
+        let tenant = TenantId::from([0xab; 16]);
+        let claims = utils::auth::Claims::new(Some(tenant), utils::auth::Scope::Admin);
+        assert_eq!(
+            audit_requester(&claims),
+            format!("tenant={tenant} endpoint=- scope=admin")
+        );
+
+        let claims = utils::auth::Claims::new(None, utils::auth::Scope::SafekeeperData);
+        assert_eq!(
+            audit_requester(&claims),
+            "tenant=- endpoint=- scope=safekeeper_data"
         );
     }
 }
