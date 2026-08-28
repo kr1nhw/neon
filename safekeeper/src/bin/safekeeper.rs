@@ -269,8 +269,7 @@ struct Args {
         long,
         action = clap::ArgAction::Set,
         value_parser = clap::builder::BoolishValueParser::new(),
-        default_value_t = true
-    )]
+        default_value_t = false)]
     enable_encryption: bool,
     /// Storage controller key-service URL (M6): fetch plaintext DEKs from
     /// the storage controller instead of the KMS. Requires --enable-encryption.
@@ -459,6 +458,7 @@ async fn main() -> anyhow::Result<()> {
         args.key_cache_ttl_jitter_seconds,
         args.key_cache_sweep_interval_seconds,
     );
+    // KeyCache 本身不持有 sweep_interval；后台 sweeper 由下方独立 spawn（使用 conf.key_cache_sweep_interval）。
     let key_cache = Arc::new(neon_kms::KeyCache::new(
         key_cache_cfg.capacity,
         key_cache_cfg.ttl,
@@ -467,7 +467,7 @@ async fn main() -> anyhow::Result<()> {
     let (encryption, key_service) = if args.enable_encryption {
         let Some(ks_url) = &args.key_service_url else {
             anyhow::bail!(
-                "encryption is enabled by default but --key-service-url is not set; \
+                "encryption is enabled but --key-service-url is not set; \
                  refusing to start without a key service (pass --enable-encryption=false \
                  to run unencrypted in dev/test)"
             );
@@ -536,6 +536,7 @@ async fn main() -> anyhow::Result<()> {
         key_service,
         key_cache,
         key_cache_sweep_interval: key_cache_cfg.sweep_interval,
+        key_versions: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
     });
 
     // initialize sentry if SENTRY_DSN is provided

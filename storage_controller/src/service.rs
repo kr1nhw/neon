@@ -16,6 +16,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
+use base64::Engine;
 use control_plane::storage_controller::{
     AttachHookRequest, AttachHookResponse, InspectRequest, InspectResponse,
 };
@@ -384,6 +385,18 @@ pub struct Config {
     // This JWT token will be used to authenticate with other storage controller instances
     pub peer_jwt_token: Option<String>,
 
+    /// Base URL of lakebase-admin (management plane). When set, SC may fetch
+    /// plaintext DEKs on demand from its decrypt endpoint when the local LRU
+    /// cache misses.
+    pub lakebase_admin_url: Option<String>,
+
+    /// Optional bearer token for the lakebase-admin decrypt endpoint.
+    pub lakebase_admin_token: Option<String>,
+
+    /// Capacity of the in-memory plaintext DEK LRU cache (SC never persists
+    /// plaintext DEKs).
+    pub key_material_cache_capacity: usize,
+
     /// Prefix for storage API endpoints of the control plane. We use this prefix to compute
     /// URLs that we use to send pageserver and safekeeper attachment locations.
     /// If this is None, the compute hook will assume it is running in a test environment
@@ -570,6 +583,12 @@ pub struct Service {
 
     /// HTTP client with proper CA certs.
     http_client: reqwest::Client,
+
+    /// In-memory plaintext DEK LRU (never persisted to the database).
+    key_material_cache: Arc<crate::key_material::KeyMaterialCache>,
+
+    /// lakebase-admin decrypt client for LRU-miss refill (optional).
+    lakebase_admin: Option<crate::key_material::LakebaseAdminClient>,
 
     /// Handle for the step down background task if one was ever requested
     step_down_barrier: OnceLock<tokio::sync::watch::Receiver<Option<GlobalObservedState>>>,
@@ -777,7 +796,10 @@ impl Service {
         &self.http_client
     }
 
-    /// M6：注册/更新 DEK 版本（幂等 upsert，外部推入）并写审计。
+    /// M6：注册/更新 DEK 版本（幂等 upsert，外部推入）。
+    ///
+    /// 方案 A：状态写入与审计写入在同一事务中原子提交；提交后的节点推送与
+    /// 内存缓存均为 best-effort，失败不阻塞注册（节点侧 GET 拉取自愈）。
     pub async fn register_lakebase_key(
         &self,
         lakebase_tenant_id: String,
@@ -785,24 +807,143 @@ impl Service {
         key_id: String,
         enc_key: Vec<u8>,
         plain_key: Vec<u8>,
+        is_active: bool,
         requester: String,
     ) -> anyhow::Result<()> {
+        // 单事务：upsert + 取消其它 active + 审计，任一步失败整体回滚。
         self.persistence
-            .upsert_lakebase_key(&lakebase_tenant_id, key_version, &key_id, &enc_key, &plain_key)
-            .await?;
-        self.persistence
-            .insert_key_access_audit(
+            .register_lakebase_key_with_audit(
                 &lakebase_tenant_id,
-                None,
+                key_version,
+                &key_id,
+                &enc_key,
+                is_active,
                 &requester,
-                "register",
-                Some(key_version),
             )
             .await?;
+        // 事务已提交，以下副作用不允许再让请求失败：
+        // 推送失败仅告警，节点侧经 GET /internal/tenant-keys/... 拉取自愈。
+        if let Err(e) = self
+            .push_lakebase_key_to_nodes(&lakebase_tenant_id, key_version, &plain_key)
+            .await
+        {
+            tracing::warn!(
+                %lakebase_tenant_id,
+                key_version,
+                error = %e,
+                "key ingest push skipped; nodes will self-heal via GET"
+            );
+        }
+        // 明文不落库：只进内存 LRU，供节点 miss 拉取与后续下发。
+        self.key_material_cache
+            .insert(&lakebase_tenant_id, key_version, plain_key);
         Ok(())
     }
 
-    /// M6：注册/更新 Neon tenant -> LakeBase tenant 映射（幂等 upsert）并写审计。
+    /// M6：注册成功后向该租户所有托管节点推送明文 DEK（ingest）。
+    ///
+    /// 覆盖节点：托管该租户 shard 的 pageserver（attached + secondary）与该
+    /// 租户 timeline 的 safekeeper 集合（sk_set）。推送失败仅告警，节点可经
+    /// `GET /internal/tenant-keys/...` 拉取自愈。
+    async fn push_lakebase_key_to_nodes(
+        &self,
+        lakebase_tenant_id: &str,
+        key_version: i32,
+        plain_key: &[u8],
+    ) -> anyhow::Result<()> {
+        let neon_tenants = self
+            .persistence
+            .list_neon_tenants_for_lakebase(lakebase_tenant_id)
+            .await?;
+        if neon_tenants.is_empty() {
+            return Ok(());
+        }
+
+        let key_b64 = base64::engine::general_purpose::STANDARD.encode(plain_key);
+        let body = serde_json::json!({ "key": key_b64, "key_version": key_version });
+
+        // Phase 1（无锁）：为每个 neon tenant 解析 safekeeper 集合（sk_set，DB 查询）。
+        let mut pending: Vec<(utils::id::TenantId, String, Vec<utils::id::NodeId>)> = Vec::new();
+        for neon in &neon_tenants {
+            let neon_arr: [u8; 16] = neon
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid neon tenant id length"))?;
+            let tenant_id = utils::id::TenantId::from_array(neon_arr);
+            let path = format!(
+                "/internal/lakebase-keys/{}/versions/{}",
+                hex::encode(neon),
+                key_version
+            );
+            let timelines = self.persistence.list_timelines_for_tenant(tenant_id).await?;
+            let sk_ids: Vec<utils::id::NodeId> = timelines
+                .iter()
+                .flat_map(|t| t.sk_set.iter().map(|id| utils::id::NodeId(*id as u64)))
+                .collect();
+            pending.push((tenant_id, path, sk_ids));
+        }
+
+        // Phase 2（短锁）：解析托管 pageserver（attached + secondary）并组装目标 URL/令牌。
+        let mut targets: Vec<(String, Option<String>)> = Vec::new();
+        {
+            let state = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            for (tenant_id, path, sk_ids) in &pending {
+                let mut node_ids: Vec<utils::id::NodeId> = sk_ids.clone();
+                for shard in state.tenants.values() {
+                    if shard.tenant_shard_id.tenant_id == *tenant_id {
+                        node_ids.extend(
+                            shard.attached_locations().into_iter().map(|(nid, _)| nid),
+                        );
+                        node_ids.extend(shard.intent.get_secondary().iter().copied());
+                    }
+                }
+                node_ids.sort_unstable();
+                node_ids.dedup();
+                for nid in node_ids {
+                    if let Some(node) = state.nodes.get(&nid) {
+                        targets.push((
+                            format!("{}{path}", node.base_url()),
+                            self.config.pageserver_jwt_token.clone(),
+                        ));
+                    } else if let Some(sk) = state.safekeepers.get(&nid) {
+                        targets.push((
+                            format!("{}{path}", sk.base_url()),
+                            self.config.safekeeper_jwt_token.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Phase 3（无锁）：逐个推送，失败仅告警（节点拉取自愈）。
+        for (url, token) in targets {
+            let mut req = self.http_client.post(&url).json(&body);
+            if let Some(tok) = token {
+                req = req.header("Authorization", format!("Bearer {tok}"));
+            }
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    tracing::info!(%url, key_version, "key ingest push ok");
+                }
+                Ok(resp) => {
+                    tracing::warn!(
+                        %url,
+                        key_version,
+                        status = resp.status().as_u16(),
+                        "key ingest push failed"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(%url, key_version, error = %e, "key ingest push error");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// M6：注册/更新 Neon tenant -> LakeBase tenant 映射（幂等 upsert）。
+    ///
+    /// 方案 A：映射写入与审计写入在同一事务中原子提交。
     pub async fn register_tenant_key_mapping(
         &self,
         neon_tenant_id: [u8; 16],
@@ -810,15 +951,10 @@ impl Service {
         requester: String,
     ) -> anyhow::Result<()> {
         self.persistence
-            .upsert_tenant_key_mapping(&neon_tenant_id, &lakebase_tenant_id)
-            .await?;
-        self.persistence
-            .insert_key_access_audit(
+            .upsert_tenant_key_mapping_with_audit(
+                &neon_tenant_id,
                 &lakebase_tenant_id,
-                Some(&neon_tenant_id),
                 &requester,
-                "mapping",
-                None,
             )
             .await?;
         Ok(())
@@ -833,22 +969,55 @@ impl Service {
         key_version: i32,
         requester: String,
     ) -> anyhow::Result<Option<(String, String, Vec<u8>)>> {
-        let got = self
+        let Some((lakebase, key_id)) = self
             .persistence
-            .get_tenant_plain_key(&neon_tenant_id, key_version)
+            .get_tenant_key_metadata(&neon_tenant_id, key_version)
+            .await?
+        else {
+            return Ok(None);
+        };
+        // 先查内存 LRU；miss 时经 lakebase-admin decrypt 按需获取并回填。
+        let plain_key = match self.key_material_cache.get(&lakebase, key_version) {
+            Some(key) => key,
+            None => {
+                let Some(client) = &self.lakebase_admin else {
+                    // lakebase-admin 未配置：无法按需取明文，返回 None（节点 404）。
+                    return Ok(None);
+                };
+                let (_kid, _ver, key) = client.fetch_plain_key(&lakebase, key_version).await?;
+                self.key_material_cache
+                    .insert(&lakebase, key_version, key.clone());
+                key
+            }
+        };
+        self.persistence
+            .insert_key_access_audit(
+                &lakebase,
+                Some(&neon_tenant_id),
+                &requester,
+                "get_plain",
+                Some(key_version),
+            )
             .await?;
-        if let Some((lakebase, _kid, _plain)) = &got {
-            self.persistence
-                .insert_key_access_audit(
-                    lakebase,
-                    Some(&neon_tenant_id),
-                    &requester,
-                    "get_plain",
-                    Some(key_version),
-                )
-                .await?;
-        }
-        Ok(got)
+        Ok(Some((lakebase, key_id, plain_key)))
+    }
+
+    /// 返回 neon tenant 当前 active 的 DEK 版本（节点冷启动恢复用）。
+    pub async fn get_current_key_version(
+        &self,
+        neon_tenant_id: [u8; 16],
+    ) -> anyhow::Result<Option<i32>> {
+        let Some(lakebase) = self
+            .persistence
+            .get_lakebase_tenant_for_neon(&neon_tenant_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.persistence
+            .get_active_key_version(&lakebase)
+            .await
+            .map_err(anyhow::Error::from)
     }
 
     /// Called once on startup, this function attempts to contact all pageservers to build an up-to-date
@@ -1987,6 +2156,19 @@ impl Service {
             LeadershipStatus::Leader
         };
 
+        let key_material_cache =
+            Arc::new(crate::key_material::KeyMaterialCache::new(config.key_material_cache_capacity));
+        let lakebase_admin = config
+            .lakebase_admin_url
+            .as_ref()
+            .map(|url| {
+                crate::key_material::LakebaseAdminClient::new(
+                    url.clone(),
+                    config.lakebase_admin_token.clone(),
+                )
+            })
+            .transpose()?;
+
         let this = Arc::new(Self {
             inner: Arc::new(std::sync::RwLock::new(ServiceState::new(
                 nodes,
@@ -2019,6 +2201,8 @@ impl Service {
             tenant_op_locks: Default::default(),
             node_op_locks: Default::default(),
             http_client,
+            key_material_cache,
+            lakebase_admin,
             step_down_barrier: Default::default(),
         });
 

@@ -2,6 +2,8 @@
 
 extern crate hyper0 as hyper;
 
+use std::collections::HashMap;
+use std::sync::RwLock;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -164,6 +166,10 @@ pub struct SafeKeeperConf {
     /// 后台缓存清理间隔（`None` = 不启动 sweeper；由
     /// `--key-cache-sweep-interval-seconds` 配置）。
     pub key_cache_sweep_interval: Option<Duration>,
+
+    /// Per-tenant current DEK version (updated by ingest switch directives;
+    /// empty = unknown, resolved lazily from the storage controller).
+    pub key_versions: Arc<RwLock<HashMap<TenantId, u32>>>,
 }
 
 impl SafeKeeperConf {
@@ -177,8 +183,12 @@ impl SafeKeeperConf {
         ttid: &TenantTimelineId,
     ) -> anyhow::Result<Option<Arc<dyn crate::encryption::WalCrypto>>> {
         if self.key_service.is_some() {
+            let version = match self.current_key_version(&ttid.tenant_id) {
+                Some(v) => v,
+                None => self.refresh_current_key_version(&ttid.tenant_id).await?,
+            };
             let dk = self
-                .key_service_data_key(&ttid.tenant_id, 1)
+                .key_service_data_key(&ttid.tenant_id, version)
                 .await?;
             let base_iv = neon_kms::derive_base_iv(&ttid.tenant_id.as_arr());
             let mut timeline_id = [0u8; 4];
@@ -189,6 +199,36 @@ impl SafeKeeperConf {
         } else {
             Ok(self.encryption.clone())
         }
+    }
+
+    /// Current DEK version for a tenant; `None` when no switch directive has
+    /// been applied yet (caller may query the storage controller).
+    pub fn current_key_version(&self, tenant_id: &TenantId) -> Option<u32> {
+        self.key_versions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(tenant_id)
+            .copied()
+    }
+
+    /// Record/switch the tenant's current DEK version (ingest switch directive).
+    pub fn set_current_key_version(&self, tenant_id: TenantId, version: u32) {
+        self.key_versions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tenant_id, version);
+    }
+
+    /// Cold-start recovery: query the storage controller for the tenant's
+    /// current version and cache it locally.
+    pub async fn refresh_current_key_version(&self, tenant_id: &TenantId) -> anyhow::Result<u32> {
+        let version = match &self.key_service {
+            Some(ks) => ks.fetch_current_version(&tenant_id.as_arr()).await?,
+            // 非 key-service 模式不维护版本状态；唯一调用方保证 key_service 存在。
+            None => anyhow::bail!("key service not configured; cannot resolve current key version"),
+        };
+        self.set_current_key_version(*tenant_id, version);
+        Ok(version)
     }
 
     /// 按密钥版本解析 WAL crypto（M4：轮换后读取旧版本 segment 用）。
@@ -310,6 +350,7 @@ impl SafeKeeperConf {
                 Duration::from_secs(300),
             )),
             key_cache_sweep_interval: Some(Duration::from_secs(60)),
+            key_versions: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 }

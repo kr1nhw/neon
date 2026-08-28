@@ -10,6 +10,7 @@ pub mod hadron_utils;
 mod heartbeater;
 pub mod http;
 mod id_lock_map;
+mod key_material;
 mod leadership;
 pub mod metrics;
 mod node;

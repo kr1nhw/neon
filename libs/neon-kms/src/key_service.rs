@@ -1,4 +1,4 @@
-//! M6 key-service client: fetch plaintext DEKs from the storage controller
+﻿//! M6 key-service client: fetch plaintext DEKs from the storage controller
 //! instead of talking to the KMS directly (S-5 / key-service mode).
 //!
 //! **Key-material hygiene**: the plaintext DEK is parsed and used only in
@@ -24,9 +24,9 @@ use std::time::Duration;
 pub struct KeyServiceClient {
     endpoint: String,
     http: reqwest::Client,
-    /// 应用 JWT 令牌文件（B17）：签发方（控制面/管理面）持私钥签发
-    /// `scope=admin` 的 JWT，SC 配公钥验证；节点每次请求前重读以支持轮换。
-    /// `None` = 不注入 Authorization 头（dev 无鉴权模式兼容）。
+    /// 搴旂敤 JWT 浠ょ墝鏂囦欢锛圔17锛夛細绛惧彂鏂癸紙鎺у埗闈?绠＄悊闈級鎸佺閽ョ鍙?
+    /// `scope=admin` 鐨?JWT锛孲C 閰嶅叕閽ラ獙璇侊紱鑺傜偣姣忔璇锋眰鍓嶉噸璇讳互鏀寔杞崲銆?
+    /// `None` = 涓嶆敞鍏?Authorization 澶达紙dev 鏃犻壌鏉冩ā寮忓吋瀹癸級銆?
     token_file: Option<PathBuf>,
 }
 
@@ -42,9 +42,9 @@ impl KeyServiceClient {
         }
     }
 
-    /// 读取并格式化 `Authorization: Bearer <token>` 头。
+    /// 璇诲彇骞舵牸寮忓寲 `Authorization: Bearer <token>` 澶淬€?
     ///
-    /// token 文件配置了但读取失败时返回错误——宁可失败，也不静默发未鉴权请求。
+    /// token 鏂囦欢閰嶇疆浜嗕絾璇诲彇澶辫触鏃惰繑鍥為敊璇€斺€斿畞鍙け璐ワ紝涔熶笉闈欓粯鍙戞湭閴存潈璇锋眰銆?
     fn bearer_header(&self) -> anyhow::Result<Option<String>> {
         let Some(path) = &self.token_file else {
             return Ok(None);
@@ -134,7 +134,12 @@ impl KeyServiceClient {
             // The response body is server-controlled and may contain internal
             // details; keep only a short summary. It must never include key
             // material (defensive truncation regardless).
-            let brief: String = text.chars().take(120).collect();
+            // UTF-8 安全截断：在字节边界处截断，避免破坏多字节字符。
+            let mut end = 120.min(text.len());
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let brief = &text[..end];
             anyhow::bail!("key service: HTTP {status}: {brief}");
         }
         let v: serde_json::Value = serde_json::from_str(&text)
@@ -152,6 +157,42 @@ impl KeyServiceClient {
             );
         }
         Ok(key)
+    }
+
+    /// Fetch the tenant's current (active) DEK version from the storage
+    /// controller. Used by nodes on cold start / after restart when the
+    /// pushed "current version" state was lost.
+    pub async fn fetch_current_version(&self, tenant_id: &[u8; 16]) -> Result<u32> {
+        let tenant_hex = hex::encode(tenant_id);
+        let url = format!("{}/internal/tenant-keys/{}/current", self.endpoint, tenant_hex);
+        let mut req = self.http.get(&url);
+        if let Some(bearer) = self.bearer_header()? {
+            req = req.header("Authorization", bearer);
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("key service GET {url}"))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .unwrap_or_else(|_| "<non-utf8 body>".to_string());
+        if !status.is_success() {
+            // UTF-8 安全截断：在字节边界处截断，避免破坏多字节字符。
+            let mut end = 120.min(text.len());
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let brief = &text[..end];
+            anyhow::bail!("key service: HTTP {status}: {brief}");
+        }
+        let v: serde_json::Value = serde_json::from_str(&text)
+            .with_context(|| format!("parse key service response: {text}"))?;
+        let version = v["key_version"]
+            .as_u64()
+            .context("key_version missing in key service response")? as u32;
+        Ok(version)
     }
 }
 
@@ -238,4 +279,13 @@ mod tests {
         let err = client.fetch_plain_key(&[2u8; 16], 1).await.unwrap_err();
         assert!(err.to_string().contains("no plaintext key"), "{err:#}");
     }
+
+    #[tokio::test]
+    async fn fetch_current_version_parses() {
+        let endpoint = serve_once(r#"{"key_version":3}"#.to_string(), 200).await;
+        let client = KeyServiceClient::new(endpoint, None);
+        let version = client.fetch_current_version(&[1u8; 16]).await.unwrap();
+        assert_eq!(version, 3);
+    }
 }
+

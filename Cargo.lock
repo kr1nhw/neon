@@ -7259,6 +7259,7 @@ dependencies = [
  "itertools 0.10.5",
  "json-structural-diff",
  "lasso",
+ "lru",
  "measured",
  "metrics",
  "once_cell",
@@ -7291,6 +7292,7 @@ dependencies = [
  "utils",
  "uuid",
  "workspace_hack",
+ "zeroize",
 ]
 
 [[package]]

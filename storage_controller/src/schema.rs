@@ -111,7 +111,7 @@ diesel::table! {
         key_version -> Int4,
         key_id -> Text,
         enc_key -> Bytea,
-        plain_key -> Bytea,
+        is_active -> Bool,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
     }

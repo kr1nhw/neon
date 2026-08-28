@@ -100,6 +100,9 @@ async fn tenant_delete_handler(mut request: Request<Body>) -> Result<Response<Bo
 struct LakebaseKeyIngestRequest {
     /// base64 编码的 DEK 明文（必须恰好 32B = AES-256；DEK 固定 32B，D-M4-3）
     key: String,
+    /// 可选：切换指令——将本版本设为该租户的当前 DEK 版本
+    #[serde(default)]
+    key_version: Option<u32>,
 }
 
 async fn lakebase_key_ingest_handler(
@@ -110,6 +113,7 @@ async fn lakebase_key_ingest_handler(
     check_permission(&request, Some(tenant_id))?;
     let body: LakebaseKeyIngestRequest = json_request(&mut request).await?;
     let conf = get_conf(&request);
+    let effective_version = body.key_version.unwrap_or(key_version);
     let key = BASE64
         .decode(&body.key)
         .map_err(|e| ApiError::BadRequest(anyhow::anyhow!("invalid base64 key: {e}")))?;
@@ -127,12 +131,14 @@ async fn lakebase_key_ingest_handler(
             .map_err(|_| ApiError::BadRequest(anyhow::anyhow!("key must be 32 bytes")))?;
         let id = neon_kms::KeyId {
             tenant_id: tenant_id.as_arr(),
-            version: key_version,
+            version: effective_version,
         };
         conf.key_cache.insert(
             id,
-            neon_encryption::key::DataKey::new(k1, key_version),
+            neon_encryption::key::DataKey::new(k1, effective_version),
         );
+        // 切换指令：记录该租户当前 DEK 版本（新 segment 起使用）。
+        conf.set_current_key_version(tenant_id, effective_version);
     } else {
         return Err(ApiError::BadRequest(anyhow::anyhow!(
             "key service is not configured"

@@ -62,6 +62,9 @@ struct RegisterLakebaseKeyRequest {
     enc_key: String,
     /// base64（32B DEK 明文，S-1 兜底；DEK 固定 32B，D-M4-3）
     plain_key: String,
+    /// 是否将本版本设为该租户当前版本（active）
+    #[serde(default)]
+    active: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -71,8 +74,28 @@ struct RegisterTenantKeyMappingRequest {
 
 fn requester_from_claims(req: &Request<Body>) -> String {
     req.context::<utils::auth::Claims>()
-        .map(|c| format!("{c:?}"))
+        .as_ref()
+        .map(audit_requester)
         .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Stable audit string for a requester identity.
+///
+/// Only tenant/endpoint/scope are recorded, so adding fields to `Claims` will
+/// not silently widen what lands in `key_access_audit.requester`.
+fn audit_requester(claims: &utils::auth::Claims) -> String {
+    format!(
+        "tenant={} endpoint={} scope={}",
+        claims
+            .tenant_id
+            .map(|t| t.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+        claims
+            .endpoint_id
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+        claims.scope
+    )
 }
 
 fn decode_b64_field(value: &str, field: &str) -> Result<Vec<u8>, ApiError> {
@@ -119,6 +142,7 @@ async fn handle_lakebase_key_register(req: Request<Body>) -> Result<Response<Bod
             body.key_id,
             enc_key,
             plain_key,
+            body.active,
             requester,
         )
         .await
@@ -193,6 +217,36 @@ async fn handle_tenant_key_get(req: Request<Body>) -> Result<Response<Body>, Api
             "plain_key": base64::engine::general_purpose::STANDARD.encode(&plain_key),
         }),
     )
+}
+
+/// M6 (key service): return the tenant's current (active) DEK version. Used by
+/// nodes on cold start / after restart when pushed current-version state was
+/// lost.
+async fn handle_tenant_key_current(req: Request<Body>) -> Result<Response<Body>, ApiError> {
+    check_permissions(&req, Scope::Admin)?;
+
+    let req = match maybe_forward(req).await {
+        ForwardOutcome::Forwarded(res) => {
+            return res;
+        }
+        ForwardOutcome::NotForwarded(req) => req,
+    };
+
+    let neon_tenant_id: TenantId = parse_request_param(&req, "neon_tenant_id")?;
+
+    let Some(version) = get_state(&req)
+        .service
+        .get_current_key_version(neon_tenant_id.as_arr())
+        .await
+        .map_err(ApiError::InternalServerError)?
+    else {
+        return Err(ApiError::NotFound(anyhow::anyhow!(
+            "no key mapping for tenant {neon_tenant_id}"
+        )
+        .into()));
+    };
+
+    json_response(StatusCode::OK, serde_json::json!({ "key_version": version }))
 }
 
 /// State available to HTTP request handlers
@@ -2606,6 +2660,13 @@ pub fn make_router(
                 RequestName("internal_tenant_keys_get"),
             )
         })
+        .get("/internal/tenant-keys/:neon_tenant_id/current", |r| {
+            named_request_span(
+                r,
+                handle_tenant_key_current,
+                RequestName("internal_tenant_keys_current"),
+            )
+        })
         // Tenant Shard operations
         .put("/control/v1/tenant/:tenant_shard_id/migrate", |r| {
             tenant_service_handler(
@@ -2848,7 +2909,7 @@ pub fn make_router(
 #[cfg(test)]
 mod test {
 
-    use super::path_without_ids;
+    use super::*;
 
     #[test]
     fn test_path_without_ids() {
@@ -2869,6 +2930,22 @@ mod test {
                 "/v1/tenant/1a2b3344556677881122334455667788-0108/timeline/AA223344556677881122334455667788?parameter=foo"
             ),
             "/v1/tenant//timeline/"
+        );
+    }
+
+    #[test]
+    fn test_audit_requester_formats_claims_fields() {
+        let tenant = TenantId::from([0xab; 16]);
+        let claims = utils::auth::Claims::new(Some(tenant), utils::auth::Scope::Admin);
+        assert_eq!(
+            audit_requester(&claims),
+            format!("tenant={tenant} endpoint=- scope=admin")
+        );
+
+        let claims = utils::auth::Claims::new(None, utils::auth::Scope::SafekeeperData);
+        assert_eq!(
+            audit_requester(&claims),
+            "tenant=- endpoint=- scope=safekeeper_data"
         );
     }
 }
