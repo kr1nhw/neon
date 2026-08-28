@@ -712,7 +712,13 @@ fn key_service_url_arg(
         validate_key_service_url(url, "key_service_url")?;
     }
     Ok(match url {
-        Some(url) => vec!["--key-service-url".to_owned(), url.to_string()],
+        Some(url) => {
+            let mut args = vec!["--key-service-url".to_owned(), url.to_string()];
+            if let Some(token_file) = &conf.key_service_token_file {
+                args.extend(["--key-service-token-file".to_owned(), token_file.clone()]);
+            }
+            args
+        }
         None => Vec::new(),
     })
 }
