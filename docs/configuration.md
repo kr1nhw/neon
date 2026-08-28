@@ -33,8 +33,14 @@
   `--key-cache-ttl-seconds` / `--key-cache-ttl-jitter-seconds` /
   `--key-cache-sweep-interval-seconds`（默认 1024 / 3600s / 300s / 60s）
 - 本地开发/测试关闭加密：dev 工具（neon_local / docker-compose）不再硬编码
-  `--enable-encryption=false`；测试时经 `NEON_SAFEKEEPER_EXTRA_ARGS="--enable-encryption=false"`
-  注入（pageserver 对应 `NEON_PAGESERVER_EXTRA_ARGS`），提交内容不含关闭开关
+  - `.neon/config` 的 `safekeepers[]` 支持 `encryption = "default|enabled|disabled"` 与
+    `key_service_url`（也可 `neon_local init --safekeeper-encryption=disabled` 写入）；
+    pageserver 侧 `NeonLocalInitPageserverConf` / `pageserver.toml` 支持 `key_service_url`
+  - 运行时环境变量覆盖通道（严格校验，非法值 fail-fast）：`NEON_SAFEKEEPER_ENCRYPTION`
+    （default|enabled|disabled）、`NEON_SAFEKEEPER_KEY_SERVICE_URL`、`NEON_PAGESERVER_KEY_SERVICE_URL`
+    （仅 http/https）
+  - `neon_local safekeeper start -e/--safekeeper-extra-opt` 保留为显式运维通道（透传、不校验，
+    优先级最高）
 - 节点 → SC 请求鉴权（应用 JWT，B17）：签发方（控制面/管理面）持 Ed25519 私钥签发
   `scope=admin` 的 JWT；SC 以 `--public-key '<PEM 公钥内容>'`（或环境变量 `PUBLIC_KEY`）
   配置公钥做入站校验（未配置时无鉴权，仅限 dev）；节点以 `--key-service-token-file <文件>`

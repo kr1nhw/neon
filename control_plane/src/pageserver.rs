@@ -23,12 +23,15 @@ use pageserver_client::mgmt_api;
 use postgres_backend::AuthType;
 use postgres_connection::{PgConnectionConfig, parse_host_port};
 use safekeeper_api::PgMajorVersion;
+use url::Url;
 use utils::auth::{Claims, Scope};
 use utils::id::{NodeId, TenantId, TimelineId};
 use utils::lsn::Lsn;
 
 use crate::background_process;
-use crate::local_env::{LocalEnv, NeonLocalInitPageserverConf, PageServerConf};
+use crate::local_env::{
+    ENV_PAGESERVER_KEY_SERVICE_URL, LocalEnv, NeonLocalInitPageserverConf, PageServerConf,
+};
 
 /// Directory within .neon which will be used by default for LocalFs remote storage.
 pub const PAGESERVER_REMOTE_STORAGE_DIR: &str = "local_fs_remote_storage/pageserver";
@@ -318,13 +321,17 @@ impl PageServerNode {
                 self.conf.id, datadir,
             )
         })?;
-        // Test hook: allow injecting extra pageserver CLI args (e.g.
-        // "--key-service-url ...") via environment variable. Each
-        // whitespace-separated token becomes one argument.
         let mut args: Vec<String> = vec!["-D".to_string(), datadir_path_str.to_string()];
-        if let Ok(extra) = std::env::var("NEON_PAGESERVER_EXTRA_ARGS") {
-            args.extend(extra.split_whitespace().map(|s| s.to_string()));
-        }
+        // 结构化 key-service 配置：优先 neon_local 配置（NeonLocalInitPageserverConf /
+        // pageserver.toml 的 key_service_url），环境变量
+        // NEON_PAGESERVER_KEY_SERVICE_URL 仅作严格校验的覆盖通道。
+        // 旧的 NEON_PAGESERVER_EXTRA_ARGS 原始 argv 注入已移除。
+        args.extend(key_service_url_arg(
+            &self.conf,
+            std::env::var(ENV_PAGESERVER_KEY_SERVICE_URL)
+                .ok()
+                .as_deref(),
+        )?);
 
         background_process::start_process(
             "pageserver",
@@ -670,5 +677,94 @@ impl PageServerNode {
             .timeline_info(tenant_shard_id, timeline_id, force_await_logical_size)
             .await?;
         Ok(timeline_info)
+    }
+}
+
+/// Only http/https make sense for the storage controller key service; anything
+/// else (e.g. `file://`) would redirect key fetches to an unexpected endpoint.
+fn validate_key_service_url(url: &Url, source: &str) -> anyhow::Result<()> {
+    match url.scheme() {
+        "http" | "https" => Ok(()),
+        scheme => {
+            bail!("invalid {source} URL scheme {scheme:?} for {url}: only http/https are allowed")
+        }
+    }
+}
+
+/// Resolve the pageserver key-service URL: `key_service_url` from neon_local
+/// config first, then the typed `NEON_PAGESERVER_KEY_SERVICE_URL` override.
+/// Invalid URLs or non-http(s) schemes are hard errors (fail-fast), unlike the
+/// removed raw-argv `NEON_PAGESERVER_EXTRA_ARGS` hook.
+fn key_service_url_arg(
+    conf: &PageServerConf,
+    url_override: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
+    let url = match url_override {
+        Some(raw) => {
+            let url = Url::parse(raw)
+                .with_context(|| format!("invalid {ENV_PAGESERVER_KEY_SERVICE_URL}={raw:?}"))?;
+            validate_key_service_url(&url, ENV_PAGESERVER_KEY_SERVICE_URL)?;
+            Some(url)
+        }
+        None => conf.key_service_url.clone(),
+    };
+    if let Some(url) = &url {
+        validate_key_service_url(url, "key_service_url")?;
+    }
+    Ok(match url {
+        Some(url) => vec!["--key-service-url".to_owned(), url.to_string()],
+        None => Vec::new(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conf(url: Option<&str>) -> PageServerConf {
+        PageServerConf {
+            key_service_url: url.map(|u| Url::parse(u).unwrap()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn no_url_emits_no_args() {
+        let args = key_service_url_arg(&conf(None), None).unwrap();
+        assert!(args.is_empty());
+    }
+
+    #[test]
+    fn configured_url_passes_key_service_url() {
+        let args = key_service_url_arg(&conf(Some("http://sc:9002")), None).unwrap();
+        assert_eq!(
+            args,
+            vec!["--key-service-url".to_owned(), "http://sc:9002/".to_owned()]
+        );
+    }
+
+    #[test]
+    fn env_override_wins() {
+        let args =
+            key_service_url_arg(&conf(Some("http://old:9002")), Some("https://new:9002")).unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "--key-service-url".to_owned(),
+                "https://new:9002/".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_url_fails_fast() {
+        let err = key_service_url_arg(&conf(None), Some("not a url")).unwrap_err();
+        assert!(err.to_string().contains(ENV_PAGESERVER_KEY_SERVICE_URL));
+    }
+
+    #[test]
+    fn non_http_scheme_rejected() {
+        let err = key_service_url_arg(&conf(Some("file:///tmp/keys")), None).unwrap_err();
+        assert!(err.to_string().contains("only http/https are allowed"));
     }
 }

@@ -57,6 +57,27 @@ pub enum Scope {
     ControllerPeer,
 }
 
+impl std::fmt::Display for Scope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Stable lowercase representation used when recording a requester in
+        // audit logs. Note that serde's `rename_all = "lowercase"` does not
+        // insert separators (e.g. TenantEndpoint is "tenantendpoint" on the
+        // wire), so this Display intentionally differs for multi-word scopes.
+        let s = match self {
+            Scope::Tenant => "tenant",
+            Scope::TenantEndpoint => "tenant_endpoint",
+            Scope::PageServerApi => "pageserver_api",
+            Scope::SafekeeperData => "safekeeper_data",
+            Scope::GenerationsApi => "generations_api",
+            Scope::Admin => "admin",
+            Scope::Infra => "infra",
+            Scope::Scrubber => "scrubber",
+            Scope::ControllerPeer => "controller_peer",
+        };
+        f.write_str(s)
+    }
+}
+
 fn deserialize_empty_string_as_none_uuid<'de, D>(deserializer: D) -> Result<Option<Uuid>, D::Error>
 where
     D: Deserializer<'de>,
@@ -286,5 +307,18 @@ MC4CAQAwBQYDK2VwBCIEID/Drmc1AA6U/znNRWpF3zEGegOATQxfkdWxitcOMsIH
         let decoded: TokenData<Claims> = auth.decode(&encoded).unwrap();
 
         assert_eq!(decoded.claims, claims);
+    }
+
+    #[test]
+    fn test_scope_display() {
+        assert_eq!(Scope::Tenant.to_string(), "tenant");
+        assert_eq!(Scope::TenantEndpoint.to_string(), "tenant_endpoint");
+        assert_eq!(Scope::PageServerApi.to_string(), "pageserver_api");
+        assert_eq!(Scope::SafekeeperData.to_string(), "safekeeper_data");
+        assert_eq!(Scope::GenerationsApi.to_string(), "generations_api");
+        assert_eq!(Scope::Admin.to_string(), "admin");
+        assert_eq!(Scope::Infra.to_string(), "infra");
+        assert_eq!(Scope::Scrubber.to_string(), "scrubber");
+        assert_eq!(Scope::ControllerPeer.to_string(), "controller_peer");
     }
 }
