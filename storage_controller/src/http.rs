@@ -62,13 +62,11 @@ struct RegisterLakebaseKeyRequest {
     enc_key: String,
     /// base64（32B DEK 明文，S-1 兜底；DEK 固定 32B，D-M4-3）
     plain_key: String,
-    /// 是否将本版本设为该租户当前版本（active）
-    #[serde(default)]
-    active: bool,
 }
 
 #[derive(serde::Deserialize)]
 struct RegisterTenantKeyMappingRequest {
+    neon_tenant_id: String,
     lakebase_tenant_id: String,
 }
 
@@ -142,7 +140,7 @@ async fn handle_lakebase_key_register(req: Request<Body>) -> Result<Response<Bod
             body.key_id,
             enc_key,
             plain_key,
-            body.active,
+            true,
             requester,
         )
         .await
@@ -164,6 +162,12 @@ async fn handle_tenant_key_mapping_register(req: Request<Body>) -> Result<Respon
 
     let neon_tenant_id: TenantId = parse_request_param(&req, "neon_tenant_id")?;
     let body = json_request::<RegisterTenantKeyMappingRequest>(&mut req).await?;
+    if body.neon_tenant_id != neon_tenant_id.to_string() {
+        return Err(ApiError::BadRequest(anyhow::anyhow!(
+            "neon_tenant_id mismatch: path={} body={}",
+            neon_tenant_id, body.neon_tenant_id
+        )));
+    }
     let requester = requester_from_claims(&req);
 
     get_state(&req)
