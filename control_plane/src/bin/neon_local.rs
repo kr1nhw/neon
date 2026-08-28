@@ -1020,6 +1020,7 @@ fn handle_init(args: &InitCmdArgs) -> anyhow::Result<LocalEnv> {
                         http_auth_type: AuthType::Trust,
                         grpc_auth_type: AuthType::Trust,
                         key_service_url: None,
+                        key_service_token_file: None,
                         other: Default::default(),
                         // Typical developer machines use disks with slow fsync, and we don't care
                         // about data integrity: disable disk syncs.

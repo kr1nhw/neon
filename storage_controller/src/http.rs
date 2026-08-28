@@ -190,7 +190,7 @@ async fn handle_tenant_key_mapping_register(req: Request<Body>) -> Result<Respon
 async fn handle_tenant_key_get(req: Request<Body>) -> Result<Response<Body>, ApiError> {
     check_permissions(&req, Scope::Admin)?;
 
-    let mut req = match maybe_forward(req).await {
+    let req = match maybe_forward(req).await {
         ForwardOutcome::Forwarded(res) => {
             return res;
         }
