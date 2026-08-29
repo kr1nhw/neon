@@ -1,4 +1,4 @@
-﻿//! M6 key-service client: fetch plaintext DEKs from the storage controller
+//! M6 key-service client: fetch plaintext DEKs from the storage controller
 //! instead of talking to the KMS directly (S-5 / key-service mode).
 //!
 //! **Key-material hygiene**: the plaintext DEK is parsed and used only in
@@ -18,6 +18,25 @@ use base64::Engine;
 use reqwest::StatusCode;
 use std::path::PathBuf;
 use std::time::Duration;
+use url::Url;
+
+/// Derive the storage-controller base URL from `control_plane_api`.
+///
+/// `control_plane_api` includes a path prefix (e.g. `/upcall/v1/`),
+/// while the key-service endpoints live at the root (`/internal/tenant-keys/...`).
+/// This helper strips the path so the result can be passed to [`KeyServiceClient::new`].
+///
+/// # Examples
+/// ```ignore
+/// let api = Url::parse("http://sc:1234/upcall/v1/").unwrap();
+/// let base = derive_sc_base_url(&api);
+/// assert_eq!(base.as_str(), "http://sc:1234/");
+/// ```
+pub fn derive_sc_base_url(control_plane_api: &Url) -> Url {
+    let mut base = control_plane_api.clone();
+    base.set_path("");
+    base
+}
 
 /// Client for the storage controller's internal tenant-key endpoint.
 #[derive(Clone, Debug)]
@@ -42,7 +61,7 @@ impl KeyServiceClient {
         }
     }
 
-    /// 璇诲彇骞舵牸寮忓寲 `Authorization: Bearer <token>` 澶淬€?
+    /// 读取并格式化 `Authorization: Bearer <token>` 头。
     ///
     /// token 鏂囦欢閰嶇疆浜嗕絾璇诲彇澶辫触鏃惰繑鍥為敊璇€斺€斿畞鍙け璐ワ紝涔熶笉闈欓粯鍙戞湭閴存潈璇锋眰銆?
     fn bearer_header(&self) -> anyhow::Result<Option<String>> {

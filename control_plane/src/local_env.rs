@@ -298,10 +298,6 @@ pub struct PageServerConf {
     pub http_auth_type: AuthType,
     pub grpc_auth_type: AuthType,
     pub no_sync: bool,
-    /// Storage controller key-service URL (M6). Passed to the pageserver as
-    /// `--key-service-url` at start time; `None` keeps the current plaintext
-    /// behavior (pageserver encryption enablement is still "待跟进").
-    pub key_service_url: Option<Url>,
     /// Path to JWT token file for key-service authentication.
     pub key_service_token_file: Option<String>,
 }
@@ -318,7 +314,6 @@ impl Default for PageServerConf {
             http_auth_type: AuthType::Trust,
             grpc_auth_type: AuthType::Trust,
             no_sync: false,
-            key_service_url: None,
             key_service_token_file: None,
         }
     }
@@ -340,8 +335,6 @@ pub struct NeonLocalInitPageserverConf {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_sync: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key_service_url: Option<Url>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_service_token_file: Option<String>,
     #[serde(flatten)]
     pub other: HashMap<String, toml::Value>,
@@ -359,7 +352,6 @@ impl From<&NeonLocalInitPageserverConf> for PageServerConf {
             http_auth_type,
             grpc_auth_type,
             no_sync,
-            key_service_url,
             key_service_token_file,
             other: _,
         } = conf;
@@ -373,7 +365,6 @@ impl From<&NeonLocalInitPageserverConf> for PageServerConf {
             grpc_auth_type: *grpc_auth_type,
             http_auth_type: *http_auth_type,
             no_sync: *no_sync,
-            key_service_url: key_service_url.clone(),
             key_service_token_file: key_service_token_file.clone(),
         }
     }
@@ -394,9 +385,6 @@ pub struct SafekeeperConf {
     pub listen_addr: Option<String>,
     /// Encryption mode for this safekeeper node.
     pub encryption: EncryptionMode,
-    /// Storage controller key-service URL (M6). Required when `encryption` is
-    /// enabled; without it the safekeeper binary refuses to start (fail-fast).
-    pub key_service_url: Option<Url>,
     /// Path to JWT token file for key-service authentication.
     pub key_service_token_file: Option<String>,
 }
@@ -415,7 +403,6 @@ impl Default for SafekeeperConf {
             auth_enabled: false,
             listen_addr: None,
             encryption: EncryptionMode::Default,
-            key_service_url: None,
             key_service_token_file: None,
         }
     }
@@ -440,10 +427,6 @@ pub enum EncryptionMode {
 
 /// Env override for the safekeeper encryption mode (`default` | `enabled` | `disabled`).
 pub const ENV_SAFEKEEPER_ENCRYPTION: &str = "NEON_SAFEKEEPER_ENCRYPTION";
-/// Env override for the safekeeper key-service URL (http/https only).
-pub const ENV_SAFEKEEPER_KEY_SERVICE_URL: &str = "NEON_SAFEKEEPER_KEY_SERVICE_URL";
-/// Env override for the pageserver key-service URL (http/https only).
-pub const ENV_PAGESERVER_KEY_SERVICE_URL: &str = "NEON_PAGESERVER_KEY_SERVICE_URL";
 
 #[derive(Clone, Copy)]
 pub enum InitForceMode {
@@ -785,8 +768,6 @@ impl LocalEnv {
                     #[serde(default)]
                     no_sync: bool,
                     #[serde(default)]
-                    key_service_url: Option<Url>,
-                    #[serde(default)]
                     key_service_token_file: Option<String>,
                 }
                 let config_toml_path = dentry.path().join("pageserver.toml");
@@ -814,7 +795,6 @@ impl LocalEnv {
                     http_auth_type,
                     grpc_auth_type,
                     no_sync,
-                    key_service_url,
                     key_service_token_file,
                 } = config_toml;
                 let IdentityTomlSubset {
@@ -836,7 +816,6 @@ impl LocalEnv {
                     http_auth_type,
                     grpc_auth_type,
                     no_sync,
-                    key_service_url,
                     key_service_token_file,
                 };
                 pageservers.push(conf);

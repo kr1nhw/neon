@@ -265,6 +265,7 @@ struct Secrets {
     safekeeper_jwt_token: Option<String>,
     control_plane_jwt_token: Option<String>,
     peer_jwt_token: Option<String>,
+    lakebase_admin_url: String,
     lakebase_admin_token: Option<String>,
 }
 
@@ -276,6 +277,7 @@ impl Secrets {
     const SAFEKEEPER_JWT_TOKEN_ENV: &'static str = "SAFEKEEPER_JWT_TOKEN";
     const CONTROL_PLANE_JWT_TOKEN_ENV: &'static str = "CONTROL_PLANE_JWT_TOKEN";
     const PEER_JWT_TOKEN_ENV: &'static str = "PEER_JWT_TOKEN";
+    const LAKEBASE_ADMIN_URL_ENV: &'static str = "LAKEBASE_ADMIN_URL";
     const LAKEBASE_ADMIN_TOKEN_ENV: &'static str = "LAKEBASE_ADMIN_TOKEN";
     const PUBLIC_KEY_ENV: &'static str = "PUBLIC_KEY";
 
@@ -311,6 +313,11 @@ impl Secrets {
                 Self::CONTROL_PLANE_JWT_TOKEN_ENV,
             ),
             peer_jwt_token: Self::load_secret(&args.peer_jwt_token, Self::PEER_JWT_TOKEN_ENV),
+            lakebase_admin_url: Self::load_secret(
+                &args.lakebase_admin_url,
+                Self::LAKEBASE_ADMIN_URL_ENV,
+            )
+            .unwrap_or_else(|| "http://lakebase-admin:8080".to_string()),
             lakebase_admin_token: Self::load_secret(
                 &args.lakebase_admin_token,
                 Self::LAKEBASE_ADMIN_TOKEN_ENV,
@@ -449,7 +456,7 @@ async fn async_main() -> anyhow::Result<()> {
         safekeeper_jwt_token: secrets.safekeeper_jwt_token,
         control_plane_jwt_token: secrets.control_plane_jwt_token,
         peer_jwt_token: secrets.peer_jwt_token,
-        lakebase_admin_url: args.lakebase_admin_url,
+        lakebase_admin_url: secrets.lakebase_admin_url,
         lakebase_admin_token: secrets.lakebase_admin_token,
         key_material_cache_capacity: 1024,
         control_plane_url: args.control_plane_url,

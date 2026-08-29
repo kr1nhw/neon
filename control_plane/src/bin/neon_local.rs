@@ -123,11 +123,6 @@ struct InitCmdArgs {
     #[clap(long, value_enum, default_value = "default")]
     safekeeper_encryption: EncryptionMode,
 
-    /// Storage controller key-service URL for the safekeepers created by this
-    /// init (required when safekeeper encryption is enabled).
-    #[clap(long)]
-    safekeeper_key_service_url: Option<url::Url>,
-
     /// Force initialization even if the repository is not empty.
     #[clap(long, default_value = "must-not-exist")]
     #[arg(value_parser)]
@@ -971,12 +966,10 @@ fn handle_init(args: &InitCmdArgs) -> anyhow::Result<LocalEnv> {
                 "Cannot specify both --num-pageservers and --config, use key `pageservers` in the --config file instead"
             );
         }
-        if args.safekeeper_encryption != EncryptionMode::Default
-            || args.safekeeper_key_service_url.is_some()
-        {
+        if args.safekeeper_encryption != EncryptionMode::Default {
             bail!(
-                "Cannot specify --safekeeper-encryption/--safekeeper-key-service-url together \
-                 with --config, use keys `encryption` / `key_service_url` in the --config file \
+                "Cannot specify --safekeeper-encryption together \
+                 with --config, use key `encryption` in the --config file \
                  instead"
             );
         }
@@ -1001,7 +994,6 @@ fn handle_init(args: &InitCmdArgs) -> anyhow::Result<LocalEnv> {
                 pg_port: DEFAULT_SAFEKEEPER_PG_PORT,
                 http_port: DEFAULT_SAFEKEEPER_HTTP_PORT,
                 encryption: args.safekeeper_encryption,
-                key_service_url: args.safekeeper_key_service_url.clone(),
                 ..Default::default()
             }],
             pageservers: (0..args.num_pageservers.unwrap_or(1))
@@ -1019,7 +1011,6 @@ fn handle_init(args: &InitCmdArgs) -> anyhow::Result<LocalEnv> {
                         pg_auth_type: AuthType::Trust,
                         http_auth_type: AuthType::Trust,
                         grpc_auth_type: AuthType::Trust,
-                        key_service_url: None,
                         key_service_token_file: None,
                         other: Default::default(),
                         // Typical developer machines use disks with slow fsync, and we don't care

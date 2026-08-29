@@ -194,7 +194,7 @@ pub fn run_server(os: NodeOs, disk: Arc<SafekeeperDisk>) -> Result<()> {
         /* BEGIN_HADRON */
         enable_pull_timeline_on_startup: false,
         advertise_pg_addr_tenant_only: None,
-        hcc_base_url: None,
+        hcc_base_url: url::Url::parse("http://storage-controller:1234").unwrap(),
         global_disk_check_interval: Duration::from_secs(10),
         max_global_disk_usage_ratio: 0.0,
         /* END_HADRON */

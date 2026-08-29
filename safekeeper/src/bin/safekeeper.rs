@@ -262,19 +262,14 @@ struct Args {
     /// Run in development mode (disables security checks)
     #[arg(long, help = "Run in development mode (disables security checks)")]
     dev: bool,
-    /// Enable WAL encryption (default: enabled; must be paired with
-    /// --key-service-url unless explicitly disabled for dev/test via
-    /// --enable-encryption=false)
+    /// Enable WAL encryption (default: enabled; requires --hcc-base-url
+    /// unless explicitly disabled for dev/test via --enable-encryption=false)
     #[arg(
         long,
         action = clap::ArgAction::Set,
         value_parser = clap::builder::BoolishValueParser::new(),
         default_value_t = false)]
     enable_encryption: bool,
-    /// Storage controller key-service URL (M6): fetch plaintext DEKs from
-    /// the storage controller instead of the KMS. Requires --enable-encryption.
-    #[arg(long, required_if_eq("enable_encryption", "true"))]
-    key_service_url: Option<url::Url>,
     /// 访问 storage controller key service 时使用的应用 JWT 令牌文件
     /// （B17：控制面/管理面持私钥签发 scope=admin 的 JWT；SC 配公钥验证）。
     #[arg(long)]
@@ -294,8 +289,8 @@ struct Args {
     /* BEGIN_HADRON */
     #[arg(long)]
     enable_pull_timeline_on_startup: bool,
-    #[arg(long)]
-    hcc_base_url: Option<url::Url>,
+    #[arg(long, default_value = "http://storage-controller:1234")]
+    hcc_base_url: url::Url,
     /// How often to scan entire data-dir for total disk usage
     #[arg(long, value_parser=humantime::parse_duration, default_value = DEFAULT_GLOBAL_DISK_CHECK_INTERVAL)]
     global_disk_check_interval: Duration,
@@ -448,9 +443,8 @@ async fn main() -> anyhow::Result<()> {
     // WAL encryption setup (secure default):
     // - encryption is ON by default; --enable-encryption=false is an explicit
     //   opt-out for dev/test environments only
-    // - with --key-service-url: M6 key-service mode, plaintext DEKs are
-    //   fetched from the storage controller (no direct KMS access)
-    // - without a key service we refuse to start: no hardcoded test keys,
+    // - key service URL is derived from --hcc-base-url (K8s service discovery)
+    // - without hcc_base_url we refuse to start: no hardcoded test keys,
     //   no silent plaintext fallback
     let key_cache_cfg = neon_kms::CacheConfig::from_seconds(
         args.key_cache_capacity,
@@ -465,16 +459,10 @@ async fn main() -> anyhow::Result<()> {
         key_cache_cfg.jitter,
     ));
     let (encryption, key_service) = if args.enable_encryption {
-        let Some(ks_url) = &args.key_service_url else {
-            anyhow::bail!(
-                "encryption is enabled but --key-service-url is not set; \
-                 refusing to start without a key service (pass --enable-encryption=false \
-                 to run unencrypted in dev/test)"
-            );
-        };
+        let ks_url = neon_kms::derive_sc_base_url(&args.hcc_base_url);
         let ks = KeyServiceClient::new(ks_url.to_string(), args.key_service_token_file.clone());
         tracing::info!(
-            "using storage controller key service at {ks_url} (no direct KMS access)"
+            "using storage controller key service at {ks_url} (derived from hcc_base_url)"
         );
         (None, Some(ks))
     } else {

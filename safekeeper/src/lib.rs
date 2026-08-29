@@ -114,7 +114,7 @@ pub struct SafeKeeperConf {
     /* BEGIN_HADRON */
     pub advertise_pg_addr_tenant_only: Option<String>,
     pub enable_pull_timeline_on_startup: bool,
-    pub hcc_base_url: Option<Url>,
+    pub hcc_base_url: Url,
     /* END_HADRON */
     pub broker_endpoint: Uri,
     pub broker_keepalive_interval: Duration,
@@ -340,7 +340,7 @@ impl SafeKeeperConf {
             /* BEGIN_HADRON */
             advertise_pg_addr_tenant_only: None,
             enable_pull_timeline_on_startup: false,
-            hcc_base_url: None,
+            hcc_base_url: Url::parse("http://storage-controller:1234").unwrap(),
             /* END_HADRON */
             encryption: None,
             key_service: None,

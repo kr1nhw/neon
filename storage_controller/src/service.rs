@@ -385,10 +385,10 @@ pub struct Config {
     // This JWT token will be used to authenticate with other storage controller instances
     pub peer_jwt_token: Option<String>,
 
-    /// Base URL of lakebase-admin (management plane). When set, SC may fetch
-    /// plaintext DEKs on demand from its decrypt endpoint when the local LRU
-    /// cache misses.
-    pub lakebase_admin_url: Option<String>,
+    /// Base URL of lakebase-admin (management plane). SC may fetch plaintext
+    /// DEKs on demand from its decrypt endpoint when the local LRU cache misses.
+    /// Defaults to K8s service DNS: http://lakebase-admin:8080
+    pub lakebase_admin_url: String,
 
     /// Optional bearer token for the lakebase-admin decrypt endpoint.
     pub lakebase_admin_token: Option<String>,
@@ -587,8 +587,8 @@ pub struct Service {
     /// In-memory plaintext DEK LRU (never persisted to the database).
     key_material_cache: Arc<crate::key_material::KeyMaterialCache>,
 
-    /// lakebase-admin decrypt client for LRU-miss refill (optional).
-    lakebase_admin: Option<crate::key_material::LakebaseAdminClient>,
+    /// lakebase-admin decrypt client for LRU-miss refill.
+    lakebase_admin: crate::key_material::LakebaseAdminClient,
 
     /// Handle for the step down background task if one was ever requested
     step_down_barrier: OnceLock<tokio::sync::watch::Receiver<Option<GlobalObservedState>>>,
@@ -980,11 +980,10 @@ impl Service {
         let plain_key = match self.key_material_cache.get(&lakebase, key_version) {
             Some(key) => key,
             None => {
-                let Some(client) = &self.lakebase_admin else {
-                    // lakebase-admin 未配置：无法按需取明文，返回 None（节点 404）。
-                    return Ok(None);
-                };
-                let (_kid, _ver, key) = client.fetch_plain_key(&lakebase, key_version).await?;
+                let (_kid, _ver, key) = self
+                    .lakebase_admin
+                    .fetch_plain_key(&lakebase, key_version)
+                    .await?;
                 self.key_material_cache
                     .insert(&lakebase, key_version, key.clone());
                 key
@@ -2158,16 +2157,10 @@ impl Service {
 
         let key_material_cache =
             Arc::new(crate::key_material::KeyMaterialCache::new(config.key_material_cache_capacity));
-        let lakebase_admin = config
-            .lakebase_admin_url
-            .as_ref()
-            .map(|url| {
-                crate::key_material::LakebaseAdminClient::new(
-                    url.clone(),
-                    config.lakebase_admin_token.clone(),
-                )
-            })
-            .transpose()?;
+        let lakebase_admin = crate::key_material::LakebaseAdminClient::new(
+            config.lakebase_admin_url.clone(),
+            config.lakebase_admin_token.clone(),
+        )?;
 
         let this = Arc::new(Self {
             inner: Arc::new(std::sync::RwLock::new(ServiceState::new(
