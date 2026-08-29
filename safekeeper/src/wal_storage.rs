@@ -268,11 +268,8 @@ impl PhysicalStorage {
             });
             // 按版本异步解析解密器：当前版本直接用 crypto，旧版本经 resolver 取 DK。
             // crypto 为 Some 时才构造 resolver；当前密钥版本直接取自 crypto，不回退默认 version 1。
-            let current_key_version = crypto
-                .as_ref()
-                .expect("decryptor resolver is only built when crypto is enabled")
-                .key_version();
-            let decryptor_resolver: Option<VersionDecryptorResolver> = crypto.as_ref().map(|_| {
+            let decryptor_resolver: Option<VersionDecryptorResolver> = crypto.as_ref().map(|c| {
+                let current_key_version = c.key_version();
                 let crypto = crypto.clone();
                 let resolver = crypto_resolver.clone();
                 Box::new(
