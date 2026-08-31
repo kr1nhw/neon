@@ -44,6 +44,11 @@ pub(crate) const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-i
 #[derive(Clone)]
 pub struct NeonControlPlaneClient {
     endpoint: http::Endpoint,
+    /// Base URL for the LakeBase DEK key-refresh API
+    /// (`POST /internal/lakebase-keys/refresh`). The key-refresh routes live
+    /// at the jobserver root, not under the proxy-facing `/internal/proxy`
+    /// prefix of `endpoint`, hence the separate URL.
+    lakebase_keys_endpoint: http::Endpoint,
     pub caches: &'static ApiCaches,
     pub(crate) locks: &'static ApiLocks<EndpointCacheKey>,
     pub(crate) wake_compute_endpoint_rate_limiter: Arc<WakeComputeRateLimiter>,
@@ -55,6 +60,7 @@ impl NeonControlPlaneClient {
     /// Construct an API object containing the auth parameters.
     pub fn new(
         endpoint: http::Endpoint,
+        lakebase_keys_endpoint: http::Endpoint,
         jwt: Arc<str>,
         caches: &'static ApiCaches,
         locks: &'static ApiLocks<EndpointCacheKey>,
@@ -62,6 +68,7 @@ impl NeonControlPlaneClient {
     ) -> Self {
         Self {
             endpoint,
+            lakebase_keys_endpoint,
             caches,
             locks,
             wake_compute_endpoint_rate_limiter,
@@ -350,7 +357,7 @@ impl NeonControlPlaneClient {
         let request_id = session_id.to_string();
         async {
             let request = self
-                .endpoint
+                .lakebase_keys_endpoint
                 .request_with_url(Method::POST, |url| {
                     url.path_segments_mut()
                         .push("internal")
@@ -374,7 +381,7 @@ impl NeonControlPlaneClient {
             );
             let start = Instant::now();
             let response = self
-                .endpoint
+                .lakebase_keys_endpoint
                 .execute(request)
                 .await
                 .map_err(LakebaseKeysRefreshError::RequestExecute)?;
@@ -619,6 +626,12 @@ mod tests {
 
         assert_eq!(request.method(), Method::POST);
         assert_eq!(request.url().path(), "/internal/lakebase-keys/refresh");
+        // Full URL: built on the jobserver-root endpoint, not under the
+        // proxy-facing `/internal/proxy` prefix.
+        assert_eq!(
+            request.url().as_str(),
+            "https://cplane.example.com/internal/lakebase-keys/refresh"
+        );
 
         // Request headers: request id + bearer auth (the existing internal
         // control-plane channel).
