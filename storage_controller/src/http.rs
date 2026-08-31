@@ -2643,11 +2643,22 @@ pub fn make_router(
             )
         })
         // M6：密钥服务化管理面接口（外部推入，仅 2 个）
+        // 注册路径同时挂载在 /internal/... 和 /upcall/v1/internal/... 两个前缀下：
+        // - /internal/... 供节点侧 KeyServiceClient 直接访问
+        // - /upcall/v1/internal/... 供管理面（统一使用 /upcall/v1/ 前缀）调用
+        // PUT 注册密钥同时接受 lakebase-keys 和 tenant-keys 两种路径名（管理面使用 tenant-keys）。
         .put("/internal/lakebase-keys/:lakebase_tenant_id/versions/:key_version", |r| {
             named_request_span(
                 r,
                 handle_lakebase_key_register,
                 RequestName("internal_lakebase_keys_register"),
+            )
+        })
+        .put("/upcall/v1/internal/tenant-keys/:lakebase_tenant_id/versions/:key_version", |r| {
+            named_request_span(
+                r,
+                handle_lakebase_key_register,
+                RequestName("upcall_v1_internal_tenant_keys_register"),
             )
         })
         .put("/internal/tenant-key-mapping/:neon_tenant_id", |r| {
@@ -2657,6 +2668,13 @@ pub fn make_router(
                 RequestName("internal_tenant_key_mapping_register"),
             )
         })
+        .put("/upcall/v1/internal/tenant-key-mapping/:neon_tenant_id", |r| {
+            named_request_span(
+                r,
+                handle_tenant_key_mapping_register,
+                RequestName("upcall_v1_internal_tenant_key_mapping_register"),
+            )
+        })
         .get("/internal/tenant-keys/:neon_tenant_id/versions/:key_version", |r| {
             named_request_span(
                 r,
@@ -2664,11 +2682,25 @@ pub fn make_router(
                 RequestName("internal_tenant_keys_get"),
             )
         })
+        .get("/upcall/v1/internal/tenant-keys/:neon_tenant_id/versions/:key_version", |r| {
+            named_request_span(
+                r,
+                handle_tenant_key_get,
+                RequestName("upcall_v1_internal_tenant_keys_get"),
+            )
+        })
         .get("/internal/tenant-keys/:neon_tenant_id/current", |r| {
             named_request_span(
                 r,
                 handle_tenant_key_current,
                 RequestName("internal_tenant_keys_current"),
+            )
+        })
+        .get("/upcall/v1/internal/tenant-keys/:neon_tenant_id/current", |r| {
+            named_request_span(
+                r,
+                handle_tenant_key_current,
+                RequestName("upcall_v1_internal_tenant_keys_current"),
             )
         })
         // Tenant Shard operations
