@@ -43,9 +43,9 @@ pub fn derive_sc_base_url(control_plane_api: &Url) -> Url {
 pub struct KeyServiceClient {
     endpoint: String,
     http: reqwest::Client,
-    /// 搴旂敤 JWT 浠ょ墝鏂囦欢锛圔17锛夛細绛惧彂鏂癸紙鎺у埗闈?绠＄悊闈級鎸佺閽ョ鍙?
-    /// `scope=admin` 鐨?JWT锛孲C 閰嶅叕閽ラ獙璇侊紱鑺傜偣姣忔璇锋眰鍓嶉噸璇讳互鏀寔杞崲銆?
-    /// `None` = 涓嶆敞鍏?Authorization 澶达紙dev 鏃犻壌鏉冩ā寮忓吋瀹癸級銆?
+    /// 应用 JWT 令牌文件（B17）：签发方（控制面/管理面）持私钥签发
+    /// `scope=admin` 的 JWT，SC 配公钥验证；节点每次请求前重读以支持轮换。
+    /// `None` = 不注入 Authorization 头（dev 无鉴权模式兼容）。
     token_file: Option<PathBuf>,
 }
 
@@ -63,7 +63,7 @@ impl KeyServiceClient {
 
     /// 读取并格式化 `Authorization: Bearer <token>` 头。
     ///
-    /// token 鏂囦欢閰嶇疆浜嗕絾璇诲彇澶辫触鏃惰繑鍥為敊璇€斺€斿畞鍙け璐ワ紝涔熶笉闈欓粯鍙戞湭閴存潈璇锋眰銆?
+    /// token 文件配置了但读取失败时返回错误——宁可失败，也不静默发未鉴权请求。
     fn bearer_header(&self) -> anyhow::Result<Option<String>> {
         let Some(path) = &self.token_file else {
             return Ok(None);
