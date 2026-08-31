@@ -51,7 +51,6 @@ use crate::serverless::cancel_set::CancelSet;
 #[cfg(feature = "rest_broker")]
 use crate::serverless::rest::DbSchemaCache;
 use crate::tls::client_config::compute_client_config_with_root_certs;
-#[cfg(any(test, feature = "testing"))]
 use crate::url::ApiUrl;
 use crate::{auth, control_plane, http, serverless, usage_metrics};
 
@@ -808,8 +807,12 @@ fn lakebase_keys_endpoint_url(
         Some(endpoint) => endpoint.parse()?,
         None => auth_endpoint.parse()?,
     };
-    if let Some(prefix) = url.path().strip_suffix("/internal/proxy") {
-        url.set_path(if prefix.is_empty() { "/" } else { prefix });
+    let current_path = url.path().to_owned();
+    let new_path = current_path
+        .strip_suffix("/internal/proxy")
+        .map(|s| s.to_owned());
+    if let Some(path) = new_path {
+        url.set_path(if path.is_empty() { "/" } else { &path });
     }
     Ok(url)
 }
