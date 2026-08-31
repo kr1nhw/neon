@@ -741,7 +741,7 @@ impl Service {
         // Phase 1: prefer cross-AZ placement. Pick at most one SK per AZ,
         // greedily by utilization order. This gives fault isolation when the
         // deployment has enough AZs.
-        let mut sks = Vec::new();
+        let mut sks = Vec::with_capacity(wanted_count);
         let mut azs = HashSet::new();
         for (_sk_util, sk_info, az_id) in all_safekeepers.iter() {
             if !azs.insert(az_id) {
@@ -759,6 +759,7 @@ impl Service {
         // deployments to use SC's per-timeline SK placement.
         if sks.len() < wanted_count {
             let chosen_ids: HashSet<u64> = sks.iter().map(|s| s.id.0).collect();
+            sks.reserve(wanted_count - sks.len());
             for (_sk_util, sk_info, _az_id) in all_safekeepers.iter() {
                 if chosen_ids.contains(&sk_info.id.0) {
                     continue;
