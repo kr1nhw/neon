@@ -53,6 +53,32 @@ impl KeyMaterialCache {
     }
 }
 
+/// 租户级加密开关缓存，keyed by `lakebase_tenant_id`。
+/// 避免每次 SK/PS 请求都对未加密租户触发 decrypt 调用。
+pub(crate) struct EncryptionEnabledCache {
+    inner: RwLock<lru::LruCache<String, bool>>,
+}
+
+impl EncryptionEnabledCache {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            inner: RwLock::new(lru::LruCache::new(
+                NonZeroUsize::new(capacity.max(1)).expect("capacity > 0"),
+            )),
+        }
+    }
+
+    pub(crate) fn get(&self, lakebase_tenant_id: &str) -> Option<bool> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.get(&lakebase_tenant_id.to_string()).copied()
+    }
+
+    pub(crate) fn insert(&self, lakebase_tenant_id: &str, enabled: bool) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.put(lakebase_tenant_id.to_string(), enabled);
+    }
+}
+
 /// Client for lakebase-admin's online decrypt endpoint.
 ///
 /// SC uses this to fetch a specific key version's plaintext DEK on LRU miss.
@@ -119,6 +145,37 @@ impl LakebaseAdminClient {
             );
         }
         Ok((key_id, version, plain_key))
+    }
+
+    /// Query tenant encryption info from lakebase-admin.
+    /// Returns `encryption_enabled` (whether the tenant has encryption enabled).
+    pub(crate) async fn fetch_encryption_info(
+        &self,
+        lakebase_tenant_id: &str,
+    ) -> anyhow::Result<bool> {
+        let url = format!(
+            "{}/internal/lakebase-keys/{}/encryption-info",
+            self.endpoint, lakebase_tenant_id
+        );
+        let mut req = self.http.get(&url);
+        if let Some(token) = &self.token {
+            req = req.header("Authorization", format!("Bearer {token}"));
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("lakebase-admin encryption-info GET {url}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let brief: String = text.chars().take(200).collect();
+            anyhow::bail!("lakebase-admin encryption-info: HTTP {status}: {brief}");
+        }
+        let v: serde_json::Value = serde_json::from_str(&text)
+            .with_context(|| format!("parse lakebase-admin encryption-info response: {text}"))?;
+        // 缺省视为 true（兼容旧版管理面未返回该字段的情况）。
+        let encryption_enabled = v["encryption_enabled"].as_bool().unwrap_or(true);
+        Ok(encryption_enabled)
     }
 }
 

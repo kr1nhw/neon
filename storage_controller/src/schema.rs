@@ -122,6 +122,7 @@ diesel::table! {
         neon_tenant_id -> Bytea,
         lakebase_tenant_id -> Text,
         created_at -> Timestamptz,
+        encryption_enabled -> Nullable<Bool>,
     }
 }
 

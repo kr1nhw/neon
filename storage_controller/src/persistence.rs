@@ -139,6 +139,7 @@ pub(crate) enum DatabaseOperation {
     ListNeonTenantsForLakebase,
     GetTenantPlainKey,
     InsertKeyAccessAudit,
+    UpdateEncryptionStatus,
     GetTimeline,
     InsertTimelineReconcile,
     RemoveTimelineReconcile,
@@ -555,25 +556,46 @@ impl Persistence {
         .await
     }
 
-    /// 解析 neon tenant 对应的 lakebase tenant（映射表反查）。
-    pub(crate) async fn get_lakebase_tenant_for_neon(
+    /// 解析 neon tenant 对应的 lakebase tenant + 加密状态（映射表反查）。
+    /// 返回 `(lakebase_tenant_id, encryption_enabled)`，其中 encryption_enabled 为 None 表示未知。
+    pub(crate) async fn get_tenant_encryption_status(
         &self,
         neon_tenant_id: &[u8; 16],
-    ) -> DatabaseResult<Option<String>> {
+    ) -> DatabaseResult<Option<(String, Option<bool>)>> {
         use crate::schema::tenant_key_mapping::dsl as tkm;
 
         let neon = neon_tenant_id.to_vec();
         self.with_measured_conn(DatabaseOperation::GetActiveKeyVersion, move |conn| {
             let neon = neon.clone();
             Box::pin(async move {
-                let lakebase: Option<String> = tkm::tenant_key_mapping
-                    .select(tkm::lakebase_tenant_id)
+                let row: Option<(String, Option<bool>)> = tkm::tenant_key_mapping
+                    .select((tkm::lakebase_tenant_id, tkm::encryption_enabled))
                     .filter(tkm::neon_tenant_id.eq(&neon))
                     .first(conn)
                     .await
                     .optional()?;
-                Ok(lakebase)
+                Ok(row)
             })
+        })
+        .await
+    }
+
+    /// 更新租户的加密状态（首次查询 encryption-info 后回填）。
+    pub(crate) async fn update_encryption_enabled(
+        &self,
+        neon_tenant_id: &[u8; 16],
+        encryption_enabled: bool,
+    ) -> DatabaseResult<()> {
+        use crate::schema::tenant_key_mapping::dsl as tkm;
+
+        let neon = neon_tenant_id.to_vec();
+        self.with_measured_conn(DatabaseOperation::UpdateEncryptionStatus, move |conn| {
+            diesel::update(tkm::tenant_key_mapping)
+                .filter(tkm::neon_tenant_id.eq(&neon))
+                .set(tkm::encryption_enabled.eq(Some(encryption_enabled)))
+                .execute(conn)
+                .await?;
+            Ok(())
         })
         .await
     }
