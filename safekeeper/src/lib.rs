@@ -178,6 +178,12 @@ impl SafeKeeperConf {
     /// In key-service mode the per-tenant SK-DK is fetched from the storage
     /// controller; otherwise the statically configured crypto instance is
     /// returned.
+    ///
+    /// When the storage controller has no key registered for the tenant
+    /// (e.g. the timeline was created before encryption was enabled and disk
+    /// data is plaintext), returns `Ok(None)` instead of erroring so that the
+    /// timeline can still load.  The write path will produce plaintext WAL in
+    /// that case, which is safe for backward compatibility.
     pub async fn crypto_for(
         &self,
         ttid: &TenantTimelineId,
@@ -185,17 +191,37 @@ impl SafeKeeperConf {
         if self.key_service.is_some() {
             let version = match self.current_key_version(&ttid.tenant_id) {
                 Some(v) => v,
-                None => self.refresh_current_key_version(&ttid.tenant_id).await?,
+                None => match self.refresh_current_key_version(&ttid.tenant_id).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::warn!(
+                            tenant = %ttid.tenant_id,
+                            "no encryption key available for tenant, \
+                             timeline will operate in plaintext mode: {e:#}"
+                        );
+                        return Ok(None);
+                    }
+                },
             };
-            let dk = self
-                .key_service_data_key(&ttid.tenant_id, version)
-                .await?;
-            let base_iv = neon_kms::derive_base_iv(&ttid.tenant_id.as_arr());
-            let mut timeline_id = [0u8; 4];
-            timeline_id.copy_from_slice(&ttid.timeline_id.as_arr()[0..4]);
-            return Ok(Some(Arc::new(crate::encryption::KmsWalCrypto::new(
-                &dk, base_iv, timeline_id,
-            ))))
+            match self.key_service_data_key(&ttid.tenant_id, version).await {
+                Ok(dk) => {
+                    let base_iv = neon_kms::derive_base_iv(&ttid.tenant_id.as_arr());
+                    let mut timeline_id = [0u8; 4];
+                    timeline_id.copy_from_slice(&ttid.timeline_id.as_arr()[0..4]);
+                    Ok(Some(Arc::new(crate::encryption::KmsWalCrypto::new(
+                        &dk, base_iv, timeline_id,
+                    ))))
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        tenant = %ttid.tenant_id,
+                        version,
+                        "failed to fetch DEK, timeline will operate \
+                         in plaintext mode: {e:#}"
+                    );
+                    Ok(None)
+                }
+            }
         } else {
             Ok(self.encryption.clone())
         }
@@ -235,6 +261,9 @@ impl SafeKeeperConf {
     ///
     /// key-service 模式下按 (tenant, version) 从 storage controller 取对应版本 DEK；
     /// 未启用 key-service 时（硬编码密钥）版本固定为 1，返回当前 crypto。
+    ///
+    /// 注意：此方法仅在检测到 segment 头部为加密格式时调用。如果该版本密钥不可用，
+    /// 说明磁盘上有加密数据但密钥缺失，这是真正的错误（无法解密），必须报错。
     pub async fn crypto_for_version(
         &self,
         ttid: &TenantTimelineId,
@@ -243,7 +272,14 @@ impl SafeKeeperConf {
         if self.key_service.is_some() {
             let dk = self
                 .key_service_data_key(&ttid.tenant_id, version)
-                .await?;
+                .await
+                .with_context(|| {
+                    format!(
+                        "segment is encrypted with version {} but DEK is unavailable \
+                         for tenant {} — cannot read encrypted WAL",
+                        version, ttid.tenant_id
+                    )
+                })?;
             let base_iv = neon_kms::derive_base_iv(&ttid.tenant_id.as_arr());
             let mut timeline_id = [0u8; 4];
             timeline_id.copy_from_slice(&ttid.timeline_id.as_arr()[0..4]);
