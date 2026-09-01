@@ -26,7 +26,7 @@ use control_plane::endpoint_storage::{ENDPOINT_STORAGE_DEFAULT_ADDR, EndpointSto
 use control_plane::local_env;
 use control_plane::local_env::{
     EncryptionMode, EndpointStorageConf, InitForceMode, LocalEnv, NeonBroker, NeonLocalInitConf,
-    NeonLocalInitPageserverConf, SafekeeperConf,
+    NeonLocalInitPageserverConf, NeonStorageControllerConf, SafekeeperConf,
 };
 use control_plane::pageserver::PageServerNode;
 use control_plane::safekeeper::SafekeeperNode;
