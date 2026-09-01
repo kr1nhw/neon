@@ -47,6 +47,7 @@ impl KeyMaterialCache {
             .map(|k| k.to_vec())
     }
 
+    #[cfg(test)]
     pub(crate) fn remove(&self, lakebase_tenant_id: &str, key_version: i32) {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.pop(&(lakebase_tenant_id.to_string(), key_version));

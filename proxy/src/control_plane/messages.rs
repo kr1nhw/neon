@@ -439,6 +439,7 @@ pub(crate) struct LakebaseKeysRefreshRequest {
 /// The jobserver may answer `ALREADY_FRESH` when the key version is still fresh
 /// (idempotent / debounced), in which case it does not re-hit the KMS.
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 pub(crate) struct LakebaseKeysRefreshResponse {
     /// Whether the refresh was applied by the jobserver.
     pub(crate) applied: Option<bool>,

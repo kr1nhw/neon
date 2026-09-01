@@ -11,7 +11,7 @@
 //! - `ttl = None` 表示永不过期（向后兼容旧行为）。
 
 use lru::LruCache;
-use neon_encryption::key::{DataKey, DEK_VERSION};
+use neon_encryption::key::DataKey;
 use rand::Rng;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, RwLock};
@@ -316,6 +316,8 @@ fn hex_tenant(id: &KeyId) -> String {
 
 #[cfg(test)]
 mod tests {
+    use neon_encryption::key::DEK_VERSION;
+    use neon_encryption::key::DEK_VERSION;
     use super::*;
 
     fn dk(n: u8) -> DataKey {
