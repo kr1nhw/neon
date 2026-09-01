@@ -1190,7 +1190,14 @@ where
         //
         // If we fail before first WAL write flush this action would be
         // repeated, that's ok because it is idempotent.
-        if self.wal_store.flush_lsn() == Lsn::INVALID {
+        //
+        // We also need to initialize when pending_wal_truncation is true,
+        // which happens when the storage was loaded from the control file
+        // with a non-zero commit_lsn but no WAL files on disk (e.g. fresh
+        // timeline where commit_lsn was set during creation).
+        if self.wal_store.flush_lsn() == Lsn::INVALID
+            || self.wal_store.pending_wal_truncation()
+        {
             self.wal_store
                 .initialize_first_segment(msg.start_streaming_at)
                 .await?;

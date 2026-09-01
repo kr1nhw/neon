@@ -58,9 +58,9 @@ use crate::service::{
 struct RegisterLakebaseKeyRequest {
     key_version: i32,
     key_id: String,
-    /// base64（CMK 封装的 DEK）
+    /// hex（CMK 封装的 DEK）
     enc_key: String,
-    /// base64（32B DEK 明文，S-1 兜底；DEK 固定 32B，D-M4-3）
+    /// hex（32B DEK 明文，64 个 hex 字符）
     plain_key: String,
 }
 
@@ -102,6 +102,11 @@ fn decode_b64_field(value: &str, field: &str) -> Result<Vec<u8>, ApiError> {
         .map_err(|e| ApiError::BadRequest(anyhow::anyhow!("invalid base64 in {field}: {e}")))
 }
 
+fn decode_hex_field(value: &str, field: &str) -> Result<Vec<u8>, ApiError> {
+    hex::decode(value)
+        .map_err(|e| ApiError::BadRequest(anyhow::anyhow!("invalid hex in {field}: {e}")))
+}
+
 /// M6：注册/更新 DEK 版本（幂等 upsert，外部推入）。
 async fn handle_lakebase_key_register(req: Request<Body>) -> Result<Response<Body>, ApiError> {
     check_permissions(&req, Scope::Admin)?;
@@ -122,8 +127,8 @@ async fn handle_lakebase_key_register(req: Request<Body>) -> Result<Response<Bod
             body.key_version
         )));
     }
-    let enc_key = decode_b64_field(&body.enc_key, "enc_key")?;
-    let plain_key = decode_b64_field(&body.plain_key, "plain_key")?;
+    let enc_key = decode_hex_field(&body.enc_key, "enc_key")?;
+    let plain_key = decode_hex_field(&body.plain_key, "plain_key")?;
     if plain_key.len() != 32 {
         return Err(ApiError::BadRequest(anyhow::anyhow!(
             "plain_key must be exactly 32 bytes (AES-256 DEK), got {}",
@@ -218,7 +223,7 @@ async fn handle_tenant_key_get(req: Request<Body>) -> Result<Response<Body>, Api
         serde_json::json!({
             "key_version": key_version,
             "key_id": key_id,
-            "plain_key": base64::engine::general_purpose::STANDARD.encode(&plain_key),
+            "plain_key": hex::encode(&plain_key),
         }),
     )
 }

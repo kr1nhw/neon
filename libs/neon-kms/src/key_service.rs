@@ -163,12 +163,11 @@ impl KeyServiceClient {
         }
         let v: serde_json::Value = serde_json::from_str(&text)
             .with_context(|| format!("parse key service response: {text}"))?;
-        let b64 = v["plain_key"]
+        let hex_str = v["plain_key"]
             .as_str()
             .context("plain_key missing in key service response")?;
-        let key = base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .context("decode plain_key (base64)")?;
+        let key = hex::decode(hex_str)
+            .context("decode plain_key (hex)")?;
         if key.len() != 32 {
             anyhow::bail!(
                 "key service returned {} bytes for tenant {tenant_hex}, expected 32",

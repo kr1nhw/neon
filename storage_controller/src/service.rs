@@ -862,8 +862,8 @@ impl Service {
             return Ok(());
         }
 
-        let key_b64 = base64::engine::general_purpose::STANDARD.encode(plain_key);
-        let body = serde_json::json!({ "key": key_b64, "key_version": key_version });
+        let key_hex = hex::encode(plain_key);
+        let body = serde_json::json!({ "key": key_hex, "key_version": key_version });
 
         // Phase 1（无锁）：为每个 neon tenant 解析 safekeeper 集合（sk_set，DB 查询）。
         let mut pending: Vec<(utils::id::TenantId, String, Vec<utils::id::NodeId>)> = Vec::new();

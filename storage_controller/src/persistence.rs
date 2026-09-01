@@ -590,12 +590,15 @@ impl Persistence {
 
         let neon = neon_tenant_id.to_vec();
         self.with_measured_conn(DatabaseOperation::UpdateEncryptionStatus, move |conn| {
-            diesel::update(tkm::tenant_key_mapping)
-                .filter(tkm::neon_tenant_id.eq(&neon))
-                .set(tkm::encryption_enabled.eq(Some(encryption_enabled)))
-                .execute(conn)
-                .await?;
-            Ok(())
+            let neon = neon.clone();
+            Box::pin(async move {
+                diesel::update(tkm::tenant_key_mapping)
+                    .filter(tkm::neon_tenant_id.eq(&neon))
+                    .set(tkm::encryption_enabled.eq(Some(encryption_enabled)))
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
         })
         .await
     }
