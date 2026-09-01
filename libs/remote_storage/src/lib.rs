@@ -839,10 +839,13 @@ impl GenericRemoteStorage {
                 Self::GCS(Arc::new(GCSBucket::new(gcs_config, timeout).await?))
             }
             RemoteStorageKind::OBS(obs_config) => {
-                let access_key_id = std::env::var("OBS_ACCESS_KEY_ID")
-                    .unwrap_or_else(|_| "<none>".into());
+                let auth_mode = if std::env::var("HC_CONTAINER_CREDENTIALS_FULL_URI").is_ok() {
+                    "pod-identity"
+                } else {
+                    "static-env"
+                };
                 info!(
-                    "Using OBS bucket '{}' at endpoint '{}' in region '{}' as a remote storage, prefix in bucket: '{:?}', access_key_id: {access_key_id}",
+                    "Using OBS bucket '{}' at endpoint '{}' in region '{}' as a remote storage, prefix in bucket: '{:?}', credential source: {auth_mode}",
                     obs_config.bucket_name,
                     obs_config.endpoint,
                     obs_config.bucket_region,

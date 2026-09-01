@@ -5,6 +5,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use ::http::HeaderName;
+use ::http::Method;
 use ::http::header::AUTHORIZATION;
 use bytes::Bytes;
 use futures::TryFutureExt;
@@ -13,7 +14,10 @@ use postgres_client::config::SslMode;
 use tokio::time::Instant;
 use tracing::{Instrument, debug, info, info_span, warn};
 
-use super::super::messages::{ControlPlaneErrorMessage, GetEndpointAccessControl, WakeCompute};
+use super::super::messages::{
+    ControlPlaneErrorMessage, GetEndpointAccessControl, LakebaseKeysRefreshRequest,
+    LakebaseKeysRefreshResponse, WakeCompute,
+};
 use crate::auth::backend::ComputeUserInfo;
 use crate::auth::backend::jwt::AuthRule;
 use crate::cache::Cached;
@@ -21,7 +25,8 @@ use crate::cache::node_info::CachedNodeInfo;
 use crate::context::RequestContext;
 use crate::control_plane::caches::ApiCaches;
 use crate::control_plane::errors::{
-    ControlPlaneError, GetAuthInfoError, GetEndpointJwksError, WakeComputeError,
+    ControlPlaneError, GetAuthInfoError, GetEndpointJwksError, LakebaseKeysRefreshError,
+    WakeComputeError,
 };
 use crate::control_plane::locks::ApiLocks;
 use crate::control_plane::messages::{ColdStartInfo, EndpointJwksResponse};
@@ -39,6 +44,11 @@ pub(crate) const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-i
 #[derive(Clone)]
 pub struct NeonControlPlaneClient {
     endpoint: http::Endpoint,
+    /// Base URL for the LakeBase DEK key-refresh API
+    /// (`POST /internal/lakebase-keys/refresh`). The key-refresh routes live
+    /// at the jobserver root, not under the proxy-facing `/internal/proxy`
+    /// prefix of `endpoint`, hence the separate URL.
+    lakebase_keys_endpoint: http::Endpoint,
     pub caches: &'static ApiCaches,
     pub(crate) locks: &'static ApiLocks<EndpointCacheKey>,
     pub(crate) wake_compute_endpoint_rate_limiter: Arc<WakeComputeRateLimiter>,
@@ -50,6 +60,7 @@ impl NeonControlPlaneClient {
     /// Construct an API object containing the auth parameters.
     pub fn new(
         endpoint: http::Endpoint,
+        lakebase_keys_endpoint: http::Endpoint,
         jwt: Arc<str>,
         caches: &'static ApiCaches,
         locks: &'static ApiLocks<EndpointCacheKey>,
@@ -57,6 +68,7 @@ impl NeonControlPlaneClient {
     ) -> Self {
         Self {
             endpoint,
+            lakebase_keys_endpoint,
             caches,
             locks,
             wake_compute_endpoint_rate_limiter,
@@ -334,6 +346,56 @@ impl NeonControlPlaneClient {
         .instrument(info_span!("do_wake_compute"))
         .await
     }
+
+    pub(crate) async fn refresh_lakebase_keys(
+        &self,
+        db_id: String,
+        tenant_id: Option<String>,
+        reason: &'static str,
+        session_id: impl std::fmt::Display,
+    ) -> Result<LakebaseKeysRefreshResponse, LakebaseKeysRefreshError> {
+        let request_id = session_id.to_string();
+        async {
+            let request = self
+                .lakebase_keys_endpoint
+                .request_with_url(Method::POST, |url| {
+                    url.path_segments_mut()
+                        .push("internal")
+                        .push("lakebase-keys")
+                        .push("refresh");
+                })
+                .header(X_REQUEST_ID, &request_id)
+                .header(AUTHORIZATION, format!("Bearer {}", &self.jwt))
+                .json(&LakebaseKeysRefreshRequest {
+                    db_id,
+                    tenant_id,
+                    trigger: "proxy",
+                    reason: Some(reason),
+                })
+                .build()
+                .map_err(LakebaseKeysRefreshError::RequestBuild)?;
+
+            debug!(
+                url = request.url().as_str(),
+                "sending lakebase keys refresh"
+            );
+            let start = Instant::now();
+            let response = self
+                .lakebase_keys_endpoint
+                .execute(request)
+                .await
+                .map_err(LakebaseKeysRefreshError::RequestExecute)?;
+            info!(duration = ?start.elapsed(), "received lakebase keys refresh response");
+
+            let status = response.status();
+            let body = response.bytes().await.map_err(ControlPlaneError::from)?;
+            parse_body::<LakebaseKeysRefreshResponse>(status, body)
+                .map_err(LakebaseKeysRefreshError::ControlPlane)
+        }
+        .inspect_err(|e| debug!(error = ?e, "lakebase keys refresh failed"))
+        .instrument(info_span!("refresh_lakebase_keys"))
+        .await
+    }
 }
 
 impl super::ControlPlaneApi for NeonControlPlaneClient {
@@ -537,6 +599,70 @@ fn parse_host_port(input: &str) -> Option<(&str, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lakebase_keys_refresh_request_url_and_method() {
+        let endpoint = http::Endpoint::new(
+            "https://cplane.example.com".parse().expect("parse url"),
+            http::new_client(),
+        );
+        let request = endpoint
+            .request_with_url(Method::POST, |url| {
+                url.path_segments_mut()
+                    .push("internal")
+                    .push("lakebase-keys")
+                    .push("refresh");
+            })
+            .header(X_REQUEST_ID, "session-1")
+            .header(AUTHORIZATION, "Bearer token")
+            .json(&LakebaseKeysRefreshRequest {
+                db_id: "db_1".into(),
+                tenant_id: Some("tenant_1".into()),
+                trigger: "proxy",
+                reason: Some("direct connection"),
+            })
+            .build()
+            .expect("build request");
+
+        assert_eq!(request.method(), Method::POST);
+        assert_eq!(request.url().path(), "/internal/lakebase-keys/refresh");
+        // Full URL: built on the jobserver-root endpoint, not under the
+        // proxy-facing `/internal/proxy` prefix.
+        assert_eq!(
+            request.url().as_str(),
+            "https://cplane.example.com/internal/lakebase-keys/refresh"
+        );
+
+        // Request headers: request id + bearer auth (the existing internal
+        // control-plane channel).
+        assert_eq!(
+            request
+                .headers()
+                .get(X_REQUEST_ID)
+                .and_then(|v| v.to_str().ok()),
+            Some("session-1")
+        );
+        assert_eq!(
+            request
+                .headers()
+                .get(AUTHORIZATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer token")
+        );
+
+        // The request body serializes to the expected contract JSON.
+        let body: serde_json::Value = serde_json::from_slice(
+            request
+                .body()
+                .and_then(|b| b.as_bytes())
+                .expect("body bytes"),
+        )
+        .expect("parse body json");
+        assert_eq!(body["db_id"], "db_1");
+        assert_eq!(body["tenant_id"], "tenant_1");
+        assert_eq!(body["trigger"], "proxy");
+        assert_eq!(body["reason"], "direct connection");
+    }
 
     #[test]
     fn test_parse_host_port_v4() {

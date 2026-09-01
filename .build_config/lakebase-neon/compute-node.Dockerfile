@@ -542,6 +542,23 @@ RUN make -j $(getconf _NPROCESSORS_ONLN) OPTFLAGS="" && \
 
 #########################################################################################
 #
+# Layer "pg_textsearch-src"
+# pg_textsearch (local clone, pre-tarred into 3rd/tarballs/). Pure C, PGXS build.
+#
+#########################################################################################
+FROM build-deps AS pg_textsearch-src
+ARG PG_VERSION
+WORKDIR /ext-src
+COPY /code/pg_textsearch ./pg_textsearch-src
+
+FROM pg-build AS pg_textsearch-build
+COPY --from=pg_textsearch-src /ext-src/ /ext-src/
+WORKDIR /ext-src/pg_textsearch-src
+RUN make -j $(getconf _NPROCESSORS_ONLN) install && \
+    echo 'trusted = true' >> /usr/local/pgsql/share/extension/pg_textsearch.control
+
+#########################################################################################
+#
 # Layer "pgjwt-build"
 # compile pgjwt extension
 #
@@ -1769,6 +1786,7 @@ COPY --from=h3-pg-build /usr/local/pgsql/ /usr/local/pgsql/
 COPY --from=h3-pg-build /h3/usr /
 COPY --from=postgresql-unit-build /usr/local/pgsql/ /usr/local/pgsql/
 COPY --from=pgvector-build /usr/local/pgsql/ /usr/local/pgsql/
+COPY --from=pg_textsearch-build /usr/local/pgsql/ /usr/local/pgsql/
 COPY --from=pgvectorscale-build /usr/local/pgsql/ /usr/local/pgsql/
 COPY --from=pgjwt-build /usr/local/pgsql/ /usr/local/pgsql/
 COPY --from=pgrag-build /usr/local/pgsql/ /usr/local/pgsql/

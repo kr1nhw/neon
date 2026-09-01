@@ -5736,6 +5736,16 @@ dependencies = [
 
 [[package]]
 name = "quick-xml"
+version = "0.36.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f7649a7b4df05aed9ea7ec6f628c67c9953a43869b8bc50929569b2999d443fe"
+dependencies = [
+ "memchr",
+ "serde",
+]
+
+[[package]]
+name = "quick-xml"
 version = "0.37.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f22f29bdff3987b4d8632ef95fd6424ec7e4e0a57e2f4fc63e489e75357f6a03"
@@ -6056,20 +6066,26 @@ dependencies = [
  "futures",
  "futures-util",
  "gcp_auth",
+ "hmac",
  "http 1.3.1",
  "http-body-util",
  "http-types",
  "humantime-serde",
  "hyper 1.4.1",
  "itertools 0.10.5",
+ "md5",
  "metrics",
  "once_cell",
+ "percent-encoding",
  "pin-project-lite",
+ "quick-xml 0.36.2",
  "rand 0.9.1",
  "reqwest",
  "scopeguard",
  "serde",
  "serde_json",
+ "sha1",
+ "sha2",
  "sync_wrapper 0.1.2",
  "test-context",
  "tokio",

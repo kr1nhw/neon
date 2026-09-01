@@ -289,6 +289,11 @@ fn fill_remote_storage_secrets_vars(mut cmd: &mut Command) -> &mut Command {
         "OBS_ACCESS_KEY_ID",
         "OBS_SECRET_ACCESS_KEY",
         "OBS_SECURITY_TOKEN",
+        // CCE Pod Identity: injected into pods with Pod Identity enabled.
+        // The token file path points at a projected volume that is rotated by
+        // CCE, so it must be readable from the spawned child as well.
+        "HC_CONTAINER_CREDENTIALS_FULL_URI",
+        "HC_CONTAINER_AUTHORIZATION_TOKEN_FILE",
     ] {
         if let Ok(value) = std::env::var(env_key) {
             cmd = cmd.env(env_key, value);

@@ -51,7 +51,6 @@ use crate::serverless::cancel_set::CancelSet;
 #[cfg(feature = "rest_broker")]
 use crate::serverless::rest::DbSchemaCache;
 use crate::tls::client_config::compute_client_config_with_root_certs;
-#[cfg(any(test, feature = "testing"))]
 use crate::url::ApiUrl;
 use crate::{auth, control_plane, http, serverless, usage_metrics};
 
@@ -122,6 +121,23 @@ struct ProxyCliArgs {
     /// if this is not local proxy, this toggles whether we accept jwt or passwords for http
     #[clap(long, default_value_t = false, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
     is_auth_broker: bool,
+    /// Enable the LakeBase DB-encryption key refresh trigger (path B).
+    ///
+    /// When enabled, the proxy sends a `POST /internal/lakebase-keys/refresh`
+    /// request to the jobserver whenever a pg client connects directly to a
+    /// LakeBase database, so the jobserver can re-issue the DEK once its
+    /// freshness window (≈1h) has lapsed. The proxy only triggers the refresh;
+    /// it never touches the DEK plaintext. Disabled by default.
+    #[clap(long, default_value_t = false, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
+    lakebase_key_refresh: bool,
+    /// Base URL of the jobserver API used for the LakeBase DEK key-refresh
+    /// trigger (`POST /internal/lakebase-keys/refresh`). The key-refresh
+    /// routes live at the jobserver root, not under the `/internal/proxy`
+    /// prefix of `--auth-endpoint`, so this must point at the jobserver root.
+    /// Defaults to `--auth-endpoint` with a trailing `/internal/proxy` suffix
+    /// stripped.
+    #[clap(long)]
+    lakebase_keys_endpoint: Option<String>,
     /// path to TLS key for client postgres connections
     ///
     /// tls-key and tls-cert are for backwards compatibility, we can put all certs in one dir
@@ -757,6 +773,7 @@ fn build_config(args: &ProxyCliArgs) -> anyhow::Result<&'static ProxyConfig> {
         http_config,
         authentication_config,
         proxy_protocol_v2: args.proxy_protocol_v2,
+        lakebase_key_refresh: args.lakebase_key_refresh,
         handshake_timeout: args.handshake_timeout,
         wake_compute_retry_config: config::RetryConfig::parse(&args.wake_compute_retry)?,
         connect_compute_locks,
@@ -775,10 +792,40 @@ fn build_config(args: &ProxyCliArgs) -> anyhow::Result<&'static ProxyConfig> {
     Ok(config)
 }
 
+/// Resolve the LakeBase keys endpoint URL (see `--lakebase-keys-endpoint`).
+///
+/// When not set explicitly, derive it from the auth endpoint by stripping a
+/// trailing `/internal/proxy` path suffix: the auth endpoint points at the
+/// jobserver's proxy-facing API (`.../internal/proxy/...`), while the
+/// key-refresh API (`POST /internal/lakebase-keys/refresh`) lives at the
+/// jobserver root.
+fn lakebase_keys_endpoint_url(
+    explicit: Option<&str>,
+    auth_endpoint: &str,
+) -> anyhow::Result<ApiUrl> {
+    let mut url: ApiUrl = match explicit {
+        Some(endpoint) => endpoint.parse()?,
+        None => auth_endpoint.parse()?,
+    };
+    let current_path = url.path().to_owned();
+    let new_path = current_path
+        .strip_suffix("/internal/proxy")
+        .map(|s| s.to_owned());
+    if let Some(path) = new_path {
+        url.set_path(if path.is_empty() { "/" } else { &path });
+    }
+    Ok(url)
+}
+
 /// auth::Backend is created at proxy startup, and lives forever.
 fn build_auth_backend(
     args: &ProxyCliArgs,
 ) -> anyhow::Result<Either<&'static auth::Backend<'static, ()>, &'static ConsoleRedirectBackend>> {
+    let lakebase_keys_endpoint = http::Endpoint::new(
+        lakebase_keys_endpoint_url(args.lakebase_keys_endpoint.as_deref(), &args.auth_endpoint)?,
+        http::new_client(),
+    );
+
     match &args.auth_backend {
         AuthBackendType::ControlPlane => {
             let wake_compute_cache_config: CacheOptions = args.wake_compute_cache.parse()?;
@@ -823,6 +870,7 @@ fn build_auth_backend(
 
             let api = control_plane::client::cplane_proxy_v1::NeonControlPlaneClient::new(
                 endpoint,
+                lakebase_keys_endpoint,
                 args.control_plane_token.clone(),
                 caches,
                 locks,
@@ -902,6 +950,7 @@ fn build_auth_backend(
             // but they are required by the NeonControlPlaneClient
             let api = control_plane::client::cplane_proxy_v1::NeonControlPlaneClient::new(
                 endpoint,
+                lakebase_keys_endpoint,
                 args.control_plane_token.clone(),
                 caches,
                 locks,
@@ -999,5 +1048,38 @@ mod tests {
                 RateBucketInfo::new(20, Duration::from_secs(30)),
             ]
         );
+    }
+
+    #[test]
+    fn lakebase_keys_endpoint_url_derives_from_auth_endpoint() {
+        // Deployment-style auth endpoint: strip the `/internal/proxy` suffix
+        // so the refresh API is hit at the jobserver root.
+        let url = super::lakebase_keys_endpoint_url(
+            None,
+            "https://lakebase-jobserver-service.lakebase-admin.svc.cluster.local:32005/internal/proxy",
+        )
+        .unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://lakebase-jobserver-service.lakebase-admin.svc.cluster.local:32005/"
+        );
+
+        // Auth endpoint without the suffix: used as-is.
+        let url = super::lakebase_keys_endpoint_url(None, "https://jobserver.example.com:32005")
+            .unwrap();
+        assert_eq!(url.as_str(), "https://jobserver.example.com:32005/");
+
+        // Auth endpoint with the suffix under a nested base path.
+        let url = super::lakebase_keys_endpoint_url(None, "https://host:8080/base/internal/proxy")
+            .unwrap();
+        assert_eq!(url.as_str(), "https://host:8080/base");
+
+        // Explicit `--lakebase-keys-endpoint` wins over the derivation.
+        let url = super::lakebase_keys_endpoint_url(
+            Some("https://other-jobserver:8080"),
+            "https://ignored:32005/internal/proxy",
+        )
+        .unwrap();
+        assert_eq!(url.as_str(), "https://other-jobserver:8080/");
     }
 }
