@@ -108,6 +108,11 @@ pub trait Storage {
     /// LSN of last durably stored WAL record.
     fn flush_lsn(&self) -> Lsn;
 
+    /// Returns true if WAL truncation is pending. This happens when the storage
+    /// was loaded from the control file with a non-zero commit_lsn but no WAL
+    /// files on disk, indicating the first segment needs initialization.
+    fn pending_wal_truncation(&self) -> bool;
+
     /// Initialize segment by creating proper long header at the beginning of
     /// the segment and short header at the page of given LSN. This is only used
     /// for timeline initialization because compute will stream data only since
@@ -425,14 +430,25 @@ impl PhysicalStorage {
             wal_file_paths(&self.timeline_dir, segno, self.wal_seg_size);
         for path in [&wal_file_path, &wal_file_partial_path] {
             if let Ok(mut file) = File::open(path).await {
-                let (_, version) = detect_segment_head(&mut file).await?;
-                return match version {
-                    Some(v) => self.crypto_for_version(v).await,
-                    None => Ok(None),
-                };
+                match detect_segment_head(&mut file).await {
+                    Ok((_, version)) => {
+                        return match version {
+                            Some(v) => self.crypto_for_version(v).await,
+                            None => Ok(None),
+                        };
+                    }
+                    Err(_) => {
+                        // File exists but header is not initialized (e.g. all
+                        // zeros from truncate_wal before initialize_first_segment
+                        // ran, or when initialize_first_segment was skipped
+                        // because commit_lsn was already set). Fall through to
+                        // use current crypto.
+                        break;
+                    }
+                }
             }
         }
-        // 新 segment：当前版本
+        // 新 segment 或 header 未初始化：当前版本
         Ok(self.crypto.clone())
     }
 
@@ -527,11 +543,24 @@ impl PhysicalStorage {
         } else {
             let (mut file, is_partial) = self.open_or_create(segno).await?;
             assert!(is_partial, "unexpected write into non-partial segment file");
-            let (prefix_len, version) = detect_segment_head(&mut file).await?;
+            let (prefix_len, version) = match detect_segment_head(&mut file).await {
+                Ok((prefix_len, version)) => (prefix_len, version),
+                Err(_) => {
+                    // Header not recognized (e.g., all zeros from open_or_create
+                    // before initialize_first_segment wrote the XLOG page header).
+                    // Fall back to current crypto configuration.
+                    let prefix_len = if self.crypto.is_some() {
+                        WAL_SEGMENT_PREFIX_LEN
+                    } else {
+                        0
+                    };
+                    (prefix_len, None)
+                }
+            };
             // 钉住该 segment 的密钥版本（轮换只影响新建 segment）；明文 segment 不设 crypto。
             self.file_crypto = match version {
                 Some(v) => self.crypto_for_version(v).await?,
-                None => None,
+                None => self.crypto.clone(),
             };
             file.seek(SeekFrom::Start((xlogoff + prefix_len) as u64)).await?;
             file
@@ -634,6 +663,10 @@ impl Storage for PhysicalStorage {
         self.flush_record_lsn
     }
 
+    fn pending_wal_truncation(&self) -> bool {
+        self.pending_wal_truncation
+    }
+
     async fn initialize_first_segment(&mut self, init_lsn: Lsn) -> Result<()> {
         let _timer = WAL_STORAGE_OPERATION_SECONDS
             .with_label_values(&["initialize_first_segment"])
@@ -654,7 +687,14 @@ impl Storage for PhysicalStorage {
             None => wal_seg.to_vec(),
         };
 
-        let (prefix_len, _) = detect_segment_head(&mut file).await?;
+        // Determine prefix length based on crypto configuration.
+        // The file might be newly created (all zeros) by open_or_create,
+        // so we can't call detect_segment_head here.
+        let prefix_len = if self.crypto.is_some() {
+            WAL_SEGMENT_PREFIX_LEN
+        } else {
+            0
+        };
         file.seek(SeekFrom::Start(prefix_len as u64)).await?;
         file.write_all(&wal_seg).await?;
         file.flush().await?;
@@ -764,12 +804,18 @@ impl Storage for PhysicalStorage {
             self.file_crypto = None;
             self.file = Some(unflushed_file);
         } else {
-            // We have unflushed data (write_lsn != flush_lsn), but no file. This
-            // is expected when the last write completed a WAL segment exactly at
-            // a segment boundary: write_in_segment flushes and closes the segment
-            // on completion (renames partial to completed), leaving no open file.
+            // We have no open file. This is expected when:
+            // 1. The last write completed a WAL segment exactly at a segment
+            //    boundary: write_in_segment flushes and closes the segment on
+            //    completion (renames partial to completed), leaving no open file.
+            // 2. The storage was initialized from control file with non-zero
+            //    commit_lsn but no WAL files on disk (fresh timeline). In this
+            //    case write_lsn == flush_record_lsn and there's nothing to flush.
+            //
             // Any other case means an inconsistency we must not silently accept.
-            if self.write_lsn.segment_offset(self.wal_seg_size) != 0 {
+            if self.write_lsn != self.flush_record_lsn
+                && self.write_lsn.segment_offset(self.wal_seg_size) != 0
+            {
                 bail!(
                     "unexpected unflushed data with no open file, write_lsn={}, flush_lsn={}",
                     self.write_lsn,
@@ -841,10 +887,18 @@ impl Storage for PhysicalStorage {
         // Remove all segments after the given LSN.
         remove_segments_from_disk(&self.timeline_dir, self.wal_seg_size, |x| x > segno).await?;
 
-        let (mut file, is_partial) = self.open_or_create(segno).await?;
+        let (file, is_partial) = self.open_or_create(segno).await?;
+
+        // Determine prefix length based on crypto configuration.
+        // We can't call detect_segment_head here because the file might be
+        // newly created (all zeros) by open_or_create, which would fail.
+        let prefix_len = if self.crypto.is_some() {
+            WAL_SEGMENT_PREFIX_LEN
+        } else {
+            0
+        };
 
         // Fill end with zeroes
-        let (prefix_len, _) = detect_segment_head(&mut file).await?;
         file.set_len((xlogoff + prefix_len) as u64).await?;
         file.set_len((self.wal_seg_size + prefix_len) as u64).await?;
         self.fsync_file(&file).await?;
@@ -1133,10 +1187,25 @@ impl WalReader {
         if self.pos >= self.local_start_lsn {
             let res = open_wal_file(&self.timeline_dir, segno, self.wal_seg_size).await?;
             if let Some((mut file, _)) = res {
-                let (prefix_len, version) = detect_segment_head(&mut file).await?;
+                let (prefix_len, version) = match detect_segment_head(&mut file).await {
+                    Ok((prefix_len, version)) => (prefix_len, version),
+                    Err(_) => {
+                        // Header not recognized (e.g., all zeros from open_or_create
+                        // before initialize_first_segment wrote the XLOG page header,
+                        // or a freshly truncated segment). Fall back to the current
+                        // crypto configuration; for plaintext segments this means
+                        // prefix_len=0 and no decryption.
+                        let prefix_len = if self.crypto.is_some() {
+                            WAL_SEGMENT_PREFIX_LEN
+                        } else {
+                            0
+                        };
+                        (prefix_len, None)
+                    }
+                };
                 self.wal_segment_crypto = match version {
                     Some(v) => self.crypto_for_version(v).await?,
-                    None => None,
+                    None => self.crypto.clone(),
                 };
                 file.seek(SeekFrom::Start((xlogoff + prefix_len) as u64)).await?;
                 return Ok(Box::pin(file));
@@ -1152,13 +1221,22 @@ impl WalReader {
             let mut head_stream = read_object(&storage, &remote_wal_file_path, 0).await?;
             let mut head = [0u8; 8];
             let n = head_stream.read(&mut head).await?;
-            let (prefix_len, version) = match detect_segment_encryption(&head[..n])? {
-                SegmentEncryption::Plaintext => (0, None),
-                SegmentEncryption::Encrypted { version, prefix_len } => (prefix_len, Some(version)),
+            let (prefix_len, version) = match detect_segment_encryption(&head[..n]) {
+                Ok(SegmentEncryption::Plaintext) => (0, None),
+                Ok(SegmentEncryption::Encrypted { version, prefix_len }) => (prefix_len, Some(version)),
+                Err(_) => {
+                    // Header not recognized; fall back to current crypto configuration.
+                    let prefix_len = if self.crypto.is_some() {
+                        WAL_SEGMENT_PREFIX_LEN
+                    } else {
+                        0
+                    };
+                    (prefix_len, None)
+                }
             };
             self.wal_segment_crypto = match version {
                 Some(v) => self.crypto_for_version(v).await?,
-                None => None,
+                None => self.crypto.clone(),
             };
             return read_object(
                 &storage,

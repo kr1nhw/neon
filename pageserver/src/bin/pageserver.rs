@@ -93,9 +93,6 @@ fn main() -> anyhow::Result<()> {
     let workdir = workdir
         .canonicalize_utf8()
         .with_context(|| format!("Error opening workdir '{workdir}'"))?;
-    let key_service_url = arg_matches
-        .get_one::<String>("key-service-url")
-        .cloned();
     let key_service_token_file = arg_matches
         .get_one::<String>("key-service-token-file")
         .map(std::path::PathBuf::from);
@@ -116,7 +113,6 @@ fn main() -> anyhow::Result<()> {
         &identity_file_path,
         &cfg_file_path,
         &workdir,
-        key_service_url,
         key_service_token_file,
         key_cache_cfg,
     )?;
@@ -246,7 +242,6 @@ fn initialize_config(
     identity_file_path: &Utf8Path,
     cfg_file_path: &Utf8Path,
     workdir: &Utf8Path,
-    key_service_url: Option<String>,
     key_service_token_file: Option<std::path::PathBuf>,
     key_cache_cfg: neon_kms::CacheConfig,
 ) -> anyhow::Result<(&'static PageServerConf, ignored_fields::Paths)> {
@@ -303,15 +298,23 @@ fn initialize_config(
     };
 
     // M6 key-service mode: fetch plaintext DEKs from the storage controller
-    // (no direct KMS access). Configured via --key-service-url.
+    // (no direct KMS access). URL is derived from control_plane_api when
+    // key_service_token_file is present (K8s service discovery).
     let key_cache = Arc::new(neon_kms::KeyCache::new(
         key_cache_cfg.capacity,
         key_cache_cfg.ttl,
         key_cache_cfg.jitter,
     ));
-    let key_service = if let Some(ks_url) = key_service_url {
-        tracing::info!("using storage controller key service at {ks_url} (no direct KMS access)");
-        Some(neon_kms::KeyServiceClient::new(ks_url, key_service_token_file))
+    let key_service = if let Some(token_file) = key_service_token_file {
+        let Some(control_plane_api) = &config_toml.control_plane_api else {
+            anyhow::bail!(
+                "key-service-token-file is set but control_plane_api is not configured; \
+                 cannot derive key service URL"
+            );
+        };
+        let ks_url = neon_kms::derive_sc_base_url(control_plane_api);
+        tracing::info!("using storage controller key service at {ks_url} (derived from control_plane_api)");
+        Some(neon_kms::KeyServiceClient::new(ks_url.to_string(), Some(token_file)))
     } else {
         None
     };
@@ -1012,14 +1015,6 @@ fn cli() -> Command {
                 .long("enabled-features")
                 .action(ArgAction::SetTrue)
                 .help("Show enabled compile time features"),
-        )
-        .arg(
-            Arg::new("key-service-url")
-                .long("key-service-url")
-                .help(
-                    "Storage controller key-service URL (M6): fetch plaintext DEKs from the \
-                     storage controller instead of direct KMS",
-                ),
         )
         .arg(
             Arg::new("key-service-token-file")

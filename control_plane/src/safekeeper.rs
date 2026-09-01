@@ -17,13 +17,12 @@ use postgres_connection::PgConnectionConfig;
 use safekeeper_api::models::TimelineCreateRequest;
 use safekeeper_client::mgmt_api;
 use thiserror::Error;
-use url::Url;
 use utils::auth::{Claims, Scope};
 use utils::id::NodeId;
 
 use crate::background_process;
 use crate::local_env::{
-    ENV_SAFEKEEPER_ENCRYPTION, ENV_SAFEKEEPER_KEY_SERVICE_URL, EncryptionMode, LocalEnv,
+    ENV_SAFEKEEPER_ENCRYPTION, EncryptionMode, LocalEnv,
     SafekeeperConf,
 };
 
@@ -176,14 +175,13 @@ impl SafekeeperNode {
 
         // 结构化加密配置（替代旧的 NEON_SAFEKEEPER_EXTRA_ARGS 原始 argv 注入）：
         // 优先使用 .neon/config 中 SafekeeperConf 的类型化字段；环境变量
-        // NEON_SAFEKEEPER_ENCRYPTION / NEON_SAFEKEEPER_KEY_SERVICE_URL 仅作为
-        // 严格校验的覆盖通道，非法值直接 fail-fast，不再原样拼入命令行。
+        // NEON_SAFEKEEPER_ENCRYPTION 仅作为严格校验的覆盖通道，非法值直接
+        // fail-fast，不再原样拼入命令行。
+        // key-service URL 由 safekeeper 二进制从 --hcc-base-url 自动派生，
+        // neon_local 不再传递该参数。
         args.extend(encryption_args(
             &self.conf,
             std::env::var(ENV_SAFEKEEPER_ENCRYPTION).ok().as_deref(),
-            std::env::var(ENV_SAFEKEEPER_KEY_SERVICE_URL)
-                .ok()
-                .as_deref(),
         )?);
 
         let broker_endpoint = format!("{}", self.env.broker.client_url());
@@ -314,39 +312,14 @@ fn parse_encryption_override(raw: Option<&str>) -> anyhow::Result<Option<Encrypt
     }
 }
 
-/// Only http/https make sense for the storage controller key service; anything
-/// else (e.g. `file://`) would redirect key fetches to an unexpected endpoint.
-fn validate_key_service_url(url: &Url, source: &str) -> anyhow::Result<()> {
-    match url.scheme() {
-        "http" | "https" => Ok(()),
-        scheme => {
-            bail!("invalid {source} URL scheme {scheme:?} for {url}: only http/https are allowed")
-        }
-    }
-}
-
-/// Resolve the effective encryption configuration for a safekeeper node:
-/// `.neon/config` fields first, then typed environment overrides. Returns the
-/// controlled CLI arguments to pass to the safekeeper binary.
+/// Resolve the effective encryption configuration for a safekeeper node.
+/// The key-service URL is auto-derived from `--hcc-base-url` in the safekeeper
+/// binary, so we only pass the encryption flag and token file here.
 fn encryption_args(
     conf: &SafekeeperConf,
     encryption_override: Option<&str>,
-    key_service_url_override: Option<&str>,
 ) -> anyhow::Result<Vec<String>> {
     let encryption = parse_encryption_override(encryption_override)?.unwrap_or(conf.encryption);
-
-    let key_service_url = match key_service_url_override {
-        Some(raw) => {
-            let url = Url::parse(raw)
-                .with_context(|| format!("invalid {ENV_SAFEKEEPER_KEY_SERVICE_URL}={raw:?}"))?;
-            validate_key_service_url(&url, ENV_SAFEKEEPER_KEY_SERVICE_URL)?;
-            Some(url)
-        }
-        None => conf.key_service_url.clone(),
-    };
-    if let Some(url) = &key_service_url {
-        validate_key_service_url(url, "key_service_url")?;
-    }
 
     let mut args = Vec::new();
     match encryption {
@@ -358,30 +331,17 @@ fn encryption_args(
             args.push("--enable-encryption=false".to_owned());
         }
         EncryptionMode::Enabled => {
-            let Some(url) = &key_service_url else {
-                bail!(
-                    "safekeeper {}: encryption is enabled but key_service_url is not set \
-                     (set `encryption = \"enabled\"` and `key_service_url` in .neon/config, \
-                     or {ENV_SAFEKEEPER_KEY_SERVICE_URL})",
-                    conf.id
-                );
-            };
             args.push("--enable-encryption=true".to_owned());
-            args.extend(["--key-service-url".to_owned(), url.to_string()]);
             if let Some(token_file) = &conf.key_service_token_file {
                 args.extend(["--key-service-token-file".to_owned(), token_file.clone()]);
             }
         }
         EncryptionMode::Default => {
             // Follow the safekeeper binary's secure default (encryption on).
-            // Pass the URL when configured; without it the binary itself refuses
-            // to start (fail-fast) rather than silently falling back to plaintext.
-            if let Some(url) = &key_service_url {
-                args.push("--enable-encryption=true".to_owned());
-                args.extend(["--key-service-url".to_owned(), url.to_string()]);
-                if let Some(token_file) = &conf.key_service_token_file {
-                    args.extend(["--key-service-token-file".to_owned(), token_file.clone()]);
-                }
+            // The binary will auto-derive key-service URL from hcc_base_url.
+            // Pass token file when configured.
+            if let Some(token_file) = &conf.key_service_token_file {
+                args.extend(["--key-service-token-file".to_owned(), token_file.clone()]);
             }
         }
     }
@@ -392,99 +352,58 @@ fn encryption_args(
 mod tests {
     use super::*;
 
-    fn conf(encryption: EncryptionMode, url: Option<&str>) -> SafekeeperConf {
+    fn conf(encryption: EncryptionMode) -> SafekeeperConf {
         SafekeeperConf {
             encryption,
-            key_service_url: url.map(|u| Url::parse(u).unwrap()),
             ..Default::default()
         }
     }
 
     #[test]
     fn disabled_maps_to_plaintext_flag() {
-        let args = encryption_args(&conf(EncryptionMode::Disabled, None), None, None).unwrap();
+        let args = encryption_args(&conf(EncryptionMode::Disabled), None).unwrap();
         assert_eq!(args, vec!["--enable-encryption=false"]);
     }
 
     #[test]
-    fn enabled_requires_key_service_url() {
-        let err = encryption_args(&conf(EncryptionMode::Enabled, None), None, None).unwrap_err();
-        assert!(err.to_string().contains("key_service_url is not set"));
+    fn enabled_passes_encryption_flag() {
+        let args = encryption_args(&conf(EncryptionMode::Enabled), None).unwrap();
+        assert_eq!(args, vec!["--enable-encryption=true"]);
     }
 
     #[test]
-    fn enabled_with_url_passes_key_service_url() {
-        let args = encryption_args(
-            &conf(EncryptionMode::Enabled, Some("http://127.0.0.1:9002")),
-            None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            args,
-            vec![
-                "--key-service-url".to_owned(),
-                "http://127.0.0.1:9002/".to_owned()
-            ]
-        );
-    }
-
-    #[test]
-    fn default_passes_url_when_configured() {
-        let args = encryption_args(
-            &conf(EncryptionMode::Default, Some("https://sc:9002")),
-            None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            args,
-            vec![
-                "--key-service-url".to_owned(),
-                "https://sc:9002/".to_owned()
-            ]
-        );
-    }
-
-    #[test]
-    fn default_without_url_relies_on_binary_failfast() {
-        let args = encryption_args(&conf(EncryptionMode::Default, None), None, None).unwrap();
+    fn default_produces_no_args() {
+        let args = encryption_args(&conf(EncryptionMode::Default), None).unwrap();
         assert!(args.is_empty());
     }
 
     #[test]
+    fn enabled_with_token_file() {
+        let conf = SafekeeperConf {
+            encryption: EncryptionMode::Enabled,
+            key_service_token_file: Some("/path/to/token".to_owned()),
+            ..Default::default()
+        };
+        let args = encryption_args(&conf, None).unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "--enable-encryption=true".to_owned(),
+                "--key-service-token-file".to_owned(),
+                "/path/to/token".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
     fn env_override_disables_encryption() {
-        let args =
-            encryption_args(&conf(EncryptionMode::Default, None), Some("disabled"), None).unwrap();
+        let args = encryption_args(&conf(EncryptionMode::Default), Some("disabled")).unwrap();
         assert_eq!(args, vec!["--enable-encryption=false"]);
     }
 
     #[test]
     fn invalid_env_encryption_value_fails_fast() {
-        let err =
-            encryption_args(&conf(EncryptionMode::Default, None), Some("true"), None).unwrap_err();
+        let err = encryption_args(&conf(EncryptionMode::Default), Some("true")).unwrap_err();
         assert!(err.to_string().contains(ENV_SAFEKEEPER_ENCRYPTION));
-    }
-
-    #[test]
-    fn invalid_key_service_url_fails_fast() {
-        let err = encryption_args(
-            &conf(EncryptionMode::Default, None),
-            None,
-            Some("not a url"),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains(ENV_SAFEKEEPER_KEY_SERVICE_URL));
-    }
-
-    #[test]
-    fn non_http_scheme_rejected() {
-        let err = encryption_args(
-            &conf(EncryptionMode::Enabled, None),
-            None,
-            Some("file:///tmp/keys"),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("only http/https are allowed"));
     }
 }

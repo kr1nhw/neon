@@ -1,4 +1,4 @@
-﻿//! M6 key-service client: fetch plaintext DEKs from the storage controller
+//! M6 key-service client: fetch plaintext DEKs from the storage controller
 //! instead of talking to the KMS directly (S-5 / key-service mode).
 //!
 //! **Key-material hygiene**: the plaintext DEK is parsed and used only in
@@ -18,15 +18,34 @@ use base64::Engine;
 use reqwest::StatusCode;
 use std::path::PathBuf;
 use std::time::Duration;
+use url::Url;
+
+/// Derive the storage-controller base URL from `control_plane_api`.
+///
+/// `control_plane_api` includes a path prefix (e.g. `/upcall/v1/`),
+/// while the key-service endpoints live at the root (`/internal/tenant-keys/...`).
+/// This helper strips the path so the result can be passed to [`KeyServiceClient::new`].
+///
+/// # Examples
+/// ```ignore
+/// let api = Url::parse("http://sc:1234/upcall/v1/").unwrap();
+/// let base = derive_sc_base_url(&api);
+/// assert_eq!(base.as_str(), "http://sc:1234/");
+/// ```
+pub fn derive_sc_base_url(control_plane_api: &Url) -> Url {
+    let mut base = control_plane_api.clone();
+    base.set_path("");
+    base
+}
 
 /// Client for the storage controller's internal tenant-key endpoint.
 #[derive(Clone, Debug)]
 pub struct KeyServiceClient {
     endpoint: String,
     http: reqwest::Client,
-    /// 搴旂敤 JWT 浠ょ墝鏂囦欢锛圔17锛夛細绛惧彂鏂癸紙鎺у埗闈?绠＄悊闈級鎸佺閽ョ鍙?
-    /// `scope=admin` 鐨?JWT锛孲C 閰嶅叕閽ラ獙璇侊紱鑺傜偣姣忔璇锋眰鍓嶉噸璇讳互鏀寔杞崲銆?
-    /// `None` = 涓嶆敞鍏?Authorization 澶达紙dev 鏃犻壌鏉冩ā寮忓吋瀹癸級銆?
+    /// 应用 JWT 令牌文件（B17）：签发方（控制面/管理面）持私钥签发
+    /// `scope=admin` 的 JWT，SC 配公钥验证；节点每次请求前重读以支持轮换。
+    /// `None` = 不注入 Authorization 头（dev 无鉴权模式兼容）。
     token_file: Option<PathBuf>,
 }
 
@@ -42,9 +61,9 @@ impl KeyServiceClient {
         }
     }
 
-    /// 璇诲彇骞舵牸寮忓寲 `Authorization: Bearer <token>` 澶淬€?
+    /// 读取并格式化 `Authorization: Bearer <token>` 头。
     ///
-    /// token 鏂囦欢閰嶇疆浜嗕絾璇诲彇澶辫触鏃惰繑鍥為敊璇€斺€斿畞鍙け璐ワ紝涔熶笉闈欓粯鍙戞湭閴存潈璇锋眰銆?
+    /// token 文件配置了但读取失败时返回错误——宁可失败，也不静默发未鉴权请求。
     fn bearer_header(&self) -> anyhow::Result<Option<String>> {
         let Some(path) = &self.token_file else {
             return Ok(None);
@@ -144,12 +163,11 @@ impl KeyServiceClient {
         }
         let v: serde_json::Value = serde_json::from_str(&text)
             .with_context(|| format!("parse key service response: {text}"))?;
-        let b64 = v["plain_key"]
+        let hex_str = v["plain_key"]
             .as_str()
             .context("plain_key missing in key service response")?;
-        let key = base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .context("decode plain_key (base64)")?;
+        let key = hex::decode(hex_str)
+            .context("decode plain_key (hex)")?;
         if key.len() != 32 {
             anyhow::bail!(
                 "key service returned {} bytes for tenant {tenant_hex}, expected 32",

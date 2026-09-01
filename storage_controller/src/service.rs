@@ -385,10 +385,10 @@ pub struct Config {
     // This JWT token will be used to authenticate with other storage controller instances
     pub peer_jwt_token: Option<String>,
 
-    /// Base URL of lakebase-admin (management plane). When set, SC may fetch
-    /// plaintext DEKs on demand from its decrypt endpoint when the local LRU
-    /// cache misses.
-    pub lakebase_admin_url: Option<String>,
+    /// Base URL of lakebase-admin (management plane). SC may fetch plaintext
+    /// DEKs on demand from its decrypt endpoint when the local LRU cache misses.
+    /// Defaults to K8s service DNS: http://lakebase-admin:8080
+    pub lakebase_admin_url: String,
 
     /// Optional bearer token for the lakebase-admin decrypt endpoint.
     pub lakebase_admin_token: Option<String>,
@@ -587,8 +587,11 @@ pub struct Service {
     /// In-memory plaintext DEK LRU (never persisted to the database).
     key_material_cache: Arc<crate::key_material::KeyMaterialCache>,
 
-    /// lakebase-admin decrypt client for LRU-miss refill (optional).
-    lakebase_admin: Option<crate::key_material::LakebaseAdminClient>,
+    /// 租户级加密开关缓存，避免对未加密租户重复调用 decrypt。
+    encryption_enabled_cache: Arc<crate::key_material::EncryptionEnabledCache>,
+
+    /// lakebase-admin decrypt client for LRU-miss refill.
+    lakebase_admin: crate::key_material::LakebaseAdminClient,
 
     /// Handle for the step down background task if one was ever requested
     step_down_barrier: OnceLock<tokio::sync::watch::Receiver<Option<GlobalObservedState>>>,
@@ -859,8 +862,8 @@ impl Service {
             return Ok(());
         }
 
-        let key_b64 = base64::engine::general_purpose::STANDARD.encode(plain_key);
-        let body = serde_json::json!({ "key": key_b64, "key_version": key_version });
+        let key_hex = hex::encode(plain_key);
+        let body = serde_json::json!({ "key": key_hex, "key_version": key_version });
 
         // Phase 1（无锁）：为每个 neon tenant 解析 safekeeper 集合（sk_set，DB 查询）。
         let mut pending: Vec<(utils::id::TenantId, String, Vec<utils::id::NodeId>)> = Vec::new();
@@ -969,22 +972,61 @@ impl Service {
         key_version: i32,
         requester: String,
     ) -> anyhow::Result<Option<(String, String, Vec<u8>)>> {
-        let Some((lakebase, key_id)) = self
+        // 步骤 1: 查数据库获取映射 + 加密状态（持久化）。
+        let Some((lakebase, encryption_enabled)) = self
+            .persistence
+            .get_tenant_encryption_status(&neon_tenant_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+
+        // 步骤 2: 如果加密状态未知（NULL），调 encryption-info 接口并回填数据库。
+        let encryption_enabled = match encryption_enabled {
+            Some(enabled) => enabled,
+            None => {
+                // 先查内存缓存（加速层）。
+                if let Some(cached) = self.encryption_enabled_cache.get(&lakebase) {
+                    // 缓存命中，回填数据库。
+                    self.persistence
+                        .update_encryption_enabled(&neon_tenant_id, cached)
+                        .await?;
+                    cached
+                } else {
+                    // 缓存 miss，调 encryption-info 接口。
+                    let enabled = self.lakebase_admin.fetch_encryption_info(&lakebase).await?;
+                    // 回填内存缓存 + 数据库。
+                    self.encryption_enabled_cache.insert(&lakebase, enabled);
+                    self.persistence
+                        .update_encryption_enabled(&neon_tenant_id, enabled)
+                        .await?;
+                    enabled
+                }
+            }
+        };
+
+        // 步骤 3: 租户未开启加密，返回 None（404）。
+        if !encryption_enabled {
+            return Ok(None);
+        }
+
+        // 步骤 4: 加密已开启，查密钥版本（需要 key_id）。
+        let Some((_, key_id)) = self
             .persistence
             .get_tenant_key_metadata(&neon_tenant_id, key_version)
             .await?
         else {
             return Ok(None);
         };
-        // 先查内存 LRU；miss 时经 lakebase-admin decrypt 按需获取并回填。
+
+        // 步骤 5: 查内存 LRU；miss 时经 lakebase-admin decrypt 按需获取并回填。
         let plain_key = match self.key_material_cache.get(&lakebase, key_version) {
             Some(key) => key,
             None => {
-                let Some(client) = &self.lakebase_admin else {
-                    // lakebase-admin 未配置：无法按需取明文，返回 None（节点 404）。
-                    return Ok(None);
-                };
-                let (_kid, _ver, key) = client.fetch_plain_key(&lakebase, key_version).await?;
+                let (_kid, _ver, key) = self
+                    .lakebase_admin
+                    .fetch_plain_key(&lakebase, key_version)
+                    .await?;
                 self.key_material_cache
                     .insert(&lakebase, key_version, key.clone());
                 key
@@ -1007,9 +1049,9 @@ impl Service {
         &self,
         neon_tenant_id: [u8; 16],
     ) -> anyhow::Result<Option<i32>> {
-        let Some(lakebase) = self
+        let Some((lakebase, _encryption_enabled)) = self
             .persistence
-            .get_lakebase_tenant_for_neon(&neon_tenant_id)
+            .get_tenant_encryption_status(&neon_tenant_id)
             .await?
         else {
             return Ok(None);
@@ -2158,16 +2200,13 @@ impl Service {
 
         let key_material_cache =
             Arc::new(crate::key_material::KeyMaterialCache::new(config.key_material_cache_capacity));
-        let lakebase_admin = config
-            .lakebase_admin_url
-            .as_ref()
-            .map(|url| {
-                crate::key_material::LakebaseAdminClient::new(
-                    url.clone(),
-                    config.lakebase_admin_token.clone(),
-                )
-            })
-            .transpose()?;
+        let encryption_enabled_cache = Arc::new(crate::key_material::EncryptionEnabledCache::new(
+            config.key_material_cache_capacity,
+        ));
+        let lakebase_admin = crate::key_material::LakebaseAdminClient::new(
+            config.lakebase_admin_url.clone(),
+            config.lakebase_admin_token.clone(),
+        )?;
 
         let this = Arc::new(Self {
             inner: Arc::new(std::sync::RwLock::new(ServiceState::new(
@@ -2202,6 +2241,7 @@ impl Service {
             node_op_locks: Default::default(),
             http_client,
             key_material_cache,
+            encryption_enabled_cache,
             lakebase_admin,
             step_down_barrier: Default::default(),
         });

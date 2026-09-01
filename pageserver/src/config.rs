@@ -515,8 +515,10 @@ impl PageServerConf {
             test_remote_failures_probability,
             ondemand_download_behavior_treat_error_as_warn,
             background_task_maximum_delay,
-            control_plane_api: control_plane_api
-                .ok_or_else(|| anyhow::anyhow!("`control_plane_api` must be set"))?,
+            control_plane_api: control_plane_api.unwrap_or_else(|| {
+                Url::parse("http://storage-controller:1234/upcall/v1/")
+                    .expect("default control_plane_api is valid")
+            }),
             control_plane_emergency_mode,
             heatmap_upload_concurrency,
             secondary_download_concurrency,

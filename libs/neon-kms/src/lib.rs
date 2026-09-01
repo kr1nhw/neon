@@ -17,7 +17,7 @@ pub mod key_service;
 mod metrics;
 
 pub use key_cache::{CacheConfig, KeyCache, KeyId};
-pub use key_service::KeyServiceClient;
+pub use key_service::{KeyServiceClient, derive_sc_base_url};
 
 use sha2::{Digest, Sha256};
 

@@ -26,7 +26,7 @@ use control_plane::endpoint_storage::{ENDPOINT_STORAGE_DEFAULT_ADDR, EndpointSto
 use control_plane::local_env;
 use control_plane::local_env::{
     EncryptionMode, EndpointStorageConf, InitForceMode, LocalEnv, NeonBroker, NeonLocalInitConf,
-    NeonLocalInitPageserverConf, SafekeeperConf,
+    NeonLocalInitPageserverConf, NeonStorageControllerConf, SafekeeperConf,
 };
 use control_plane::pageserver::PageServerNode;
 use control_plane::safekeeper::SafekeeperNode;
@@ -123,15 +123,15 @@ struct InitCmdArgs {
     #[clap(long, value_enum, default_value = "default")]
     safekeeper_encryption: EncryptionMode,
 
-    /// Storage controller key-service URL for the safekeepers created by this
-    /// init (required when safekeeper encryption is enabled).
-    #[clap(long)]
-    safekeeper_key_service_url: Option<url::Url>,
-
     /// Force initialization even if the repository is not empty.
     #[clap(long, default_value = "must-not-exist")]
     #[arg(value_parser)]
     force: InitForceMode,
+
+    /// URL of the lakebase-admin (management plane) service for DEK on-demand fetch.
+    /// Passed to storage_controller as --lakebase-admin-url.
+    #[clap(long)]
+    lakebase_admin_url: Option<String>,
 }
 
 /// Start pageserver and safekeepers.
@@ -971,12 +971,10 @@ fn handle_init(args: &InitCmdArgs) -> anyhow::Result<LocalEnv> {
                 "Cannot specify both --num-pageservers and --config, use key `pageservers` in the --config file instead"
             );
         }
-        if args.safekeeper_encryption != EncryptionMode::Default
-            || args.safekeeper_key_service_url.is_some()
-        {
+        if args.safekeeper_encryption != EncryptionMode::Default {
             bail!(
-                "Cannot specify --safekeeper-encryption/--safekeeper-key-service-url together \
-                 with --config, use keys `encryption` / `key_service_url` in the --config file \
+                "Cannot specify --safekeeper-encryption together \
+                 with --config, use key `encryption` in the --config file \
                  instead"
             );
         }
@@ -1001,7 +999,6 @@ fn handle_init(args: &InitCmdArgs) -> anyhow::Result<LocalEnv> {
                 pg_port: DEFAULT_SAFEKEEPER_PG_PORT,
                 http_port: DEFAULT_SAFEKEEPER_HTTP_PORT,
                 encryption: args.safekeeper_encryption,
-                key_service_url: args.safekeeper_key_service_url.clone(),
                 ..Default::default()
             }],
             pageservers: (0..args.num_pageservers.unwrap_or(1))
@@ -1019,7 +1016,6 @@ fn handle_init(args: &InitCmdArgs) -> anyhow::Result<LocalEnv> {
                         pg_auth_type: AuthType::Trust,
                         http_auth_type: AuthType::Trust,
                         grpc_auth_type: AuthType::Trust,
-                        key_service_url: None,
                         key_service_token_file: None,
                         other: Default::default(),
                         // Typical developer machines use disks with slow fsync, and we don't care
@@ -1034,7 +1030,10 @@ fn handle_init(args: &InitCmdArgs) -> anyhow::Result<LocalEnv> {
             pg_distrib_dir: None,
             neon_distrib_dir: None,
             default_tenant_id: TenantId::from_array(std::array::from_fn(|_| 0)),
-            storage_controller: None,
+            storage_controller: args.lakebase_admin_url.as_ref().map(|url| NeonStorageControllerConf {
+                lakebase_admin_url: Some(url.clone()),
+                ..Default::default()
+            }),
             control_plane_hooks_api: None,
             generate_local_ssl_certs: false,
         }

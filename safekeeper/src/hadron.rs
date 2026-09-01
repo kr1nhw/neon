@@ -113,57 +113,44 @@ async fn send_safekeeper_register_request(
 
 /// Registers this safe keeper with the HCC.
 pub async fn register(conf: &SafeKeeperConf) -> Result<()> {
-    match conf.hcc_base_url.as_ref() {
-        None => {
-            tracing::info!("HCC base URL is not set, skipping registration");
-            Ok(())
-        }
-        Some(hcc_base_url) => {
-            // The following operations acquiring the auth token and the node IP address both read environment
-            // variables. It's fine for now as this `register()` function is only called once during startup.
-            // If we start to talk to HCC more regularly in the safekeeper we should probably consider
-            // refactoring things into a "HadronClusterCoordinatorClient" struct.
-            let auth_token = get_hcc_auth_token();
-            let node_ip_addr =
-                ip_address::read_node_ip_addr_from_env().expect("Error reading node IP address.");
+    // The following operations acquiring the auth token and the node IP address both read environment
+    // variables. It's fine for now as this `register()` function is only called once during startup.
+    // If we start to talk to HCC more regularly in the safekeeper we should probably consider
+    // refactoring things into a "HadronClusterCoordinatorClient" struct.
+    let auth_token = get_hcc_auth_token();
+    let node_ip_addr =
+        ip_address::read_node_ip_addr_from_env().expect("Error reading node IP address.");
 
-            let request = build_node_registeration_request(conf, node_ip_addr)?;
-            let cancel = CancellationToken::new();
-            let request_url = hcc_base_url.clone().join("/hadron-internal/v1/sk")?;
+    let request = build_node_registeration_request(conf, node_ip_addr)?;
+    let cancel = CancellationToken::new();
+    let request_url = conf.hcc_base_url.clone().join("/hadron-internal/v1/sk")?;
 
-            backoff::retry(
-                || async {
-                    send_safekeeper_register_request(&request_url, &auth_token, &request).await
-                },
-                |_| false,
-                3,
-                u32::MAX,
-                "Calling the HCC safekeeper register API",
-                &cancel,
-            )
-            .await
-            .ok_or(anyhow::anyhow!(
-                "Error in forever retry loop. This error should never be surfaced."
-            ))?
-        }
-    }
+    backoff::retry(
+        || async {
+            send_safekeeper_register_request(&request_url, &auth_token, &request).await
+        },
+        |_| false,
+        3,
+        u32::MAX,
+        "Calling the HCC safekeeper register API",
+        &cancel,
+    )
+    .await
+    .ok_or(anyhow::anyhow!(
+        "Error in forever retry loop. This error should never be surfaced."
+    ))?
 }
 
 async fn safekeeper_list_timelines_request(
     conf: &SafeKeeperConf,
 ) -> Result<pageserver_api::controller_api::SafekeeperTimelinesResponse> {
-    if conf.hcc_base_url.is_none() {
-        tracing::info!("HCC base URL is not set, skipping registration");
-        return Err(anyhow::anyhow!("HCC base URL is not set"));
-    }
-
     // The following operations acquiring the auth token and the node IP address both read environment
     // variables. It's fine for now as this `register()` function is only called once during startup.
     // If we start to talk to HCC more regularly in the safekeeper we should probably consider
     // refactoring things into a "HadronClusterCoordinatorClient" struct.
     let auth_token = get_hcc_auth_token();
     let method = format!("/control/v1/safekeeper/{}/timelines", conf.my_id.0);
-    let request_url = conf.hcc_base_url.as_ref().unwrap().clone().join(&method)?;
+    let request_url = conf.hcc_base_url.clone().join(&method)?;
 
     let client = reqwest::Client::new();
     let mut req_builder = client
