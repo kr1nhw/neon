@@ -3,7 +3,6 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use base64::Engine as _;
 use control_plane::storage_controller::{AttachHookRequest, InspectRequest};
 use futures::Future;
 use http_utils::endpoint::{
@@ -94,12 +93,6 @@ fn audit_requester(claims: &utils::auth::Claims) -> String {
             .unwrap_or_else(|| "-".to_string()),
         claims.scope
     )
-}
-
-fn decode_b64_field(value: &str, field: &str) -> Result<Vec<u8>, ApiError> {
-    base64::engine::general_purpose::STANDARD
-        .decode(value)
-        .map_err(|e| ApiError::BadRequest(anyhow::anyhow!("invalid base64 in {field}: {e}")))
 }
 
 fn decode_hex_field(value: &str, field: &str) -> Result<Vec<u8>, ApiError> {

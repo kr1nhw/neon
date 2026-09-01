@@ -130,6 +130,7 @@ pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
     // `NeonControlPlaneClient` from `&backend` (which is still alive here).
     if config.lakebase_key_refresh {
         if let auth::Backend::ControlPlane(cp, _) = &backend {
+            #[allow(irrefutable_let_patterns)]
             if let ControlPlaneClient::ProxyV1(api) = &**cp {
                 if let Some(db_id) = params.get("database").map(ToString::to_string) {
                     let client = api.clone();

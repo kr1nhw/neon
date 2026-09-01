@@ -29,10 +29,10 @@
 use crate::config::ObsConfig;
 use crate::error::Cancelled;
 pub(super) use crate::metrics::RequestKind;
-use crate::metrics::{AttemptOutcome, start_counting_cancelled_wait, start_measuring_requests};
+use crate::metrics::{start_counting_cancelled_wait, start_measuring_requests};
 use crate::{
     ConcurrencyLimiter, Download, DownloadError, DownloadOpts, Listing, ListingMode,
-    ListingObject, MAX_KEYS_PER_DELETE_OBS, REMOTE_STORAGE_PREFIX_SEPARATOR, RemotePath,
+    ListingObject, REMOTE_STORAGE_PREFIX_SEPARATOR, RemotePath,
     RemoteStorage, StorageMetadata, TimeTravelError, TimeoutOrCancel,
 };
 
@@ -290,6 +290,7 @@ pub struct OBSBucket {
     credentials: Arc<dyn ObsCredentialProvider>,
     bucket_name: String,
     endpoint: String,
+    #[allow(dead_code)]
     bucket_region: String,
     prefix_in_bucket: Option<String>,
     max_keys_per_list: i32,
@@ -1291,6 +1292,7 @@ struct ObsDeleteError {
     #[serde(rename = "Key")]
     key: String,
     #[serde(rename = "Code")]
+    #[allow(dead_code)]
     code: String,
     #[serde(rename = "Message")]
     message: String,

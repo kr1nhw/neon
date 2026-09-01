@@ -14,7 +14,6 @@
 //! Shared by safekeeper and pageserver.
 
 use anyhow::{Context, Result};
-use base64::Engine;
 use reqwest::StatusCode;
 use std::path::PathBuf;
 use std::time::Duration;
