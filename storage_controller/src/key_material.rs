@@ -70,7 +70,7 @@ impl EncryptionEnabledCache {
 
     pub(crate) fn get(&self, lakebase_tenant_id: &str) -> Option<bool> {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        guard.get(&lakebase_tenant_id.to_string()).copied()
+        guard.get(lakebase_tenant_id).copied()
     }
 
     pub(crate) fn insert(&self, lakebase_tenant_id: &str, enabled: bool) {
