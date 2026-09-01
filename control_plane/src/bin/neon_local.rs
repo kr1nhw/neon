@@ -127,6 +127,11 @@ struct InitCmdArgs {
     #[clap(long, default_value = "must-not-exist")]
     #[arg(value_parser)]
     force: InitForceMode,
+
+    /// URL of the lakebase-admin (management plane) service for DEK on-demand fetch.
+    /// Passed to storage_controller as --lakebase-admin-url.
+    #[clap(long)]
+    lakebase_admin_url: Option<String>,
 }
 
 /// Start pageserver and safekeepers.
@@ -1025,7 +1030,10 @@ fn handle_init(args: &InitCmdArgs) -> anyhow::Result<LocalEnv> {
             pg_distrib_dir: None,
             neon_distrib_dir: None,
             default_tenant_id: TenantId::from_array(std::array::from_fn(|_| 0)),
-            storage_controller: None,
+            storage_controller: args.lakebase_admin_url.as_ref().map(|url| NeonStorageControllerConf {
+                lakebase_admin_url: Some(url.clone()),
+                ..Default::default()
+            }),
             control_plane_hooks_api: None,
             generate_local_ssl_certs: false,
         }

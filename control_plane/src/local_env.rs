@@ -220,6 +220,10 @@ pub struct NeonStorageControllerConf {
 
     #[serde(with = "humantime_serde")]
     pub shard_split_request_timeout: Option<Duration>,
+
+    /// URL of the lakebase-admin (management plane) service for DEK on-demand fetch.
+    /// When set, storage_controller uses it for LRU-miss key lookups.
+    pub lakebase_admin_url: Option<String>,
 }
 
 impl NeonStorageControllerConf {
@@ -254,6 +258,7 @@ impl Default for NeonStorageControllerConf {
             posthog_config: None,
             kick_secondary_downloads: None,
             shard_split_request_timeout: None,
+            lakebase_admin_url: None,
         }
     }
 }

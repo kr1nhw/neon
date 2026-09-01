@@ -569,6 +569,10 @@ impl StorageController {
             args.push(format!("--kick-secondary-downloads={value}"));
         }
 
+        if let Some(lakebase_admin_url) = &self.config.lakebase_admin_url {
+            args.push(format!("--lakebase-admin-url={lakebase_admin_url}"));
+        }
+
         if let Some(ssl_ca_file) = self.env.ssl_ca_cert_path() {
             args.push(format!("--ssl-ca-file={}", ssl_ca_file.to_str().unwrap()));
         }
