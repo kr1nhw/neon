@@ -10,8 +10,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine as _;
 use bytes::Bytes;
 use enumset::EnumSet;
 use futures::future::join_all;
@@ -1333,7 +1331,7 @@ async fn encryption_health_handler(
 /// M6 推入式下发通道：接收外部推送的明文 DEK 并写入 KeyCache。
 #[derive(serde::Deserialize)]
 struct LakebaseKeyIngestRequest {
-    /// base64 编码的 DEK 明文（必须恰好 32B = AES-256；DEK 固定 32B，D-M4-3）
+    /// hex 编码的 DEK 明文（必须恰好 32B = AES-256；DEK 固定 32B，D-M4-3）
     key: String,
     /// 可选：切换指令——将本版本设为该租户的当前 DEK 版本
     #[serde(default)]
@@ -1350,9 +1348,8 @@ async fn lakebase_key_ingest_handler(
     let body = json_request::<LakebaseKeyIngestRequest>(&mut request).await?;
     let state = get_state(&request);
     let effective_version = body.key_version.unwrap_or(key_version);
-    let key = BASE64
-        .decode(&body.key)
-        .map_err(|e| ApiError::BadRequest(anyhow::anyhow!("invalid base64 key: {e}")))?;
+    let key = hex::decode(&body.key)
+        .map_err(|e| ApiError::BadRequest(anyhow::anyhow!("invalid hex key: {e}")))?;
     if key.len() != 32 {
         return Err(ApiError::BadRequest(anyhow::anyhow!(
             "key material must be exactly 32 bytes, got {}",

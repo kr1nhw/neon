@@ -9,7 +9,7 @@
 //!
 //! The storage controller exposes
 //! `GET /internal/tenant-keys/{neon_tenant_id}/versions/{key_version}`
-//! returning the base64 plaintext DEK (registered via
+//! returning the hex-encoded plaintext DEK (registered via
 //! `PUT /internal/lakebase-keys/...` + `PUT /internal/tenant-key-mapping/...`).
 //! Shared by safekeeper and pageserver.
 
@@ -287,12 +287,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetch_plain_key_parses_base64_dek() {
+    async fn fetch_plain_key_parses_hex_dek() {
         let dek = [0x42u8; 32];
         let body = json!({
             "key_version": 1,
             "key_id": "tdk",
-            "plain_key": base64::engine::general_purpose::STANDARD.encode(&dek),
+            "plain_key": hex::encode(&dek),
         })
         .to_string();
         let endpoint = serve_once(body, 200).await;
