@@ -907,7 +907,10 @@ impl Service {
                             format!("{}{path}", node.base_url()),
                             self.config.pageserver_jwt_token.clone(),
                         ));
-                    } else if let Some(sk) = state.safekeepers.get(&nid) {
+                    }
+                    // 独立 if：safekeeper 与 pageserver 可能共享 NodeId（neon_local 本地模拟），
+                    // 不能互斥，否则同 id 下 safekeeper 会被 pageserver 遮蔽而收不到推送。
+                    if let Some(sk) = state.safekeepers.get(&nid) {
                         targets.push((
                             format!("{}{path}", sk.base_url()),
                             self.config.safekeeper_jwt_token.clone(),
