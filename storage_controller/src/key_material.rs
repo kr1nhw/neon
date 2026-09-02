@@ -16,6 +16,7 @@ use std::num::NonZeroUsize;
 use std::sync::RwLock;
 use std::time::Duration;
 use anyhow::Context;
+use reqwest::StatusCode;
 use zeroize::Zeroizing;
 
 /// Bounded LRU of plaintext DEKs, keyed by `(lakebase_tenant_id, key_version)`.
@@ -168,6 +169,11 @@ impl LakebaseAdminClient {
             .with_context(|| format!("lakebase-admin encryption-info GET {url}"))?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
+
+        // 404 = 租户在 lakebase-admin 中不存在（升级前的旧租户）→ 未加密
+        if status == StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
         if !status.is_success() {
             let brief: String = text.chars().take(200).collect();
             anyhow::bail!("lakebase-admin encryption-info: HTTP {status}: {brief}");
