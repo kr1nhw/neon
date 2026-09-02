@@ -123,6 +123,11 @@ struct InitCmdArgs {
     #[clap(long, value_enum, default_value = "default")]
     safekeeper_encryption: EncryptionMode,
 
+    /// Encryption mode for the pageservers created by this init
+    /// (default: follow the pageserver binary's secure default).
+    #[clap(long, value_enum, default_value = "default")]
+    pageserver_encryption: EncryptionMode,
+
     /// Force initialization even if the repository is not empty.
     #[clap(long, default_value = "must-not-exist")]
     #[arg(value_parser)]
@@ -1017,6 +1022,7 @@ fn handle_init(args: &InitCmdArgs) -> anyhow::Result<LocalEnv> {
                         http_auth_type: AuthType::Trust,
                         grpc_auth_type: AuthType::Trust,
                         key_service_token_file: None,
+                        encryption: args.pageserver_encryption,
                         other: Default::default(),
                         // Typical developer machines use disks with slow fsync, and we don't care
                         // about data integrity: disable disk syncs.
