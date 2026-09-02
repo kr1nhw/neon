@@ -321,13 +321,13 @@ impl PageServerNode {
         let mut args: Vec<String> = vec!["-D".to_string(), datadir_path_str.to_string()];
         // Layer blob encryption: explicit CLI flag derived from the structured config.
         // (The pageserver derives its key-service URL from control_plane_api at runtime.)
-        match self.conf.encryption {
-            crate::local_env::EncryptionMode::Enabled => args.push("--enable-encryption=true".to_owned()),
-            crate::local_env::EncryptionMode::Disabled => args.push("--enable-encryption=false".to_owned()),
-            crate::local_env::EncryptionMode::Default => {
-                // Follow the pageserver binary's secure default (no encryption unless
-                // the binary itself defaults otherwise).
-            }
+        // NOTE: pageserver's --enable-encryption is a SetTrue boolean flag (takes no value);
+        // encryption is off by default, so only Enabled needs a flag.
+        if matches!(
+            self.conf.encryption,
+            crate::local_env::EncryptionMode::Enabled
+        ) {
+            args.push("--enable-encryption".to_owned());
         }
         // key-service token file (URL is now derived from control_plane_api at runtime)
         if let Some(token_file) = &self.conf.key_service_token_file {
