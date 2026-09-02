@@ -2274,6 +2274,7 @@ impl Service {
         let lakebase_admin = crate::key_material::LakebaseAdminClient::new(
             config.lakebase_admin_url.clone(),
             config.lakebase_admin_token.clone(),
+            &config.ssl_ca_certs,
         )?;
 
         let this = Arc::new(Self {

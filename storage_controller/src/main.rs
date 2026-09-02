@@ -13,7 +13,6 @@ use hyper0::Uri;
 use metrics::BuildInfo;
 use metrics::launch_timestamp::LaunchTimestamp;
 use pageserver_api::config::PostHogConfig;
-use reqwest::Certificate;
 use storage_controller::http::make_router;
 use storage_controller::metrics::preinitialize_metrics;
 use storage_controller::persistence::Persistence;
@@ -430,14 +429,9 @@ async fn async_main() -> anyhow::Result<()> {
         }
     }
 
-    let ssl_ca_certs = match args.ssl_ca_file.as_ref() {
-        Some(ssl_ca_file) => {
-            tracing::info!("Using ssl root CA file: {ssl_ca_file:?}");
-            let buf = tokio::fs::read(ssl_ca_file).await?;
-            Certificate::from_pem_bundle(&buf)?
-        }
-        None => Vec::new(),
-    };
+    let ssl_ca_certs =
+        storage_controller::load_root_cas(args.ssl_ca_file.as_deref().map(|p| p.as_std_path()))
+            .await?;
 
     let posthog_config = if let Ok(json) = std::env::var(POSTHOG_CONFIG_ENV) {
         let res: Result<PostHogConfig, _> = serde_json::from_str(&json);
