@@ -524,7 +524,6 @@ async fn main() -> anyhow::Result<()> {
         key_service,
         key_cache,
         key_cache_sweep_interval: key_cache_cfg.sweep_interval,
-        key_versions: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
     });
 
     // initialize sentry if SENTRY_DSN is provided

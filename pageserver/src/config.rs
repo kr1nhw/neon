@@ -277,10 +277,6 @@ pub struct PageServerConf {
     /// `SafeKeeperConf::key_cache_sweep_interval`.
     pub key_cache_sweep_interval: Option<Duration>,
 
-    /// Per-tenant current DEK version (updated by ingest switch directives;
-    /// empty = unknown, resolved lazily from the storage controller).
-    pub key_versions: Arc<RwLock<HashMap<TenantId, u32>>>,
-
     /// Per-tenant key rotation records (previous/current version + switch LSN),
     /// used by compaction to pick the encryption version per blob LSN.
     pub key_rotations: Arc<RwLock<HashMap<TenantId, KeyRotation>>>,
@@ -543,7 +539,6 @@ impl PageServerConf {
             key_service,
             key_cache,
             key_cache_sweep_interval,
-            key_versions: Arc::new(RwLock::new(HashMap::new())),
             key_rotations: Arc::new(RwLock::new(HashMap::new())),
 
             // ------------------------------------------------------------
@@ -685,17 +680,13 @@ impl PageServerConf {
         tenant_id: &TenantId,
     ) -> anyhow::Result<Option<Arc<crate::encryption::layer::LayerCrypto>>> {
         if let Some(ks) = &self.key_service {
-            let version = match self.current_key_version(tenant_id) {
+            // 查询 SC current 判断租户是否加密：404 = 未加密 → layer 明文
+            // （与旧格式兼容，不返回错误）。当前项目版本不轮换，版本号恒为 1。
+            let version = match self.refresh_current_key_version(tenant_id).await? {
                 Some(v) => v,
-                None => match self.refresh_current_key_version(tenant_id).await? {
-                    Some(v) => v,
-                    // 租户未加密（SC 返回 404），layer 保持明文（与旧格式兼容）
-                    None => return Ok(None),
-                },
+                None => return Ok(None),
             };
-            let dk = self
-                .key_service_data_key(tenant_id, version)
-                .await?;
+            let dk = self.key_service_data_key(tenant_id, version).await?;
             let resolver = crate::encryption::layer::LayerKeyResolver::new(
                 ks.clone(),
                 self.key_cache.clone(),
@@ -709,23 +700,15 @@ impl PageServerConf {
         }
     }
 
-    /// Current DEK version for a tenant; `None` when no switch directive has
-    /// been applied yet (caller may query the storage controller).
-    pub fn current_key_version(&self, tenant_id: &TenantId) -> Option<u32> {
-        self.key_versions
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(tenant_id)
-            .copied()
-    }
-
     /// Record/switch the tenant's current DEK version (ingest switch directive).
     pub fn set_current_key_version(&self, tenant_id: TenantId, version: u32) {
-        let previous = self.current_key_version(&tenant_id).unwrap_or(1);
-        self.key_versions
-            .write()
+        let previous = self
+            .key_rotations
+            .read()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(tenant_id, version);
+            .get(&tenant_id)
+            .map(|r| r.current)
+            .unwrap_or(1);
         self.key_rotations
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -763,7 +746,7 @@ impl PageServerConf {
     }
 
     /// Cold-start recovery: query the storage controller for the tenant's
-    /// current version and cache it locally.
+    /// current version and record it in the rotation map.
     /// Returns `Ok(None)` when the tenant is not encrypted (SC returned 404).
     pub async fn refresh_current_key_version(&self, tenant_id: &TenantId) -> anyhow::Result<Option<u32>> {
         let version = match &self.key_service {

@@ -134,8 +134,6 @@ async fn lakebase_key_ingest_handler(
             id,
             neon_encryption::key::DataKey::new(k1, effective_version),
         );
-        // 切换指令：记录该租户当前 DEK 版本（新 segment 起使用）。
-        conf.set_current_key_version(tenant_id, effective_version);
     } else {
         return Err(ApiError::BadRequest(anyhow::anyhow!(
             "key service is not configured"
