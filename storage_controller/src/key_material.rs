@@ -84,7 +84,7 @@ impl EncryptionEnabledCache {
 /// Client for lakebase-admin's online decrypt endpoint.
 ///
 /// SC uses this to fetch a specific key version's plaintext DEK on LRU miss.
-/// The response carries `keyId`, `keyVersion` and a hex-encoded `plainKey`.
+/// The response carries `key_id`, `key_version` and a hex-encoded `plain_key`.
 pub(crate) struct LakebaseAdminClient {
     endpoint: String,
     http: reqwest::Client,
@@ -135,17 +135,17 @@ impl LakebaseAdminClient {
         }
         let v: serde_json::Value = serde_json::from_str(&text)
             .with_context(|| format!("parse lakebase-admin decrypt response: {text}"))?;
-        let key_id = v["keyId"]
+        let key_id = v["key_id"]
             .as_str()
-            .context("keyId missing in decrypt response")?
+            .context("key_id missing in decrypt response")?
             .to_string();
-        let version = v["keyVersion"]
+        let version = v["key_version"]
             .as_i64()
-            .context("keyVersion missing in decrypt response")? as i32;
-        let hex_key = v["plainKey"]
+            .context("key_version missing in decrypt response")? as i32;
+        let hex_key = v["plain_key"]
             .as_str()
-            .context("plainKey missing in decrypt response")?;
-        let plain_key = hex::decode(hex_key).context("plainKey is not valid hex")?;
+            .context("plain_key missing in decrypt response")?;
+        let plain_key = hex::decode(hex_key).context("plain_key is not valid hex")?;
         if plain_key.len() != 32 {
             anyhow::bail!(
                 "lakebase-admin decrypt returned {} bytes for {lakebase_tenant_id} version {key_version}, expected 32",
@@ -156,11 +156,17 @@ impl LakebaseAdminClient {
     }
 
     /// Query tenant encryption info from lakebase-admin.
-    /// Returns `encryption_enabled` (whether the tenant has encryption enabled).
+    ///
+    /// 三态返回：
+    /// - `Ok(Some(true))`: 租户存在且已启用加密（200 + `encryption_enabled: true`）
+    /// - `Ok(Some(false))`: 租户存在但未启用加密（200 + `encryption_enabled: false`）
+    /// - `Ok(None)`: admin 返回 404 —— 数据库实体不存在，加密状态**未知**，
+    ///   不等于「未加密」，调用方应 fail-loud 而非静默降级
+    /// - `Err(...)`: 网络错误 / admin 内部错误（500 等）
     pub(crate) async fn fetch_encryption_info(
         &self,
         lakebase_tenant_id: &str,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Option<bool>> {
         let url = format!(
             "{}/internal/lakebase-keys/{}/encryption-info",
             self.endpoint, lakebase_tenant_id
@@ -176,9 +182,17 @@ impl LakebaseAdminClient {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
 
-        // 404 = 租户在 lakebase-admin 中不存在（升级前的旧租户）→ 未加密
+        // 404 = 数据库实体不存在（旧租户未注册到 admin / 已删除）。
+        // 不能静默当作「未加密」：若磁盘数据实际为密文，节点会按明文读取导致失败。
+        // 打 WARN 暴露「admin 缺实体」状态，返回 Ok(None) 让调用方 fail-loud。
         if status == StatusCode::NOT_FOUND {
-            return Ok(false);
+            let brief: String = text.chars().take(200).collect();
+            tracing::warn!(
+                %lakebase_tenant_id,
+                body = %brief,
+                "lakebase-admin encryption-info: database entity not found (encryption status unknown)"
+            );
+            return Ok(None);
         }
         if !status.is_success() {
             let brief: String = text.chars().take(200).collect();
@@ -188,7 +202,7 @@ impl LakebaseAdminClient {
             .with_context(|| format!("parse lakebase-admin encryption-info response: {text}"))?;
         // 缺省视为 true（兼容旧版管理面未返回该字段的情况）。
         let encryption_enabled = v["encryption_enabled"].as_bool().unwrap_or(true);
-        Ok(encryption_enabled)
+        Ok(Some(encryption_enabled))
     }
 }
 
