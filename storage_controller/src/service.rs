@@ -985,7 +985,16 @@ impl Service {
                 // 没有映射，查询 lakebase-admin 确认租户是否启用加密
                 // 假设 neon_tenant_id == lakebase_tenant_id
                 let neon_hex = hex::encode(neon_tenant_id);
-                let enabled = self.lakebase_admin.fetch_encryption_info(&neon_hex).await?;
+                let enabled = match self.lakebase_admin.fetch_encryption_info(&neon_hex).await? {
+                    // admin 明确给出加密状态（200 + encryption_enabled）
+                    Some(enabled) => enabled,
+                    // admin 无该实体（404）：加密状态未知，fail-loud，不静默当「未加密」
+                    None => {
+                        anyhow::bail!(
+                            "tenant {neon_hex} not registered in lakebase-admin, encryption status unknown"
+                        );
+                    }
+                };
                 if !enabled {
                     // 租户未启用加密，返回 None
                     return Ok(None);
@@ -1020,7 +1029,16 @@ impl Service {
                     cached
                 } else {
                     // 缓存 miss，调 encryption-info 接口。
-                    let enabled = self.lakebase_admin.fetch_encryption_info(&lakebase).await?;
+                    let enabled = match self.lakebase_admin.fetch_encryption_info(&lakebase).await? {
+                        // admin 明确给出加密状态（200 + encryption_enabled）
+                        Some(enabled) => enabled,
+                        // admin 无该实体（404）：加密状态未知，fail-loud，不静默当「未加密」
+                        None => {
+                            anyhow::bail!(
+                                "tenant {lakebase} not registered in lakebase-admin, encryption status unknown"
+                            );
+                        }
+                    };
                     // 回填内存缓存 + 数据库。
                     self.encryption_enabled_cache.insert(&lakebase, enabled);
                     self.persistence
@@ -1099,7 +1117,16 @@ impl Service {
                 // 没有映射，查询 lakebase-admin 确认租户是否启用加密
                 // 假设 neon_tenant_id == lakebase_tenant_id
                 let neon_hex = hex::encode(neon_tenant_id);
-                let enabled = self.lakebase_admin.fetch_encryption_info(&neon_hex).await?;
+                let enabled = match self.lakebase_admin.fetch_encryption_info(&neon_hex).await? {
+                    // admin 明确给出加密状态（200 + encryption_enabled）
+                    Some(enabled) => enabled,
+                    // admin 无该实体（404）：加密状态未知，fail-loud，不静默当「未加密」
+                    None => {
+                        anyhow::bail!(
+                            "tenant {neon_hex} not registered in lakebase-admin, encryption status unknown"
+                        );
+                    }
+                };
                 if !enabled {
                     // 租户未启用加密，返回 None
                     return Ok(None);
