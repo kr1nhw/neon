@@ -305,6 +305,8 @@ pub struct PageServerConf {
     pub no_sync: bool,
     /// Path to JWT token file for key-service authentication.
     pub key_service_token_file: Option<String>,
+    /// Encryption mode for this pageserver node (layer blob encryption).
+    pub encryption: EncryptionMode,
 }
 
 impl Default for PageServerConf {
@@ -320,6 +322,7 @@ impl Default for PageServerConf {
             grpc_auth_type: AuthType::Trust,
             no_sync: false,
             key_service_token_file: None,
+            encryption: EncryptionMode::Default,
         }
     }
 }
@@ -341,6 +344,9 @@ pub struct NeonLocalInitPageserverConf {
     pub no_sync: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_service_token_file: Option<String>,
+    /// Encryption mode for this pageserver node (layer blob encryption).
+    #[serde(default, skip_serializing_if = "crate::local_env::encryption_is_default")]
+    pub encryption: EncryptionMode,
     #[serde(flatten)]
     pub other: HashMap<String, toml::Value>,
 }
@@ -358,6 +364,7 @@ impl From<&NeonLocalInitPageserverConf> for PageServerConf {
             grpc_auth_type,
             no_sync,
             key_service_token_file,
+            encryption,
             other: _,
         } = conf;
         Self {
@@ -371,6 +378,7 @@ impl From<&NeonLocalInitPageserverConf> for PageServerConf {
             http_auth_type: *http_auth_type,
             no_sync: *no_sync,
             key_service_token_file: key_service_token_file.clone(),
+            encryption: *encryption,
         }
     }
 }
@@ -432,6 +440,11 @@ pub enum EncryptionMode {
 
 /// Env override for the safekeeper encryption mode (`default` | `enabled` | `disabled`).
 pub const ENV_SAFEKEEPER_ENCRYPTION: &str = "NEON_SAFEKEEPER_ENCRYPTION";
+
+/// `serde` skip helper: do not serialize `EncryptionMode::Default` (keep config files minimal).
+pub fn encryption_is_default(mode: &EncryptionMode) -> bool {
+    *mode == EncryptionMode::Default
+}
 
 #[derive(Clone, Copy)]
 pub enum InitForceMode {
@@ -774,6 +787,8 @@ impl LocalEnv {
                     no_sync: bool,
                     #[serde(default)]
                     key_service_token_file: Option<String>,
+                    #[serde(default)]
+                    encryption: EncryptionMode,
                 }
                 let config_toml_path = dentry.path().join("pageserver.toml");
                 let config_toml: PageserverConfigTomlSubset = toml_edit::de::from_str(
@@ -801,6 +816,7 @@ impl LocalEnv {
                     grpc_auth_type,
                     no_sync,
                     key_service_token_file,
+                    encryption,
                 } = config_toml;
                 let IdentityTomlSubset {
                     id: identity_toml_id,
@@ -822,6 +838,7 @@ impl LocalEnv {
                     grpc_auth_type,
                     no_sync,
                     key_service_token_file,
+                    encryption,
                 };
                 pageservers.push(conf);
             }

@@ -687,7 +687,11 @@ impl PageServerConf {
         if let Some(ks) = &self.key_service {
             let version = match self.current_key_version(tenant_id) {
                 Some(v) => v,
-                None => self.refresh_current_key_version(tenant_id).await?,
+                None => match self.refresh_current_key_version(tenant_id).await? {
+                    Some(v) => v,
+                    // 租户未加密（SC 返回 404），layer 保持明文（与旧格式兼容）
+                    None => return Ok(None),
+                },
             };
             let dk = self
                 .key_service_data_key(tenant_id, version)
@@ -760,12 +764,15 @@ impl PageServerConf {
 
     /// Cold-start recovery: query the storage controller for the tenant's
     /// current version and cache it locally.
-    pub async fn refresh_current_key_version(&self, tenant_id: &TenantId) -> anyhow::Result<u32> {
+    /// Returns `Ok(None)` when the tenant is not encrypted (SC returned 404).
+    pub async fn refresh_current_key_version(&self, tenant_id: &TenantId) -> anyhow::Result<Option<u32>> {
         let version = match &self.key_service {
             Some(ks) => ks.fetch_current_version(&tenant_id.as_arr()).await?,
-            None => 1,
+            None => return Ok(None),
         };
-        self.set_current_key_version(*tenant_id, version);
+        if let Some(v) = version {
+            self.set_current_key_version(*tenant_id, v);
+        }
         Ok(version)
     }
 

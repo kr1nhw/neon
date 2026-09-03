@@ -907,7 +907,10 @@ impl Service {
                             format!("{}{path}", node.base_url()),
                             self.config.pageserver_jwt_token.clone(),
                         ));
-                    } else if let Some(sk) = state.safekeepers.get(&nid) {
+                    }
+                    // 独立 if：safekeeper 与 pageserver 可能共享 NodeId（neon_local 本地模拟），
+                    // 不能互斥，否则同 id 下 safekeeper 会被 pageserver 遮蔽而收不到推送。
+                    if let Some(sk) = state.safekeepers.get(&nid) {
                         targets.push((
                             format!("{}{path}", sk.base_url()),
                             self.config.safekeeper_jwt_token.clone(),
@@ -972,12 +975,36 @@ impl Service {
         requester: String,
     ) -> anyhow::Result<Option<(String, String, Vec<u8>)>> {
         // 步骤 1: 查数据库获取映射 + 加密状态（持久化）。
-        let Some((lakebase, encryption_enabled)) = self
+        let (lakebase, encryption_enabled) = match self
             .persistence
             .get_tenant_encryption_status(&neon_tenant_id)
             .await?
-        else {
-            return Ok(None);
+        {
+            Some(status) => status,
+            None => {
+                // 没有映射，查询 lakebase-admin 确认租户是否启用加密
+                // 假设 neon_tenant_id == lakebase_tenant_id
+                let neon_hex = hex::encode(neon_tenant_id);
+                let enabled = self.lakebase_admin.fetch_encryption_info(&neon_hex).await?;
+                if !enabled {
+                    // 租户未启用加密，返回 None
+                    return Ok(None);
+                }
+                // 租户启用了加密，更新数据库缓存映射关系
+                // 注意：这里假设 neon_tenant_id == lakebase_tenant_id
+                self.persistence
+                    .upsert_tenant_key_mapping_with_audit(
+                        &neon_tenant_id,
+                        &neon_hex,
+                        &requester,
+                    )
+                    .await?;
+                self.persistence
+                    .update_encryption_enabled(&neon_tenant_id, true)
+                    .await?;
+                self.encryption_enabled_cache.insert(&neon_hex, true);
+                (neon_hex, Some(true))
+            }
         };
 
         // 步骤 2: 如果加密状态未知（NULL），调 encryption-info 接口并回填数据库。
@@ -1009,26 +1036,38 @@ impl Service {
             return Ok(None);
         }
 
-        // 步骤 4: 加密已开启，查密钥版本（需要 key_id）。
-        let Some((_, key_id)) = self
+        // 步骤 4: 加密已开启，解析 key_id 并获取明文密钥。
+        // 本地元数据缺失时（auto-discovery 发现的租户），主动调 lakebase-admin 拉取。
+        let (key_id, plain_key) = match self
             .persistence
             .get_tenant_key_metadata(&neon_tenant_id, key_version)
             .await?
-        else {
-            return Ok(None);
-        };
-
-        // 步骤 5: 查内存 LRU；miss 时经 lakebase-admin decrypt 按需获取并回填。
-        let plain_key = match self.key_material_cache.get(&lakebase, key_version) {
-            Some(key) => key,
+        {
+            Some((_, kid)) => {
+                // 本地有 key_id，走 LRU/decrypt 获取明文。
+                let pk = match self.key_material_cache.get(&lakebase, key_version) {
+                    Some(key) => key,
+                    None => {
+                        let (_kid, _ver, key) = self
+                            .lakebase_admin
+                            .fetch_plain_key(&lakebase, key_version)
+                            .await?;
+                        self.key_material_cache
+                            .insert(&lakebase, key_version, key.clone());
+                        key
+                    }
+                };
+                (kid, pk)
+            }
             None => {
-                let (_kid, _ver, key) = self
+                // 本地无元数据：主动调 lakebase-admin decrypt 获取 (key_id, plain_key) 并回填缓存。
+                let (kid, _ver, key) = self
                     .lakebase_admin
                     .fetch_plain_key(&lakebase, key_version)
                     .await?;
                 self.key_material_cache
                     .insert(&lakebase, key_version, key.clone());
-                key
+                (kid, key)
             }
         };
         self.persistence
@@ -1044,21 +1083,54 @@ impl Service {
     }
 
     /// 返回 neon tenant 当前 active 的 DEK 版本（节点冷启动恢复用）。
+    /// 如果数据库中没有映射，先查询 lakebase-admin 确认租户是否启用加密，
+    /// 并更新数据库缓存映射关系。
     pub async fn get_current_key_version(
         &self,
         neon_tenant_id: [u8; 16],
     ) -> anyhow::Result<Option<i32>> {
-        let Some((lakebase, _encryption_enabled)) = self
+        let (lakebase, encryption_enabled) = match self
             .persistence
             .get_tenant_encryption_status(&neon_tenant_id)
             .await?
-        else {
-            return Ok(None);
+        {
+            Some(status) => status,
+            None => {
+                // 没有映射，查询 lakebase-admin 确认租户是否启用加密
+                // 假设 neon_tenant_id == lakebase_tenant_id
+                let neon_hex = hex::encode(neon_tenant_id);
+                let enabled = self.lakebase_admin.fetch_encryption_info(&neon_hex).await?;
+                if !enabled {
+                    // 租户未启用加密，返回 None
+                    return Ok(None);
+                }
+                // 租户启用了加密，更新数据库缓存映射关系
+                // 注意：这里假设 neon_tenant_id == lakebase_tenant_id
+                self.persistence
+                    .upsert_tenant_key_mapping_with_audit(
+                        &neon_tenant_id,
+                        &neon_hex,
+                        "auto-discovery",
+                    )
+                    .await?;
+                self.persistence
+                    .update_encryption_enabled(&neon_tenant_id, true)
+                    .await?;
+                (neon_hex, Some(true))
+            }
         };
-        self.persistence
-            .get_active_key_version(&lakebase)
-            .await
-            .map_err(anyhow::Error::from)
+
+        // 数据库中明确标记租户未加密 → 返回 None（404），不得误判为加密版本。
+        if encryption_enabled == Some(false) {
+            return Ok(None);
+        }
+
+        match self.persistence.get_active_key_version(&lakebase).await? {
+            Some(v) => Ok(Some(v)),
+            // 本地无版本记录（auto-discovery 发现的租户）：
+            // 当前不轮换密钥版本，恒为 1
+            None => Ok(Some(1)),
+        }
     }
 
     /// Called once on startup, this function attempts to contact all pageservers to build an up-to-date
@@ -2205,6 +2277,7 @@ impl Service {
         let lakebase_admin = crate::key_material::LakebaseAdminClient::new(
             config.lakebase_admin_url.clone(),
             config.lakebase_admin_token.clone(),
+            &config.ssl_ca_certs,
         )?;
 
         let this = Arc::new(Self {

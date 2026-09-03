@@ -317,7 +317,6 @@ fn hex_tenant(id: &KeyId) -> String {
 #[cfg(test)]
 mod tests {
     use neon_encryption::key::DEK_VERSION;
-    use neon_encryption::key::DEK_VERSION;
     use super::*;
 
     fn dk(n: u8) -> DataKey {

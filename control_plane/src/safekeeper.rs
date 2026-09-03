@@ -178,10 +178,12 @@ impl SafekeeperNode {
         // NEON_SAFEKEEPER_ENCRYPTION 仅作为严格校验的覆盖通道，非法值直接
         // fail-fast，不再原样拼入命令行。
         // key-service URL 由 safekeeper 二进制从 --hcc-base-url 自动派生，
-        // neon_local 不再传递该参数。
+        // 这里显式传入本地 SC 地址（二进制 CLI 默认是 K8s Service DNS，本地无法解析）。
+        let hcc_base_url = self.env.control_plane_api.as_str();
         args.extend(encryption_args(
             &self.conf,
             std::env::var(ENV_SAFEKEEPER_ENCRYPTION).ok().as_deref(),
+            hcc_base_url,
         )?);
 
         let broker_endpoint = format!("{}", self.env.broker.client_url());
@@ -313,11 +315,17 @@ fn parse_encryption_override(raw: Option<&str>) -> anyhow::Result<Option<Encrypt
 }
 
 /// Resolve the effective encryption configuration for a safekeeper node.
+///
 /// The key-service URL is auto-derived from `--hcc-base-url` in the safekeeper
-/// binary, so we only pass the encryption flag and token file here.
+/// binary (via `neon_kms::derive_sc_base_url`), so neon_local must pass the
+/// storage-controller address explicitly. The binary's CLI default
+/// (`http://storage-controller:1234`) is a K8s Service DNS name that does not
+/// resolve in the local neon environment; without an explicit override the
+/// safekeeper falls back to plaintext mode.
 fn encryption_args(
     conf: &SafekeeperConf,
     encryption_override: Option<&str>,
+    hcc_base_url: &str,
 ) -> anyhow::Result<Vec<String>> {
     let encryption = parse_encryption_override(encryption_override)?.unwrap_or(conf.encryption);
 
@@ -332,14 +340,15 @@ fn encryption_args(
         }
         EncryptionMode::Enabled => {
             args.push("--enable-encryption=true".to_owned());
+            args.extend(["--hcc-base-url".to_owned(), hcc_base_url.to_owned()]);
             if let Some(token_file) = &conf.key_service_token_file {
                 args.extend(["--key-service-token-file".to_owned(), token_file.clone()]);
             }
         }
         EncryptionMode::Default => {
-            // Follow the safekeeper binary's secure default (encryption on).
-            // The binary will auto-derive key-service URL from hcc_base_url.
-            // Pass token file when configured.
+            // Follow the safekeeper binary's secure default (encryption on),
+            // but still pass the local SC address so key lookup resolves.
+            args.extend(["--hcc-base-url".to_owned(), hcc_base_url.to_owned()]);
             if let Some(token_file) = &conf.key_service_token_file {
                 args.extend(["--key-service-token-file".to_owned(), token_file.clone()]);
             }
@@ -352,6 +361,8 @@ fn encryption_args(
 mod tests {
     use super::*;
 
+    const LOCAL_SC_URL: &str = "http://127.0.0.1:1234/upcall/v1/";
+
     fn conf(encryption: EncryptionMode) -> SafekeeperConf {
         SafekeeperConf {
             encryption,
@@ -361,20 +372,33 @@ mod tests {
 
     #[test]
     fn disabled_maps_to_plaintext_flag() {
-        let args = encryption_args(&conf(EncryptionMode::Disabled), None).unwrap();
+        let args = encryption_args(&conf(EncryptionMode::Disabled), None, LOCAL_SC_URL).unwrap();
         assert_eq!(args, vec!["--enable-encryption=false"]);
     }
 
     #[test]
-    fn enabled_passes_encryption_flag() {
-        let args = encryption_args(&conf(EncryptionMode::Enabled), None).unwrap();
-        assert_eq!(args, vec!["--enable-encryption=true"]);
+    fn enabled_passes_encryption_flag_and_hcc_base_url() {
+        let args = encryption_args(&conf(EncryptionMode::Enabled), None, LOCAL_SC_URL).unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "--enable-encryption=true".to_owned(),
+                "--hcc-base-url".to_owned(),
+                LOCAL_SC_URL.to_owned(),
+            ]
+        );
     }
 
     #[test]
-    fn default_produces_no_args() {
-        let args = encryption_args(&conf(EncryptionMode::Default), None).unwrap();
-        assert!(args.is_empty());
+    fn default_passes_hcc_base_url_only() {
+        let args = encryption_args(&conf(EncryptionMode::Default), None, LOCAL_SC_URL).unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "--hcc-base-url".to_owned(),
+                LOCAL_SC_URL.to_owned(),
+            ]
+        );
     }
 
     #[test]
@@ -384,11 +408,13 @@ mod tests {
             key_service_token_file: Some("/path/to/token".to_owned()),
             ..Default::default()
         };
-        let args = encryption_args(&conf, None).unwrap();
+        let args = encryption_args(&conf, None, LOCAL_SC_URL).unwrap();
         assert_eq!(
             args,
             vec![
                 "--enable-encryption=true".to_owned(),
+                "--hcc-base-url".to_owned(),
+                LOCAL_SC_URL.to_owned(),
                 "--key-service-token-file".to_owned(),
                 "/path/to/token".to_owned(),
             ]
@@ -397,13 +423,16 @@ mod tests {
 
     #[test]
     fn env_override_disables_encryption() {
-        let args = encryption_args(&conf(EncryptionMode::Default), Some("disabled")).unwrap();
+        let args =
+            encryption_args(&conf(EncryptionMode::Default), Some("disabled"), LOCAL_SC_URL)
+                .unwrap();
         assert_eq!(args, vec!["--enable-encryption=false"]);
     }
 
     #[test]
     fn invalid_env_encryption_value_fails_fast() {
-        let err = encryption_args(&conf(EncryptionMode::Default), Some("true")).unwrap_err();
+        let err = encryption_args(&conf(EncryptionMode::Default), Some("true"), LOCAL_SC_URL)
+            .unwrap_err();
         assert!(err.to_string().contains(ENV_SAFEKEEPER_ENCRYPTION));
     }
 }

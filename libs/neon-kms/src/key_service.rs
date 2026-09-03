@@ -9,7 +9,7 @@
 //!
 //! The storage controller exposes
 //! `GET /internal/tenant-keys/{neon_tenant_id}/versions/{key_version}`
-//! returning the base64 plaintext DEK (registered via
+//! returning the hex-encoded plaintext DEK (registered via
 //! `PUT /internal/lakebase-keys/...` + `PUT /internal/tenant-key-mapping/...`).
 //! Shared by safekeeper and pageserver.
 
@@ -179,7 +179,12 @@ impl KeyServiceClient {
     /// Fetch the tenant's current (active) DEK version from the storage
     /// controller. Used by nodes on cold start / after restart when the
     /// pushed "current version" state was lost.
-    pub async fn fetch_current_version(&self, tenant_id: &[u8; 16]) -> Result<u32> {
+    ///
+    /// Returns:
+    /// - `Ok(Some(version))`: tenant is encrypted, here is the version
+    /// - `Ok(None)`: tenant is not encrypted (SC returned 404)
+    /// - `Err(...)`: network error, SC internal error, or parse error
+    pub async fn fetch_current_version(&self, tenant_id: &[u8; 16]) -> Result<Option<u32>> {
         let tenant_hex = hex::encode(tenant_id);
         let url = format!("{}/internal/tenant-keys/{}/current", self.endpoint, tenant_hex);
         let mut req = self.http.get(&url);
@@ -195,6 +200,13 @@ impl KeyServiceClient {
             .text()
             .await
             .unwrap_or_else(|_| "<non-utf8 body>".to_string());
+
+        // 404 = 租户未加密（SC 已确认租户无密钥映射），返回 Ok(None)。
+        // 仅处理 404：网络错误 / SC 内部错误 / 超时仍走 Err 路径，绝不静默降级。
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+
         if !status.is_success() {
             // UTF-8 安全截断：在字节边界处截断，避免破坏多字节字符。
             let mut end = 120.min(text.len());
@@ -209,7 +221,7 @@ impl KeyServiceClient {
         let version = v["key_version"]
             .as_u64()
             .context("key_version missing in key service response")? as u32;
-        Ok(version)
+        Ok(Some(version))
     }
 }
 
@@ -275,12 +287,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetch_plain_key_parses_base64_dek() {
+    async fn fetch_plain_key_parses_hex_dek() {
         let dek = [0x42u8; 32];
         let body = json!({
             "key_version": 1,
             "key_id": "tdk",
-            "plain_key": base64::engine::general_purpose::STANDARD.encode(&dek),
+            "plain_key": hex::encode(&dek),
         })
         .to_string();
         let endpoint = serve_once(body, 200).await;
@@ -302,7 +314,16 @@ mod tests {
         let endpoint = serve_once(r#"{"key_version":3}"#.to_string(), 200).await;
         let client = KeyServiceClient::new(endpoint, None);
         let version = client.fetch_current_version(&[1u8; 16]).await.unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, Some(3));
+    }
+
+    #[tokio::test]
+    async fn fetch_current_version_404_is_none() {
+        // 404 = 租户未加密，返回 Ok(None) 而非报错
+        let endpoint = serve_once(r#"{"msg":"no key mapping"}"#.to_string(), 404).await;
+        let client = KeyServiceClient::new(endpoint, None);
+        let version = client.fetch_current_version(&[3u8; 16]).await.unwrap();
+        assert_eq!(version, None);
     }
 }
 
