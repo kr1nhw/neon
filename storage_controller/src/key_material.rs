@@ -84,7 +84,7 @@ impl EncryptionEnabledCache {
 /// Client for lakebase-admin's online decrypt endpoint.
 ///
 /// SC uses this to fetch a specific key version's plaintext DEK on LRU miss.
-/// The response carries `keyId`, `keyVersion` and a hex-encoded `plainKey`.
+/// The response carries `key_id`, `key_version` and a hex-encoded `plain_key`.
 pub(crate) struct LakebaseAdminClient {
     endpoint: String,
     http: reqwest::Client,
@@ -135,17 +135,17 @@ impl LakebaseAdminClient {
         }
         let v: serde_json::Value = serde_json::from_str(&text)
             .with_context(|| format!("parse lakebase-admin decrypt response: {text}"))?;
-        let key_id = v["keyId"]
+        let key_id = v["key_id"]
             .as_str()
-            .context("keyId missing in decrypt response")?
+            .context("key_id missing in decrypt response")?
             .to_string();
-        let version = v["keyVersion"]
+        let version = v["key_version"]
             .as_i64()
-            .context("keyVersion missing in decrypt response")? as i32;
-        let hex_key = v["plainKey"]
+            .context("key_version missing in decrypt response")? as i32;
+        let hex_key = v["plain_key"]
             .as_str()
-            .context("plainKey missing in decrypt response")?;
-        let plain_key = hex::decode(hex_key).context("plainKey is not valid hex")?;
+            .context("plain_key missing in decrypt response")?;
+        let plain_key = hex::decode(hex_key).context("plain_key is not valid hex")?;
         if plain_key.len() != 32 {
             anyhow::bail!(
                 "lakebase-admin decrypt returned {} bytes for {lakebase_tenant_id} version {key_version}, expected 32",
