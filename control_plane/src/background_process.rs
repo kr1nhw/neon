@@ -267,6 +267,12 @@ fn fill_rust_env_vars(cmd: &mut Command) -> &mut Command {
         "RUST_LOG",
         "ASAN_OPTIONS",
         "UBSAN_OPTIONS",
+        // Standard OpenSSL/reqwest convention for trusted root CA bundles.
+        // Required so the storage controller can verify a TLS lakebase-admin
+        // endpoint when launched via neon_local (the K8s deployment sets this
+        // too; without it the reqwest client falls back to webpki-roots and
+        // rejects the private CA with UnknownIssuer).
+        "SSL_CERT_FILE",
     ] {
         if let Some(val) = std::env::var_os(var) {
             filled_cmd = filled_cmd.env(var, val);
