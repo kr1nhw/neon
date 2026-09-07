@@ -1485,6 +1485,10 @@ mod tests {
             self.lsn
         }
 
+        fn pending_wal_truncation(&self) -> bool {
+            false
+        }
+
         async fn initialize_first_segment(&mut self, _init_lsn: Lsn) -> Result<()> {
             Ok(())
         }

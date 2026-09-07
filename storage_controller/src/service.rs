@@ -392,6 +392,15 @@ pub struct Config {
     /// Optional bearer token for the lakebase-admin decrypt endpoint.
     pub lakebase_admin_token: Option<String>,
 
+    /// Deployment-level encryption switch (default: disabled).
+    ///
+    /// When false, the storage controller refuses key registration pushed by
+    /// the management plane, because no storage node is expected to encrypt
+    /// data in this deployment. Set to true on encrypted deployments (the
+    /// operator is responsible for configuring the kernel nodes with a key
+    /// service consistently).
+    pub enable_encryption: bool,
+
     /// Capacity of the in-memory plaintext DEK LRU cache (SC never persists
     /// plaintext DEKs).
     pub key_material_cache_capacity: usize,
@@ -789,6 +798,21 @@ impl TenantIdOrShardId {
     }
 }
 
+/// 标记错误：内核节点拒绝了密钥下发，因为该节点未配置 key service（加密关闭）。
+///
+/// 这是永久性配置错误（区别于瞬时网络/5xx 错误），注册必须整体失败；
+/// HTTP 层据此映射为 412 PreconditionFailed，避免管理面无脑重试。
+#[derive(Debug)]
+pub(crate) struct EncryptionNotConfiguredError(pub(crate) String);
+
+impl std::fmt::Display for EncryptionNotConfiguredError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for EncryptionNotConfiguredError {}
+
 impl Service {
     pub fn get_config(&self) -> &Config {
         &self.config
@@ -800,8 +824,17 @@ impl Service {
 
     /// M6：注册/更新 DEK 版本（幂等 upsert，外部推入）。
     ///
-    /// 方案 A：状态写入与审计写入在同一事务中原子提交；提交后的节点推送与
-    /// 内存缓存均为 best-effort，失败不阻塞注册（节点侧 GET 拉取自愈）。
+    /// 顺序约定（v2）：
+    /// 0. 部署级门禁：`enable_encryption=false`（默认）时直接拒绝注册——
+    ///    本部署未声明加密，任何密钥注册都是管理面与内核配置的分叉信号。
+    /// 1. 先推送明文 DEK 到托管节点。节点以 400（key service 未配置）拒绝 =
+    ///    内核加密配置关闭，属永久性配置错误，注册整体失败、不落库；
+    ///    瞬时网络/5xx 错误仍 best-effort 告警（节点侧 GET 拉取自愈）。
+    /// 2. 推送通过后再单事务落库（upsert + 取消其它 active + 审计，任一步失败整体回滚）。
+    /// 3. 明文不落库：只进内存 LRU。
+    ///
+    /// 推送幂等（节点侧 ingest 覆盖同版本 key），因此"先推送后落库"不会引入
+    /// 半状态；若推送成功但落库失败，节点多缓存一份 key，无害且可被重试覆盖。
     pub async fn register_lakebase_key(
         &self,
         lakebase_tenant_id: String,
@@ -812,6 +845,17 @@ impl Service {
         is_active: bool,
         requester: String,
     ) -> anyhow::Result<()> {
+        // 步骤 0：部署级门禁——本部署未启用加密时拒绝一切密钥注册。
+        if !self.config.enable_encryption {
+            return Err(anyhow::Error::new(EncryptionNotConfiguredError(
+                "storage controller has encryption disabled (--enable-encryption=false); \
+                 refusing key registration because no storage node is expected to encrypt data"
+                    .to_string(),
+            )));
+        }
+        // 先推送：节点 400（key service 未配置）→ Err，注册失败不落库。
+        self.push_lakebase_key_to_nodes(&lakebase_tenant_id, key_version, &plain_key)
+            .await?;
         // 单事务：upsert + 取消其它 active + 审计，任一步失败整体回滚。
         self.persistence
             .register_lakebase_key_with_audit(
@@ -823,19 +867,6 @@ impl Service {
                 &requester,
             )
             .await?;
-        // 事务已提交，以下副作用不允许再让请求失败：
-        // 推送失败仅告警，节点侧经 GET /internal/tenant-keys/... 拉取自愈。
-        if let Err(e) = self
-            .push_lakebase_key_to_nodes(&lakebase_tenant_id, key_version, &plain_key)
-            .await
-        {
-            tracing::warn!(
-                %lakebase_tenant_id,
-                key_version,
-                error = %e,
-                "key ingest push skipped; nodes will self-heal via GET"
-            );
-        }
         // 明文不落库：只进内存 LRU，供节点 miss 拉取与后续下发。
         self.key_material_cache
             .insert(&lakebase_tenant_id, key_version, plain_key);
@@ -845,8 +876,9 @@ impl Service {
     /// M6：注册成功后向该租户所有托管节点推送明文 DEK（ingest）。
     ///
     /// 覆盖节点：托管该租户 shard 的 pageserver（attached + secondary）与该
-    /// 租户 timeline 的 safekeeper 集合（sk_set）。推送失败仅告警，节点可经
-    /// `GET /internal/tenant-keys/...` 拉取自愈。
+    /// 租户 timeline 的 safekeeper 集合（sk_set）。节点以 400（key service 未配置）
+    /// 拒绝时返回 [`EncryptionNotConfiguredError`]，注册整体失败；其它失败仅告警，
+    /// 节点可经 `GET /internal/tenant-keys/...` 拉取自愈。
     async fn push_lakebase_key_to_nodes(
         &self,
         lakebase_tenant_id: &str,
@@ -920,7 +952,10 @@ impl Service {
             }
         }
 
-        // Phase 3（无锁）：逐个推送，失败仅告警（节点拉取自愈）。
+        // Phase 3（无锁）：逐个推送。
+        // - 节点 400 = key service 未配置（内核加密关闭）：永久性配置错误，
+        //   视为整体失败（携带响应体便于排查）；推送中止。
+        // - 其它非 2xx / 网络错误：best-effort 仅告警，节点经 GET 拉取自愈。
         for (url, token) in targets {
             let mut req = self.http_client.post(&url).json(&body);
             if let Some(tok) = token {
@@ -929,6 +964,12 @@ impl Service {
             match req.send().await {
                 Ok(resp) if resp.status().is_success() => {
                     tracing::info!(%url, key_version, "key ingest push ok");
+                }
+                Ok(resp) if resp.status() == StatusCode::BAD_REQUEST => {
+                    let brief: String = resp.text().await.unwrap_or_default().chars().take(200).collect();
+                    return Err(anyhow::Error::new(EncryptionNotConfiguredError(format!(
+                        "storage node {url} rejected key ingest with HTTP 400 (key service not configured? encryption disabled on kernel node); body: {brief}"
+                    ))));
                 }
                 Ok(resp) => {
                     tracing::warn!(

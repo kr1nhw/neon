@@ -573,6 +573,11 @@ impl StorageController {
             args.push(format!("--lakebase-admin-url={lakebase_admin_url}"));
         }
 
+        if self.config.enable_encryption {
+            // SetTrue flag: presence alone enables encryption.
+            args.push("--enable-encryption".to_string());
+        }
+
         if let Some(ssl_ca_file) = self.env.ssl_ca_cert_path() {
             args.push(format!("--ssl-ca-file={}", ssl_ca_file.to_str().unwrap()));
         }
