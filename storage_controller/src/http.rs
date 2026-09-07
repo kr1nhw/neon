@@ -142,7 +142,16 @@ async fn handle_lakebase_key_register(req: Request<Body>) -> Result<Response<Bod
             requester,
         )
         .await
-        .map_err(ApiError::InternalServerError)?;
+        .map_err(|e| {
+            if e.downcast_ref::<crate::service::EncryptionNotConfiguredError>()
+                .is_some()
+            {
+                // 内核节点未配置 key service（加密关闭）：配置错误，非 SC 内部故障。
+                ApiError::PreconditionFailed(e.to_string().into())
+            } else {
+                ApiError::InternalServerError(e)
+            }
+        })?;
 
     json_response(StatusCode::OK, serde_json::json!({"status": "ok"}))
 }

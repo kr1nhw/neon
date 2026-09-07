@@ -224,6 +224,12 @@ pub struct NeonStorageControllerConf {
     /// URL of the lakebase-admin (management plane) service for DEK on-demand fetch.
     /// When set, storage_controller uses it for LRU-miss key lookups.
     pub lakebase_admin_url: Option<String>,
+
+    /// Deployment-level encryption switch. Passed to storage_controller as
+    /// `--enable-encryption`; when false (the default) the SC refuses key
+    /// registration from the management plane.
+    #[serde(default)]
+    pub enable_encryption: bool,
 }
 
 impl NeonStorageControllerConf {
@@ -259,6 +265,7 @@ impl Default for NeonStorageControllerConf {
             kick_secondary_downloads: None,
             shard_split_request_timeout: None,
             lakebase_admin_url: None,
+            enable_encryption: false,
         }
     }
 }

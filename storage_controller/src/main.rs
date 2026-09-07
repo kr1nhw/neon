@@ -98,6 +98,15 @@ struct Cli {
     #[arg(long)]
     lakebase_admin_token: Option<String>,
 
+    /// Enable DEK key registration for this deployment (default: disabled).
+    ///
+    /// Encryption is a deployment-level decision: when this flag is absent (the
+    /// default), the storage controller refuses to register keys pushed by the
+    /// management plane, because no storage node is expected to encrypt data.
+    /// Pass `--enable-encryption` on encrypted deployments.
+    #[arg(long)]
+    enable_encryption: bool,
+
     /// URL to control plane storage API prefix
     #[arg(long)]
     control_plane_url: Option<String>,
@@ -421,6 +430,12 @@ async fn async_main() -> anyhow::Result<()> {
                 "Running with less than 3 safekeepers per timeline is only permitted in `--dev` mode"
             );
         }
+        StrictMode::Strict if args.enable_encryption && args.lakebase_admin_url.is_none() => {
+            anyhow::bail!(
+                "`--enable-encryption=true` requires `--lakebase-admin-url` to be set, so the \
+                 storage controller can fetch plaintext DEKs on demand from the management plane"
+            );
+        }
         StrictMode::Strict => {
             tracing::info!("Starting in strict mode: configuration is OK.")
         }
@@ -452,6 +467,7 @@ async fn async_main() -> anyhow::Result<()> {
         peer_jwt_token: secrets.peer_jwt_token,
         lakebase_admin_url: secrets.lakebase_admin_url,
         lakebase_admin_token: secrets.lakebase_admin_token,
+        enable_encryption: args.enable_encryption,
         key_material_cache_capacity: 1024,
         control_plane_url: args.control_plane_url,
         max_offline_interval: args
