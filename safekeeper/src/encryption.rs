@@ -72,8 +72,21 @@ pub const WAL_SEGMENT_PREFIX_LEN: usize = 8;
 /// 加密 segment 前缀魔数。
 pub const WAL_SEGMENT_MAGIC: [u8; 4] = *b"NEK1";
 
-/// 明文 segment 的 XLOG 页魔数（`XLOG_PAGE_MAGIC = 0xD100`，磁盘小端 → 前两字节 00 D1）。
-const XLOG_PAGE_MAGIC_LE: [u8; 2] = [0x00, 0xD1];
+/// 明文 segment 的 XLOG 页魔数高字节。
+///
+/// `XLOG_PAGE_MAGIC` 随 PG 主版本变化（小端磁盘存储 → 前两字节为 `{lo, 0xD1}`）：
+/// - PG 14: `0xD10D` → `0D D1`
+/// - PG 15: `0xD110` → `10 D1`
+/// - PG 16: `0xD113` → `13 D1`
+/// - PG 17: `0xD116` → `16 D1`
+///
+/// 高字节在所有受支持版本中恒为 `0xD1`。safekeeper 服务多版本 PG 时间线，
+/// 因此不能写死单一 magic；`detect_segment_encryption` 需接受任一已知版本
+/// 的低字节。
+const XLOG_PAGE_MAGIC_HIGH_BYTE: u8 = 0xD1;
+
+/// 各受支持 PG 主版本的 `XLOG_PAGE_MAGIC` 低字节（小端存储时位于段头首字节）。
+const XLOG_PAGE_MAGIC_KNOWN_LOW_BYTES: [u8; 4] = [0x0D, 0x10, 0x13, 0x16];
 
 /// segment 加密形态检测结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,7 +124,10 @@ pub fn detect_segment_encryption(head: &[u8]) -> Result<SegmentEncryption, Encry
             version,
             prefix_len: WAL_SEGMENT_PREFIX_LEN,
         })
-    } else if head.len() >= 2 && head[..2] == XLOG_PAGE_MAGIC_LE {
+    } else if head.len() >= 2
+        && head[1] == XLOG_PAGE_MAGIC_HIGH_BYTE
+        && XLOG_PAGE_MAGIC_KNOWN_LOW_BYTES.contains(&head[0])
+    {
         Ok(SegmentEncryption::Plaintext)
     } else {
         Err(EncryptionError::UnsupportedSegmentFormat)
@@ -402,12 +418,15 @@ mod tests {
 
     #[test]
     fn test_detect_plaintext_xlog_magic() {
-        // XLOG_PAGE_MAGIC = 0xD100，小端存储 → 前两字节 00 D1
-        let head = [0x00, 0xD1, 0x00, 0x00];
-        assert_eq!(
-            detect_segment_encryption(&head).unwrap(),
-            SegmentEncryption::Plaintext
-        );
+        // PG 17: XLOG_PAGE_MAGIC = 0xD116，小端存储 → 前两字节 16 D1。
+        // 各受支持 PG 版本（14=0D, 15=10, 16=13, 17=16）的明文段头都应识别为 Plaintext。
+        for low in XLOG_PAGE_MAGIC_KNOWN_LOW_BYTES {
+            let head = [low, XLOG_PAGE_MAGIC_HIGH_BYTE, 0x00, 0x00];
+            assert_eq!(
+                detect_segment_encryption(&head).unwrap(),
+                SegmentEncryption::Plaintext
+            );
+        }
     }
 
     #[test]
