@@ -1542,8 +1542,8 @@ mod tests {
 
         // 4. 磁盘验证：明文段文件头确实是 XLOG magic（明文），不是 NEK1 前缀
         let segno = start_lsn.segment_number(reader.wal_seg_size);
-        let (wal_file_path, _) = wal_file_paths(&timeline_dir, segno, reader.wal_seg_size);
-        let disk_bytes = tokio::fs::read(&wal_file_path).await?;
+        let (_, partial_path) = wal_file_paths(&timeline_dir, segno, reader.wal_seg_size);
+        let disk_bytes = tokio::fs::read(&partial_path).await?;
         assert_eq!(
             detect_segment_encryption(&disk_bytes[..8]).unwrap(),
             SegmentEncryption::Plaintext,
