@@ -686,6 +686,18 @@ impl Storage for PhysicalStorage {
 
         let segno = init_lsn.segment_number(self.wal_seg_size);
         let (mut file, _) = self.open_or_create(segno).await?;
+
+        // 段文件已存在且有合法段头（明文 XLOG magic 或加密 NEK1 头）时，
+        // 说明该段已初始化/已有 WAL 数据，直接跳过，避免整段覆盖清空数据。
+        // 只有全零/未初始化的段（如 open_or_create 新建的文件）才需要写入。
+        if detect_segment_head(&mut file).await.is_ok() {
+            info!(
+                "skipping initialize_first_segment for segno {} at lsn {}: segment already initialized",
+                segno, init_lsn
+            );
+            return Ok(());
+        }
+
         let major_pg_version = PgMajorVersion::try_from(self.pg_version).unwrap();
         let wal_seg =
             postgres_ffi::generate_wal_segment(segno, self.system_id, major_pg_version, init_lsn)?;
