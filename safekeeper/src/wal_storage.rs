@@ -774,17 +774,22 @@ impl Storage for PhysicalStorage {
         // Encrypt before writing to disk (if crypto is enabled).
         // Disk sees ciphertext; decoder saw plaintext above.
         // 用目标 segment 的钉住版本加密（轮换只影响新建 segment）。
+        // 仅在实际加密时采样 write_wal.encrypt（加密关闭时不产生误导性采样，
+        // 与 PS 侧 blob_io.rs encrypt_blob_payload 内采样一致）。
         let seg_crypto = self.crypto_for_segment(startpos).await?;
-        let t_encrypt = Instant::now();
         let to_write: Vec<u8> = match seg_crypto {
-            Some(c) => c
-                .encrypt(startpos.0, buf)
-                .context("WAL encryption failed")?,
+            Some(c) => {
+                let t_encrypt = Instant::now();
+                let out = c
+                    .encrypt(startpos.0, buf)
+                    .context("WAL encryption failed")?;
+                WAL_OP_STAGE_SECONDS
+                    .with_label_values(&["write_wal.encrypt"])
+                    .observe(t_encrypt.elapsed().as_secs_f64());
+                out
+            }
             None => buf.to_vec(),
         };
-        WAL_OP_STAGE_SECONDS
-            .with_label_values(&["write_wal.encrypt"])
-            .observe(t_encrypt.elapsed().as_secs_f64());
 
         let write_seconds = time_io_closure(self.write_exact(startpos, &to_write)).await?;
         WAL_OP_STAGE_SECONDS
