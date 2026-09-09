@@ -185,6 +185,10 @@ impl wal_storage::Storage for DiskWALStorage {
         self.flush_record_lsn
     }
 
+    fn pending_wal_truncation(&self) -> bool {
+        false
+    }
+
     async fn initialize_first_segment(&mut self, _init_lsn: Lsn) -> Result<()> {
         Ok(())
     }

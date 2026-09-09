@@ -91,14 +91,21 @@ fn segment_info_for(head: &[u8]) -> anyhow::Result<(usize, Option<u32>)> {
     })
 }
 
-/// 读取 segment 文件头并检测加密形态，返回 `(prefix_len, key_version)`。
-async fn detect_segment_head(file: &mut File) -> Result<(usize, Option<u32>)> {
+/// 读取 segment 文件头并检测加密形态。
+///
+/// 返回 `(prefix_len, key_version, is_plaintext)`：
+/// - `is_plaintext = true`：明确识别为明文 segment（历史明文数据），调用方
+///   必须**不**为它配置解密器/加密器；
+/// - `is_plaintext = false` 且 `key_version = Some(v)`：加密 segment；
+/// - `is_plaintext = false` 且 `key_version = None`：头未识别（由调用方决定
+///   是否回退到当前加密配置）。
+async fn detect_segment_head(file: &mut File) -> Result<(usize, Option<u32>, bool)> {
     let mut head = [0u8; 8];
     file.seek(SeekFrom::Start(0)).await?;
     let n = file.read(&mut head).await?;
     Ok(match detect_segment_encryption(&head[..n])? {
-        SegmentEncryption::Plaintext => (0, None),
-        SegmentEncryption::Encrypted { version, prefix_len } => (prefix_len, Some(version)),
+        SegmentEncryption::Plaintext => (0, None, true),
+        SegmentEncryption::Encrypted { version, prefix_len } => (prefix_len, Some(version), false),
     })
 }
 
@@ -431,7 +438,7 @@ impl PhysicalStorage {
         for path in [&wal_file_path, &wal_file_partial_path] {
             if let Ok(mut file) = File::open(path).await {
                 match detect_segment_head(&mut file).await {
-                    Ok((_, version)) => {
+                    Ok((_, version, _is_plaintext)) => {
                         return match version {
                             Some(v) => self.crypto_for_version(v).await,
                             None => Ok(None),
@@ -543,8 +550,8 @@ impl PhysicalStorage {
         } else {
             let (mut file, is_partial) = self.open_or_create(segno).await?;
             assert!(is_partial, "unexpected write into non-partial segment file");
-            let (prefix_len, version) = match detect_segment_head(&mut file).await {
-                Ok((prefix_len, version)) => (prefix_len, version),
+            let (prefix_len, version, is_plaintext) = match detect_segment_head(&mut file).await {
+                Ok(x) => x,
                 Err(_) => {
                     // Header not recognized (e.g., all zeros from open_or_create
                     // before initialize_first_segment wrote the XLOG page header).
@@ -554,13 +561,18 @@ impl PhysicalStorage {
                     } else {
                         0
                     };
-                    (prefix_len, None)
+                    (prefix_len, None, false)
                 }
             };
-            // 钉住该 segment 的密钥版本（轮换只影响新建 segment）；明文 segment 不设 crypto。
-            self.file_crypto = match version {
-                Some(v) => self.crypto_for_version(v).await?,
-                None => self.crypto.clone(),
+            // 钉住该 segment 的密钥版本（轮换只影响新建 segment）。
+            // 明确明文 segment 不设 crypto（历史明文数据不可加密续写、也不解密）。
+            self.file_crypto = if is_plaintext {
+                None
+            } else {
+                match version {
+                    Some(v) => self.crypto_for_version(v).await?,
+                    None => self.crypto.clone(),
+                }
             };
             file.seek(SeekFrom::Start((xlogoff + prefix_len) as u64)).await?;
             file
@@ -1187,8 +1199,8 @@ impl WalReader {
         if self.pos >= self.local_start_lsn {
             let res = open_wal_file(&self.timeline_dir, segno, self.wal_seg_size).await?;
             if let Some((mut file, _)) = res {
-                let (prefix_len, version) = match detect_segment_head(&mut file).await {
-                    Ok((prefix_len, version)) => (prefix_len, version),
+                let (prefix_len, version, is_plaintext) = match detect_segment_head(&mut file).await {
+                    Ok(x) => x,
                     Err(_) => {
                         // Header not recognized (e.g., all zeros from open_or_create
                         // before initialize_first_segment wrote the XLOG page header,
@@ -1200,12 +1212,18 @@ impl WalReader {
                         } else {
                             0
                         };
-                        (prefix_len, None)
+                        (prefix_len, None, false)
                     }
                 };
-                self.wal_segment_crypto = match version {
-                    Some(v) => self.crypto_for_version(v).await?,
-                    None => self.crypto.clone(),
+                // 明确明文 segment 必须原样输出（历史明文数据，不做解密）；
+                // 加密 segment 按版本解析 crypto；头未识别回退当前配置。
+                self.wal_segment_crypto = if is_plaintext {
+                    None
+                } else {
+                    match version {
+                        Some(v) => self.crypto_for_version(v).await?,
+                        None => self.crypto.clone(),
+                    }
                 };
                 file.seek(SeekFrom::Start((xlogoff + prefix_len) as u64)).await?;
                 return Ok(Box::pin(file));
@@ -1221,9 +1239,11 @@ impl WalReader {
             let mut head_stream = read_object(&storage, &remote_wal_file_path, 0).await?;
             let mut head = [0u8; 8];
             let n = head_stream.read(&mut head).await?;
-            let (prefix_len, version) = match detect_segment_encryption(&head[..n]) {
-                Ok(SegmentEncryption::Plaintext) => (0, None),
-                Ok(SegmentEncryption::Encrypted { version, prefix_len }) => (prefix_len, Some(version)),
+            let (prefix_len, version, is_plaintext) = match detect_segment_encryption(&head[..n]) {
+                Ok(SegmentEncryption::Plaintext) => (0, None, true),
+                Ok(SegmentEncryption::Encrypted { version, prefix_len }) => {
+                    (prefix_len, Some(version), false)
+                }
                 Err(_) => {
                     // Header not recognized; fall back to current crypto configuration.
                     let prefix_len = if self.crypto.is_some() {
@@ -1231,12 +1251,17 @@ impl WalReader {
                     } else {
                         0
                     };
-                    (prefix_len, None)
+                    (prefix_len, None, false)
                 }
             };
-            self.wal_segment_crypto = match version {
-                Some(v) => self.crypto_for_version(v).await?,
-                None => self.crypto.clone(),
+            // 明确明文 segment 原样输出；加密 segment 按版本解析 crypto。
+            self.wal_segment_crypto = if is_plaintext {
+                None
+            } else {
+                match version {
+                    Some(v) => self.crypto_for_version(v).await?,
+                    None => self.crypto.clone(),
+                }
             };
             return read_object(
                 &storage,
@@ -1444,6 +1469,86 @@ mod tests {
             "find_end_of_wal must scan prefixed segment correctly"
         );
         assert_eq!(storage2.flush_lsn, next_lsn);
+
+        Ok(())
+    }
+
+    /// 回归：SK 开启加密（crypto=Some）但 timeline 存在历史明文 segment
+    /// （加密迁移/启用前的旧数据，如混合状态 timeline）时，streaming 读取
+    /// 必须原样输出明文，**不能**对明文执行解密。
+    ///
+    /// 背景 bug：`open_segment` 把 `version=None`（明文段）与"头未识别"
+    /// 混为一谈，统一绑定当前 crypto，导致 `WalReader::read` 对明文做
+    /// AES-CTR 解密，输出乱码，`InterpretedWalReader` 解码失败
+    /// （invalid xlog page header: xlp_magic=0x7B15, expected 0xD116）。
+    #[tokio::test]
+    async fn plaintext_segment_with_crypto_enabled_reads_as_plaintext() -> anyhow::Result<()> {
+        let tempdir = camino_tempfile::tempdir()?;
+        let timeline_dir = tempdir.path().join("timeline");
+        tokio::fs::create_dir_all(&timeline_dir).await?;
+
+        let ttid = make_ttid();
+        // 对齐 segment 开头，保证明文 XLOG header 落在文件头（可被识别为明文）。
+        let start_lsn = Lsn(0x2000000);
+        let state = make_state(&ttid, start_lsn);
+
+        // 1. 用无 crypto 的 storage 写入明文 WAL（模拟加密启用前的历史明文数据）
+        let mut plain_storage =
+            PhysicalStorage::new(&ttid, &timeline_dir, &state, true, None, None).await?;
+        plain_storage.truncate_wal(start_lsn).await?;
+
+        let mut generator = WalGenerator::new(
+            LogicalMessageGenerator::new(c"plaintext-seg", b"legacy plaintext data"),
+            start_lsn,
+        );
+        let mut written = Vec::new();
+        let mut next_lsn = start_lsn;
+        for _ in 0..3 {
+            let (lsn, bytes) = generator.next().expect("wal generator exhausted");
+            assert_eq!(lsn, next_lsn);
+            plain_storage.write_wal(lsn, &bytes).await?;
+            written.push((lsn, bytes.to_vec()));
+            next_lsn += bytes.len() as u64;
+        }
+        let total = written.iter().map(|(_, b)| b.len()).sum::<usize>();
+
+        // 2. 带 crypto 的 reader 读取，必须得到明文（修复前会被错误解密成乱码）
+        let crypto: Arc<dyn WalCrypto> = Arc::new(CtrWalCrypto::test_default());
+        let mut reader = WalReader::new(
+            &ttid,
+            timeline_dir.clone(),
+            &state,
+            start_lsn,
+            Arc::new(WalBackup::new(&crate::SafeKeeperConf::dummy()).await?),
+            Some(crypto.clone()),
+            None,
+        )?;
+        let mut buf = vec![0u8; total];
+        let n = reader.read(&mut buf).await?;
+        assert_eq!(n, total, "reader must return exactly the written bytes");
+
+        // 3. 逐条对拍：明文段必须原样读出，不得被解密破坏
+        let mut off = 0usize;
+        for (lsn, bytes) in &written {
+            let start_off = (lsn.0 - start_lsn.0) as usize;
+            assert_eq!(
+                &buf[start_off..start_off + bytes.len()],
+                &bytes[..],
+                "plaintext segment must be read back as-is (no decryption) at LSN {lsn}"
+            );
+            off = start_off + bytes.len();
+        }
+        assert_eq!(off, total);
+
+        // 4. 磁盘验证：明文段文件头确实是 XLOG magic（明文），不是 NEK1 前缀
+        let segno = start_lsn.segment_number(reader.wal_seg_size);
+        let (_, partial_path) = wal_file_paths(&timeline_dir, segno, reader.wal_seg_size);
+        let disk_bytes = tokio::fs::read(&partial_path).await?;
+        assert_eq!(
+            detect_segment_encryption(&disk_bytes[..8]).unwrap(),
+            SegmentEncryption::Plaintext,
+            "plaintext segment must carry XLOG magic, not NEK1 prefix"
+        );
 
         Ok(())
     }

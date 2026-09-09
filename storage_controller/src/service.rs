@@ -1016,45 +1016,16 @@ impl Service {
         requester: String,
     ) -> anyhow::Result<Option<(String, String, Vec<u8>)>> {
         // 步骤 1: 查数据库获取映射 + 加密状态（持久化）。
-        let (lakebase, encryption_enabled) = match self
+        // `tenant_key_mapping` 是 neon -> lakebase 一对一映射的唯一权威来源。
+        // 无映射时返回 None（404），节点回退明文模式；不假设
+        // `neon_tenant_id == lakebase_tenant_id`（两者是不同概念，SC 无法从
+        // neon id 推导 lakebase id）。
+        let Some((lakebase, encryption_enabled)) = self
             .persistence
             .get_tenant_encryption_status(&neon_tenant_id)
             .await?
-        {
-            Some(status) => status,
-            None => {
-                // 没有映射，查询 lakebase-admin 确认租户是否启用加密
-                // 假设 neon_tenant_id == lakebase_tenant_id
-                let neon_hex = hex::encode(neon_tenant_id);
-                let enabled = match self.lakebase_admin.fetch_encryption_info(&neon_hex).await? {
-                    // admin 明确给出加密状态（200 + encryption_enabled）
-                    Some(enabled) => enabled,
-                    // admin 无该实体（404）：加密状态未知，fail-loud，不静默当「未加密」
-                    None => {
-                        anyhow::bail!(
-                            "tenant {neon_hex} not registered in lakebase-admin, encryption status unknown"
-                        );
-                    }
-                };
-                if !enabled {
-                    // 租户未启用加密，返回 None
-                    return Ok(None);
-                }
-                // 租户启用了加密，更新数据库缓存映射关系
-                // 注意：这里假设 neon_tenant_id == lakebase_tenant_id
-                self.persistence
-                    .upsert_tenant_key_mapping_with_audit(
-                        &neon_tenant_id,
-                        &neon_hex,
-                        &requester,
-                    )
-                    .await?;
-                self.persistence
-                    .update_encryption_enabled(&neon_tenant_id, true)
-                    .await?;
-                self.encryption_enabled_cache.insert(&neon_hex, true);
-                (neon_hex, Some(true))
-            }
+        else {
+            return Ok(None);
         };
 
         // 步骤 2: 如果加密状态未知（NULL），调 encryption-info 接口并回填数据库。
@@ -1096,7 +1067,7 @@ impl Service {
         }
 
         // 步骤 4: 加密已开启，解析 key_id 并获取明文密钥。
-        // 本地元数据缺失时（auto-discovery 发现的租户），主动调 lakebase-admin 拉取。
+        // 本地 key 元数据缺失时，主动调 lakebase-admin 拉取并回填缓存。
         let (key_id, plain_key) = match self
             .persistence
             .get_tenant_key_metadata(&neon_tenant_id, key_version)
@@ -1142,50 +1113,25 @@ impl Service {
     }
 
     /// 返回 neon tenant 当前 active 的 DEK 版本（节点冷启动恢复用）。
-    /// 如果数据库中没有映射，先查询 lakebase-admin 确认租户是否启用加密，
-    /// 并更新数据库缓存映射关系。
+    ///
+    /// `tenant_key_mapping` 是 neon -> lakebase 一对一映射的唯一权威来源，
+    /// 由管理面注册 API 建立。**无映射时返回 `Ok(None)`（节点侧视为 404），
+    /// 节点回退明文模式**——不假设 `neon_tenant_id == lakebase_tenant_id`：
+    /// 两者是不同概念，SC 无法从 neon id 推导 lakebase id，任何猜测都会
+    /// 产生错误映射并污染数据库。
     pub async fn get_current_key_version(
         &self,
         neon_tenant_id: [u8; 16],
     ) -> anyhow::Result<Option<i32>> {
-        let (lakebase, encryption_enabled) = match self
+        let Some((lakebase, encryption_enabled)) = self
             .persistence
             .get_tenant_encryption_status(&neon_tenant_id)
             .await?
-        {
-            Some(status) => status,
-            None => {
-                // 没有映射，查询 lakebase-admin 确认租户是否启用加密
-                // 假设 neon_tenant_id == lakebase_tenant_id
-                let neon_hex = hex::encode(neon_tenant_id);
-                let enabled = match self.lakebase_admin.fetch_encryption_info(&neon_hex).await? {
-                    // admin 明确给出加密状态（200 + encryption_enabled）
-                    Some(enabled) => enabled,
-                    // admin 无该实体（404）：加密状态未知，fail-loud，不静默当「未加密」
-                    None => {
-                        anyhow::bail!(
-                            "tenant {neon_hex} not registered in lakebase-admin, encryption status unknown"
-                        );
-                    }
-                };
-                if !enabled {
-                    // 租户未启用加密，返回 None
-                    return Ok(None);
-                }
-                // 租户启用了加密，更新数据库缓存映射关系
-                // 注意：这里假设 neon_tenant_id == lakebase_tenant_id
-                self.persistence
-                    .upsert_tenant_key_mapping_with_audit(
-                        &neon_tenant_id,
-                        &neon_hex,
-                        "auto-discovery",
-                    )
-                    .await?;
-                self.persistence
-                    .update_encryption_enabled(&neon_tenant_id, true)
-                    .await?;
-                (neon_hex, Some(true))
-            }
+        else {
+            // 无映射：无法解析 lakebase id，视为未注册加密租户。
+            // 节点收到 404 回退明文；若磁盘实为密文，说明映射未注册，
+            // 属部署/注册配置错误，应在写入密文前由管理面注册映射。
+            return Ok(None);
         };
 
         // 数据库中明确标记租户未加密 → 返回 None（404），不得误判为加密版本。
@@ -1195,8 +1141,7 @@ impl Service {
 
         match self.persistence.get_active_key_version(&lakebase).await? {
             Some(v) => Ok(Some(v)),
-            // 本地无版本记录（auto-discovery 发现的租户）：
-            // 当前不轮换密钥版本，恒为 1
+            // 本地无版本记录：当前不轮换密钥版本，恒为 1
             None => Ok(Some(1)),
         }
     }
