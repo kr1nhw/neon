@@ -1,0 +1,605 @@
+//! LakeBase CSMS integration: fetch the RDS password from Huawei Cloud DEW
+//! CSMS using CCE Pod Identity temporary credentials, so the password never
+//! appears in plaintext in the deployment YAML.
+//!
+//! Flow: Pod Identity → temporary AK/SK → CSMS REST API → password (in memory
+//! only) → substitute into `LAKEBASE_DB_URL_TEMPLATE`.
+
+use anyhow::{anyhow, Context};
+use hmac::{Hmac, Mac};
+use once_cell::sync::OnceCell;
+use reqwest::header::AUTHORIZATION;
+use serde::Deserialize;
+use sha2::Sha256;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
+
+/// Environment variable naming the CSMS secret that holds the RDS password.
+pub const CSMS_SECRET_NAME_ENV: &str = "LAKEBASE_CSMS_SECRET_NAME";
+/// Environment variable with the database URL template; the literal
+/// `__PASSWORD__` placeholder is replaced with the password fetched from CSMS.
+pub const DB_URL_TEMPLATE_ENV: &str = "LAKEBASE_DB_URL_TEMPLATE";
+/// Optional explicit region; falls back to `HC_CLOUD_REGION` / `cn-north-7`.
+pub const CSMS_REGION_ENV: &str = "LAKEBASE_CSMS_REGION";
+/// Optional explicit project id.
+pub const CSMS_PROJECT_ID_ENV: &str = "LAKEBASE_CSMS_PROJECT_ID";
+/// Optional explicit DEW API endpoint (scheme+host). Defaults to
+/// `https://kms.{region}.myhuaweicloud.com` — the DEW unified gateway, since
+/// the `csms.` subdomain does not exist in all environments (203 intranet
+/// only resolves `kms.`; both KMS and CSMS APIs are served under it).
+pub const CSMS_ENDPOINT_ENV: &str = "LAKEBASE_CSMS_ENDPOINT";
+
+/// How long a cached password is considered fresh before re-fetching from CSMS.
+/// RDS passwords rotate on the order of hours to days; 5 minutes balances CSMS
+/// API load against rotation responsiveness.
+const CSMS_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+
+const DEFAULT_REGION: &str = "cn-north-7";
+
+/// Response shape of the CCE Pod Identity credential endpoint.
+#[derive(Deserialize)]
+struct PodIdentityResponse {
+    credentials: PodIdentityCreds,
+}
+
+#[derive(Deserialize)]
+struct PodIdentityCreds {
+    #[serde(rename = "accessKeyId")]
+    access_key_id: String,
+    #[serde(rename = "secretAccessKey")]
+    secret_access_key: String,
+    #[serde(rename = "securityToken")]
+    security_token: String,
+    /// RFC 3339 timestamp, e.g. "2026-09-09T10:49:09.931Z".
+    expiration: String,
+}
+
+/// Temporary IAM credentials obtained from CCE Pod Identity.
+struct TempCredentials {
+    access_key_id: String,
+    secret_access_key: String,
+    security_token: String,
+}
+
+/// Response shape of the CSMS `ShowSecretVersion` API
+/// (`GET /v1/{project_id}/secrets/{secret_name}/versions/latest`).
+///
+/// Per the DEW API reference, the response body is:
+/// ```json
+/// {
+///   "version": {
+///     "version_metadata": { ... },
+///     "secret_string": "the secret value",
+///     "secret_binary": "..."
+///   }
+/// }
+/// ```
+/// `secret_string` carries the plaintext for text-type secrets; `secret_binary`
+/// for binary-type ones. We only support text-type here.
+#[derive(Deserialize)]
+struct CsmsSecretResponse {
+    #[serde(rename = "version")]
+    version: CsmsSecretVersion,
+}
+
+#[derive(Deserialize)]
+struct CsmsSecretVersion {
+    #[serde(rename = "secret_string")]
+    secret_string: Option<String>,
+    #[serde(rename = "secret_binary")]
+    secret_binary: Option<String>,
+}
+
+/// Shape of a rotation-style (RDS instance) credential, where the secret
+/// value is a JSON object carrying `username` and `password`.
+#[derive(Deserialize)]
+struct RotationCredentialJson {
+    #[serde(default)]
+    username: Option<String>,
+    password: Option<String>,
+}
+
+/// Credentials extracted from a CSMS secret value.
+struct ExtractedCredentials {
+    username: Option<String>,
+    password: String,
+}
+
+/// Extract the RDS credentials (username + password) from a CSMS secret value
+/// (the plaintext carried by `secret_string` / `secret_binary`).
+///
+/// Two formats are supported so that both plain (generic) and rotation
+/// (RDS-instance) credentials work:
+///   * rotation style: the value is JSON like
+///     `{"username":"root","password":"..."}` → parse and return both.
+///   * generic style: the value is the raw password text → return it
+///     as the password with `username = None` (the caller's URL template
+///     keeps its literal username in that case).
+fn extract_credentials(secret_value: &str) -> anyhow::Result<ExtractedCredentials> {
+    // Try to parse as JSON first (rotation / RDS-instance credentials).
+    if let Ok(parsed) = serde_json::from_str::<RotationCredentialJson>(secret_value) {
+        if let Some(password) = parsed.password {
+            if !password.is_empty() {
+                return Ok(ExtractedCredentials {
+                    username: parsed.username.filter(|u| !u.is_empty()),
+                    password,
+                });
+            }
+        }
+    }
+    // Otherwise treat the whole secret value as the raw password.
+    if secret_value.is_empty() {
+        return Err(anyhow!("CSMS secret is empty"));
+    }
+    Ok(ExtractedCredentials {
+        username: None,
+        password: secret_value.to_string(),
+    })
+}
+
+/// Exchange the ServiceAccount token for temporary IAM credentials via CCE
+/// Pod Identity, mirroring `libs/remote_storage/src/obs_bucket.rs`.
+async fn fetch_pod_identity_credentials(
+    client: &reqwest::Client,
+) -> anyhow::Result<TempCredentials> {
+    let endpoint = std::env::var("HC_CONTAINER_CREDENTIALS_FULL_URI").with_context(|| {
+        "HC_CONTAINER_CREDENTIALS_FULL_URI env var is required for Pod Identity"
+    })?;
+    let token_file = std::env::var("HC_CONTAINER_AUTHORIZATION_TOKEN_FILE").with_context(|| {
+        "HC_CONTAINER_AUTHORIZATION_TOKEN_FILE env var is required for Pod Identity"
+    })?;
+
+    let token = tokio::fs::read_to_string(&token_file)
+        .await
+        .with_context(|| format!("failed to read Pod Identity token file at {token_file}"))?;
+
+    let resp = client
+        .post(&endpoint)
+        .header(AUTHORIZATION, token.trim())
+        .send()
+        .await
+        .with_context(|| format!("failed to POST to Pod Identity endpoint {endpoint}"))?
+        .error_for_status()
+        .with_context(|| "Pod Identity endpoint returned an error status")?
+        .json::<PodIdentityResponse>()
+        .await
+        .with_context(|| "failed to parse Pod Identity credentials response")?;
+
+    tracing::debug!(
+        "Obtained temporary IAM credentials via Pod Identity (expires_at={})",
+        resp.credentials.expiration
+    );
+
+    Ok(TempCredentials {
+        access_key_id: resp.credentials.access_key_id,
+        secret_access_key: resp.credentials.secret_access_key,
+        security_token: resp.credentials.security_token,
+    })
+}
+
+/// Sign a GET request with Huawei Cloud's SDK-HMAC-SHA256 signature.
+///
+/// Verified against live APIGW responses: canonical parts joined with `\n`, the
+/// signing path normalized with a trailing `/`, `StringToSign` is 3 lines with
+/// NO scope, and the signature is `HMAC-SHA256(SK, StringToSign)` directly —
+/// no key derivation.
+///
+/// Returns the `(authorization, x_sdk_date)` pair so the caller sends the exact
+/// `X-Sdk-Date` header that was signed (a one-second skew fails validation).
+fn sign_request(
+    method: &str,
+    url: &str,
+    creds: &TempCredentials,
+    _region: &str,
+    _service: &str,
+) -> anyhow::Result<(String, String)> {
+    let now = chrono::Utc::now();
+    let x_sdk_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let authorization = sign_request_with_time(method, url, creds, &x_sdk_date)?;
+    tracing::debug!("Signed {method} {url}");
+    Ok((authorization, x_sdk_date))
+}
+
+/// Deterministic core of [`sign_request`] — given a fixed `x_sdk_date`, the
+/// resulting `Authorization` value is fully determined, which makes the
+/// algorithm testable against a known-good signature.
+fn sign_request_with_time(
+    method: &str,
+    url: &str,
+    creds: &TempCredentials,
+    x_sdk_date: &str,
+) -> anyhow::Result<String> {
+    let parsed = url::Url::parse(url).with_context(|| format!("invalid URL {url}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("URL has no host: {url}"))?;
+    let path_and_query = match parsed.query() {
+        Some(q) => format!("{}?{}", parsed.path(), q),
+        None => parsed.path().to_string(),
+    };
+
+    // The signing path must end with `/` (server's canonical_request always
+    // echoes the trailing slash even when the request URL lacks it).
+    let canonical_uri = if path_and_query.ends_with('/') || path_and_query.contains('?') {
+        path_and_query
+    } else {
+        format!("{path_and_query}/")
+    };
+
+    let canonical_headers = format!("host:{host}\nx-sdk-date:{x_sdk_date}\n");
+    let signed_headers = "host;x-sdk-date";
+    let canonical_request = format!(
+        "{method}\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{}",
+        hex::encode(sha256_digest(b""))
+    );
+
+    // 3-line StringToSign, no scope/derivation info.
+    let string_to_sign = format!(
+        "SDK-HMAC-SHA256\n{x_sdk_date}\n{}",
+        hex::encode(sha256_digest(canonical_request.as_bytes()))
+    );
+
+    // Direct HMAC with the raw SK — no key derivation chain.
+    let signature = hex::encode(hmac_sha256(
+        creds.secret_access_key.as_bytes(),
+        string_to_sign.as_bytes(),
+    ));
+
+    Ok(format!(
+        "SDK-HMAC-SHA256 Access={}, SignedHeaders={}, Signature={}",
+        creds.access_key_id, signed_headers, signature
+    ))
+}
+
+fn sha256_digest(data: &[u8]) -> Vec<u8> {
+    use sha2::Digest;
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize().to_vec()
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC key length is valid");
+    mac.update(data);
+    mac.finalize().into_bytes().to_vec()
+}
+
+/// Derive the CSMS region and project id from the environment, with fallbacks.
+fn csms_region() -> String {
+    std::env::var(CSMS_REGION_ENV)
+        .or_else(|_| std::env::var("HC_CLOUD_REGION"))
+        .unwrap_or_else(|_| DEFAULT_REGION.to_string())
+}
+
+/// Derive the DEW API endpoint (scheme + host, no trailing slash).
+///
+/// Priority: `LAKEBASE_CSMS_ENDPOINT` > default `https://kms.{region}.myhuaweicloud.com`.
+fn csms_endpoint(region: &str) -> String {
+    std::env::var(CSMS_ENDPOINT_ENV).unwrap_or_else(|_| format!("https://kms.{region}.myhuaweicloud.com"))
+}
+
+fn csms_project_id() -> anyhow::Result<String> {
+    if let Ok(v) = std::env::var(CSMS_PROJECT_ID_ENV) {
+        return Ok(v);
+    }
+    // Fall back to parsing the Pod Identity endpoint, which embeds the
+    // project id in the CCE API URL, e.g.
+    // https://cce.cn-north-7.myhuaweicloud.com/api/v3/projects/{project_id}/...
+    if let Ok(endpoint) = std::env::var("HC_CONTAINER_CREDENTIALS_FULL_URI") {
+        if let Some(idx) = endpoint.find("/projects/") {
+            let rest = &endpoint[idx + "/projects/".len()..];
+            if let Some(end) = rest.find('/') {
+                let pid = &rest[..end];
+                if !pid.is_empty() && pid.len() == 32 {
+                    return Ok(pid.to_string());
+                }
+            }
+        }
+    }
+    Err(anyhow!(
+        "cannot determine CSMS project id: set {CSMS_PROJECT_ID_ENV} env var"
+    ))
+}
+
+/// Fetch the secret value (the RDS password) from DEW CSMS using the
+/// temporary Pod Identity credentials.
+async fn fetch_csms_secret(
+    client: &reqwest::Client,
+    creds: &TempCredentials,
+    secret_name: &str,
+) -> anyhow::Result<String> {
+    let region = csms_region();
+    let project_id = csms_project_id()?;
+    // The DEW unified gateway: `csms.{region}.myhuaweicloud.com` does NOT exist
+    // in all environments (the 203 intranet deployment only resolves `kms.`).
+    // Default to the `kms.` gateway, overridable via LAKEBASE_CSMS_ENDPOINT.
+    let endpoint = csms_endpoint(&region);
+    let url = format!(
+        "{endpoint}/v1/{project_id}/secrets/{secret_name}/versions/latest"
+    );
+
+    let (authorization, x_sdk_date) = sign_request("GET", &url, creds, &region, "csms")?;
+
+    let resp = client
+        .get(&url)
+        .header(AUTHORIZATION, authorization)
+        .header("X-Security-Token", &creds.security_token)
+        .header("X-Sdk-Date", x_sdk_date)
+        .send()
+        .await
+        .with_context(|| format!("failed to call CSMS API {url}"))?;
+
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(anyhow!("CSMS API returned {status}: {body} (url={url})"));
+    }
+
+    let parsed: CsmsSecretResponse = serde_json::from_str(&body)
+        .with_context(|| format!("failed to parse CSMS response: {body}"))?;
+    // Prefer `secret_string` (text-type secrets); fall back to base64-decoded
+    // `secret_binary` if only a binary-type secret is configured.
+    let secret_value = if let Some(text) = parsed.version.secret_string {
+        text
+    } else if let Some(binary) = parsed.version.secret_binary {
+        let decoded = base64_decode(&binary)
+            .with_context(|| "failed to base64-decode secret_binary value")?;
+        String::from_utf8(decoded)
+            .with_context(|| "secret_binary value is not valid UTF-8")?
+    } else {
+        return Err(anyhow!("CSMS response has no secret_string or secret_binary"));
+    };
+
+    tracing::debug!(
+        "Fetched secret {secret_name} from CSMS (length={})",
+        secret_value.len()
+    );
+
+    Ok(secret_value)
+}
+
+/// Base64-decode a string (used for `secret_binary` values).
+fn base64_decode(input: &str) -> anyhow::Result<Vec<u8>> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(input)
+        .with_context(|| "base64 decode failed")
+}
+
+/// A cached credentials entry: the username (optional) + password plus the
+/// instant they were fetched.
+struct CachedCredentials {
+    username: Option<String>,
+    password: String,
+    fetched_at: Instant,
+}
+
+/// Global credentials cache. Initialized lazily on first use; subsequent calls
+/// within [`CSMS_CACHE_TTL`] return the cached credentials without hitting CSMS.
+static CREDENTIALS_CACHE: OnceCell<Arc<Mutex<Option<CachedCredentials>>>> = OnceCell::new();
+
+fn credentials_cache() -> &'static Arc<Mutex<Option<CachedCredentials>>> {
+    CREDENTIALS_CACHE.get_or_init(|| Arc::new(Mutex::new(None)))
+}
+
+/// Whether CSMS-based password resolution is enabled. Returns `true` only
+/// when both `LAKEBASE_CSMS_SECRET_NAME` and `LAKEBASE_DB_URL_TEMPLATE` are
+/// set, so existing deployments that pass `--database-url` directly are
+/// unaffected.
+pub fn csms_enabled() -> bool {
+    std::env::var(CSMS_SECRET_NAME_ENV).is_ok()
+        && std::env::var(DB_URL_TEMPLATE_ENV).is_ok()
+}
+
+/// Fetch the RDS credentials from CSMS, with a short cache to avoid hitting
+/// the CSMS API on every connection-pool reconnect (the pool reuses
+/// connections aggressively and only reconnects every ~60s, but we still
+/// avoid burst traffic during pool warm-up or mass reconnects).
+///
+/// The cache TTL is [`CSMS_CACHE_TTL`] (5 minutes). This means that after an
+/// RDS password rotation, the storage-controller will pick up the new password
+/// within at most 5 minutes — without a restart. A failed connection attempt
+/// also invalidates the cache immediately (see [`invalidate_cache`]).
+pub async fn fetch_credentials_cached() -> anyhow::Result<ExtractedCredentials> {
+    let cache = credentials_cache();
+    let mut guard = cache.lock().await;
+
+    if let Some(cached) = guard.as_ref() {
+        let age = cached.fetched_at.elapsed();
+        if age < CSMS_CACHE_TTL {
+            return Ok(ExtractedCredentials {
+                username: cached.username.clone(),
+                password: cached.password.clone(),
+            });
+        }
+        tracing::debug!(
+            "CSMS credentials cache expired (age={:?}, ttl={:?}), refreshing",
+            age,
+            CSMS_CACHE_TTL
+        );
+    }
+
+    let secret_name = std::env::var(CSMS_SECRET_NAME_ENV).with_context(|| {
+        format!("{CSMS_SECRET_NAME_ENV} env var is required for CSMS credentials")
+    })?;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .context("failed to build HTTP client")?;
+
+    let creds = fetch_pod_identity_credentials(&client).await?;
+    let secret_text = fetch_csms_secret(&client, &creds, &secret_name).await?;
+    let extracted = extract_credentials(&secret_text)?;
+
+    *guard = Some(CachedCredentials {
+        username: extracted.username.clone(),
+        password: extracted.password.clone(),
+        fetched_at: Instant::now(),
+    });
+
+    tracing::info!(
+        "Refreshed RDS credentials from CSMS (secret={}, has_username={}, password_len={})",
+        secret_name,
+        extracted.username.is_some(),
+        extracted.password.len()
+    );
+
+    Ok(extracted)
+}
+
+/// Drop the cached credentials so the next [`fetch_credentials_cached`] call
+/// hits the CSMS API again. Used when a connection attempt fails with the
+/// cached password (e.g. RDS password was rotated out from under us):
+/// invalidating forces an immediate re-fetch of the freshest credentials,
+/// mirroring the OBS "fail fast, re-fetch" behaviour.
+pub fn invalidate_cache() {
+    let cache = credentials_cache();
+    if let Ok(mut guard) = cache.try_lock() {
+        *guard = None;
+        tracing::debug!("CSMS credentials cache invalidated");
+    } else {
+        // The cache is currently being refreshed by another task; clearing is
+        // best-effort and will be picked up on the next refresh anyway.
+        tracing::debug!("CSMS credentials cache busy, skipping immediate invalidation");
+    }
+}
+
+/// Resolve the database URL by substituting the latest credentials from CSMS
+/// into the `LAKEBASE_DB_URL_TEMPLATE` template's `__USERNAME__` and
+/// `__PASSWORD__` placeholders.
+///
+/// Two placeholders are supported:
+///   * `__PASSWORD__` — always replaced with the URL-encoded password from CSMS.
+///   * `__USERNAME__` — replaced with the username from CSMS if the secret
+///     carries one (rotation / RDS-instance credentials in JSON format).
+///     If the secret is a bare password (generic credentials), the template's
+///     literal username is kept as-is (i.e. `__USERNAME__` is left unchanged
+///     only if it isn't present, otherwise the template author already wrote
+///     a concrete username).
+///
+/// Intended to be called from the connection pool's `custom_setup` hook
+/// (`establish_connection_rustls`), so that every new connection uses the
+/// most recent credentials — enabling automatic RDS password (and username,
+/// for dual-account rotation) rotation without restarting the
+/// storage-controller.
+pub async fn resolve_database_url() -> anyhow::Result<String> {
+    let extracted = fetch_credentials_cached().await?;
+    // URL-encode the password so that special characters (@, :, /, etc.) in
+    // the RDS password do not break the connection string when substituted
+    // into the template.
+    let encoded_password =
+        url::form_urlencoded::byte_serialize(extracted.password.as_bytes()).collect::<String>();
+    let template = std::env::var(DB_URL_TEMPLATE_ENV).with_context(|| {
+        format!(
+            "{DB_URL_TEMPLATE_ENV} env var is required for CSMS credentials \
+             (expected a __PASSWORD__ placeholder, optional __USERNAME__)"
+        )
+    })?;
+    if !template.contains("__PASSWORD__") {
+        return Err(anyhow!(
+            "{DB_URL_TEMPLATE_ENV} must contain a __PASSWORD__ placeholder"
+        ));
+    }
+
+    // Replace __USERNAME__ only when CSMS provided one (rotation credentials).
+    // For generic credentials (bare password), the template's literal username
+    // stays as written by the deployer.
+    let url = if let Some(username) = &extracted.username {
+        let encoded_username =
+            url::form_urlencoded::byte_serialize(username.as_bytes()).collect::<String>();
+        template
+            .replace("__USERNAME__", &encoded_username)
+            .replace("__PASSWORD__", &encoded_password)
+    } else {
+        // No username from CSMS (generic/pure-password secret): the template
+        // must not carry a __USERNAME__ placeholder, since substituting an
+        // unknown username would either leak the literal placeholder into the
+        // connection string or silently misparse the URL. Require the
+        // deployer to write a concrete username in the template instead.
+        if template.contains("__USERNAME__") {
+            return Err(anyhow!(
+                "{DB_URL_TEMPLATE_ENV} contains a __USERNAME__ placeholder but the CSMS \
+                 secret is a bare password without a username; write the concrete \
+                 username in the template (e.g. postgresql://root:__PASSWORD__@host/db) \
+                 or use rotation-style credentials (JSON with username+password)"
+            ));
+        }
+        template.replace("__PASSWORD__", &encoded_password)
+    };
+
+    Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verify the signature algorithm against a known-good signature that was
+    /// validated against the live DEW APIGW (HTTP 200 on the CSMS
+    /// ShowSecretVersion call in the 203 environment, 2026-09-10). Pins:
+    /// `\n`-separated canonical request, trailing `/` on the signing path,
+    /// 3-line StringToSign, direct HMAC(SK, StringToSign).
+    #[test]
+    fn sign_request_matches_verified_signature() {
+        let creds = TempCredentials {
+            access_key_id: "HST3AF5ZNOD40WNQGC28".to_string(),
+            secret_access_key: "2Na3etxVzqYLPQm3nnX7iaz3CCnDpmFXnVRUPk5s".to_string(),
+            security_token: "dummy-token".to_string(),
+        };
+        // Same request that returned HTTP 200 from the live CSMS API.
+        let url = "https://kms.cn-north-7.myhuaweicloud.com/v1/3e0e3d6ac676424c9ca96994e9bac403/secrets/storage-controller-rds/versions/latest";
+        let auth = sign_request_with_time("GET", url, &creds, "20260910T084522Z").unwrap();
+
+        let sig = auth
+            .split("Signature=")
+            .nth(1)
+            .expect("signature present");
+        // Verified via HTTP 200 for X-Sdk-Date=20260910T084522Z (signing path
+        // with trailing slash, direct HMAC(SK, StringToSign)).
+        assert_eq!(
+            sig,
+            "d94d7caf679d991c2d4172899af127abeeb9bb85deae8f5ab2be7e2729d970f4"
+        );
+    }
+
+    /// `extract_credentials` handles both plain-password and JSON formats.
+    #[test]
+    fn extract_credentials_handles_formats() {
+        let plain = extract_credentials("Neon@2026").unwrap();
+        assert_eq!(plain.password, "Neon@2026");
+        assert!(plain.username.is_none());
+
+        let json = extract_credentials(r#"{"username":"root","password":"Neon@2026"}"#).unwrap();
+        assert_eq!(json.password, "Neon@2026");
+        assert_eq!(json.username.as_deref(), Some("root"));
+    }
+
+    /// `resolve_database_url` URL-encodes the password into the template.
+    #[tokio::test]
+    async fn resolve_database_url_encodes_password() {
+        // Bypass the cache/network by seeding it directly.
+        let cache = credentials_cache();
+        *cache.lock().await = Some(CachedCredentials {
+            username: None,
+            password: "Neon@2026".to_string(),
+            fetched_at: Instant::now(),
+        });
+
+        // SAFETY: tests are single-threaded; no other thread reads this env var.
+        unsafe {
+            std::env::set_var(
+                DB_URL_TEMPLATE_ENV,
+                "postgresql://root:__PASSWORD__@192.168.0.86:5432/storage_controller",
+            );
+        }
+        let url = resolve_database_url().await.unwrap();
+        assert_eq!(
+            url,
+            "postgresql://root:Neon%402026@192.168.0.86:5432/storage_controller"
+        );
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(DB_URL_TEMPLATE_ENV) };
+    }
+}

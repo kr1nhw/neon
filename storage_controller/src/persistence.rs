@@ -2529,16 +2529,74 @@ fn client_config_with_root_certs() -> anyhow::Result<rustls::ClientConfig> {
 }
 
 fn establish_connection_rustls(config: &str) -> BoxFuture<ConnectionResult<AsyncPgConnection>> {
-    let fut = async {
+    let config = config.to_string();
+    let fut = async move {
+        // If CSMS-based password resolution is enabled, fetch the latest
+        // password from DEW CSMS (cached for ~5 minutes) and substitute it
+        // into the URL template. This enables automatic RDS password rotation
+        // without restarting the storage-controller: each new connection
+        // opened by the pool (every ~60s max lifetime) uses the freshest
+        // password. If CSMS is not enabled, fall through to the original
+        // config string, preserving backward compatibility.
+        let connstr = if crate::lakebase_csms::csms_enabled() {
+            match crate::lakebase_csms::resolve_database_url().await {
+                Ok(url) => {
+                    tracing::debug!("Using CSMS-resolved database URL");
+                    url
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to resolve database URL from CSMS ({e:#}); falling back to the configured database URL"
+                    );
+                    config.clone()
+                }
+            }
+        } else {
+            config.clone()
+        };
+
         // We first set up the way we want rustls to work.
         let rustls_config = client_config_with_root_certs()
             .map_err(|err| ConnectionError::BadConnection(format!("{err:?}")))?;
         let tls = tokio_postgres_rustls::MakeRustlsConnect::new(rustls_config);
-        let (client, conn) = tokio_postgres::connect(config, tls)
-            .await
-            .map_err(|e| ConnectionError::BadConnection(e.to_string()))?;
+        let connect_result = tokio_postgres::connect(&connstr, tls).await;
 
-        AsyncPgConnection::try_from_client_and_connection(client, conn).await
+        // If the connection failed with the (possibly cached) password, and
+        // CSMS is enabled, invalidate the cache and retry once with a freshly
+        // fetched password. This handles the RDS password-rotation window
+        // where DEW rotated the password but our cache still holds the old
+        // one — mirroring the OBS "fail fast, re-fetch" behaviour.
+        if let Err(e) = &connect_result {
+            if crate::lakebase_csms::csms_enabled() {
+                tracing::warn!(
+                    "Connection failed ({e}); invalidating CSMS cache and retrying with fresh password"
+                );
+                crate::lakebase_csms::invalidate_cache();
+                match crate::lakebase_csms::resolve_database_url().await {
+                    Ok(fresh_url) => {
+                        let rustls_config = client_config_with_root_certs()
+                            .map_err(|err| ConnectionError::BadConnection(format!("{err:?}")))?;
+                        let tls = tokio_postgres_rustls::MakeRustlsConnect::new(rustls_config);
+                        let (client, conn) = tokio_postgres::connect(&fresh_url, tls)
+                            .await
+                            .map_err(|e| ConnectionError::BadConnection(e.to_string()))?;
+                        return AsyncPgConnection::try_from_client_and_connection(client, conn)
+                            .await;
+                    }
+                    Err(refresh_err) => {
+                        tracing::error!(
+                            "Failed to resolve fresh database URL from CSMS after connection failure ({refresh_err:#})"
+                        );
+                    }
+                }
+            }
+        }
+
+        match connect_result {
+            Ok((client, conn)) => AsyncPgConnection::try_from_client_and_connection(client, conn)
+                .await,
+            Err(e) => Err(ConnectionError::BadConnection(e.to_string())),
+        }
     };
     fut.boxed()
 }

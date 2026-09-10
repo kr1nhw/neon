@@ -292,12 +292,17 @@ impl Secrets {
     /// Load secrets from, in order of preference:
     /// - CLI args if database URL is provided on the CLI
     /// - Environment variables if DATABASE_URL is set.
+    /// - If neither is set, fetch the database URL from DEW CSMS using CCE Pod
+    ///   Identity temporary credentials (LakeBase feature: no plaintext
+    ///   password in the deployment).
     async fn load(args: &Cli) -> anyhow::Result<Self> {
-        let Some(database_url) = Self::load_secret(&args.database_url, Self::DATABASE_URL_ENV)
-        else {
-            anyhow::bail!(
-                "Database URL is not set (set `--database-url`, or `DATABASE_URL` environment)"
-            )
+        let database_url = if let Some(v) = Self::load_secret(&args.database_url, Self::DATABASE_URL_ENV) {
+            v
+        } else {
+            tracing::info!(
+                "No --database-url / DATABASE_URL provided; fetching database URL from DEW CSMS"
+            );
+            storage_controller::lakebase_csms::resolve_database_url().await?
         };
 
         let public_key = match Self::load_secret(&args.public_key, Self::PUBLIC_KEY_ENV) {
