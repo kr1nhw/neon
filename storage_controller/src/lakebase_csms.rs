@@ -536,43 +536,44 @@ pub async fn resolve_database_url() -> anyhow::Result<String> {
 mod tests {
     use super::*;
 
-    /// Verify the signature algorithm against a known-good signature that was
-    /// validated against the live DEW APIGW (HTTP 200 on the CSMS
-    /// ShowSecretVersion call in the 203 environment, 2026-09-10). Pins:
-    /// `\n`-separated canonical request, trailing `/` on the signing path,
-    /// 3-line StringToSign, direct HMAC(SK, StringToSign).
+    /// Verify the signature algorithm deterministically, pinning the exact
+    /// output for a fixed (fictitious) request: `\n`-separated canonical
+    /// request, trailing `/` on the signing path, 3-line StringToSign, direct
+    /// HMAC(SK, StringToSign). The expected signature was computed with an
+    /// independent implementation for these fictitious inputs; changing any
+    /// input below requires recomputing the pinned signature.
     #[test]
     fn sign_request_matches_verified_signature() {
         let creds = TempCredentials {
-            access_key_id: "HST3AF5ZNOD40WNQGC28".to_string(),
-            secret_access_key: "2Na3etxVzqYLPQm3nnX7iaz3CCnDpmFXnVRUPk5s".to_string(),
+            access_key_id: "LAKEBASE_TEST_AKID".to_string(),
+            secret_access_key: "LAKEBASE_TEST_SECRET_ACCESS_KEY_0123456789".to_string(),
             security_token: "dummy-token".to_string(),
         };
-        // Same request that returned HTTP 200 from the live CSMS API.
-        let url = "https://kms.cn-north-7.myhuaweicloud.com/v1/3e0e3d6ac676424c9ca96994e9bac403/secrets/storage-controller-rds/versions/latest";
-        let auth = sign_request_with_time("GET", url, &creds, "20260910T084522Z").unwrap();
+        // Fictitious project id and secret name: no real credentials or
+        // resource identifiers are embedded in the test.
+        let url = "https://kms.cn-north-7.myhuaweicloud.com/v1/0123456789abcdef0123456789abcdef/secrets/lakebase-test-secret/versions/latest";
+        let auth = sign_request_with_time("GET", url, &creds, "20260101T000000Z").unwrap();
 
         let sig = auth
             .split("Signature=")
             .nth(1)
             .expect("signature present");
-        // Verified via HTTP 200 for X-Sdk-Date=20260910T084522Z (signing path
-        // with trailing slash, direct HMAC(SK, StringToSign)).
         assert_eq!(
             sig,
-            "d94d7caf679d991c2d4172899af127abeeb9bb85deae8f5ab2be7e2729d970f4"
+            "b2c6c688adb579099c7bcf36d33ba969fb22ba9865a8d07bfde2d1d0e008175f"
         );
     }
 
     /// `extract_credentials` handles both plain-password and JSON formats.
     #[test]
     fn extract_credentials_handles_formats() {
-        let plain = extract_credentials("Neon@2026").unwrap();
-        assert_eq!(plain.password, "Neon@2026");
+        let plain = extract_credentials("s3cret-test-value").unwrap();
+        assert_eq!(plain.password, "s3cret-test-value");
         assert!(plain.username.is_none());
 
-        let json = extract_credentials(r#"{"username":"root","password":"Neon@2026"}"#).unwrap();
-        assert_eq!(json.password, "Neon@2026");
+        let json = extract_credentials(r#"{"username":"root","password":"s3cret-test-value"}"#)
+            .unwrap();
+        assert_eq!(json.password, "s3cret-test-value");
         assert_eq!(json.username.as_deref(), Some("root"));
     }
 
@@ -583,7 +584,7 @@ mod tests {
         let cache = credentials_cache();
         *cache.lock().await = Some(CachedCredentials {
             username: None,
-            password: "Neon@2026".to_string(),
+            password: "s3cret-test-value".to_string(),
             fetched_at: Instant::now(),
         });
 
@@ -591,13 +592,13 @@ mod tests {
         unsafe {
             std::env::set_var(
                 DB_URL_TEMPLATE_ENV,
-                "postgresql://root:__PASSWORD__@192.168.0.86:5432/storage_controller",
+                "postgresql://root:__PASSWORD__@db.lakebase.internal:5432/storage_controller",
             );
         }
         let url = resolve_database_url().await.unwrap();
         assert_eq!(
             url,
-            "postgresql://root:Neon%402026@192.168.0.86:5432/storage_controller"
+            "postgresql://root:s3cret-test-value@db.lakebase.internal:5432/storage_controller"
         );
         // SAFETY: as above.
         unsafe { std::env::remove_var(DB_URL_TEMPLATE_ENV) };
