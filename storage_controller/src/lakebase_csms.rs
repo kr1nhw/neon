@@ -331,7 +331,10 @@ async fn fetch_csms_secret(
         .with_context(|| format!("failed to call CSMS API {url}"))?;
 
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
+    let body = match resp.text().await {
+        Ok(text) => text,
+        Err(e) => format!("<failed to decode response body: {e}>"),
+    };
     if !status.is_success() {
         return Err(anyhow!("CSMS API returned {status}: {body} (url={url})"));
     }
