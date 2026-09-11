@@ -302,6 +302,76 @@ fn csms_project_id() -> anyhow::Result<String> {
     ))
 }
 
+/// Resolve the CSMS project id: explicit env, else Pod Identity URL parse,
+/// else query IAM `/v3/projects` and match the project name to the region.
+async fn resolve_project_id(
+    client: &reqwest::Client,
+    creds: &TempCredentials,
+    region: &str,
+) -> anyhow::Result<String> {
+    if let Ok(v) = std::env::var(CSMS_PROJECT_ID_ENV) {
+        return Ok(v);
+    }
+    if let Ok(pid) = csms_project_id() {
+        // From Pod Identity URL parsing.
+        if !pid.is_empty() {
+            return Ok(pid);
+        }
+    }
+    fetch_project_id_from_iam(client, creds, region).await
+}
+
+/// IAM projects response: `{"projects": [{"name": ..., "id": ...}, ...]}`.
+#[derive(Deserialize)]
+struct IamProjectsResponse {
+    projects: Vec<IamProject>,
+}
+
+#[derive(Deserialize)]
+struct IamProject {
+    name: String,
+    id: String,
+}
+
+/// Call IAM `GET /v3/projects` with the temporary credentials and return the
+/// id of the project whose name matches `region`.
+async fn fetch_project_id_from_iam(
+    client: &reqwest::Client,
+    creds: &TempCredentials,
+    region: &str,
+) -> anyhow::Result<String> {
+    let host = format!("iam.{region}.myhuaweicloud.com");
+    let url = format!("https://{host}/v3/projects");
+    let (authorization, x_sdk_date) = sign_request("GET", &url, creds, region, "iam")?;
+
+    let resp = client
+        .get(&url)
+        .header(AUTHORIZATION, authorization)
+        .header("X-Security-Token", &creds.security_token)
+        .header("X-Sdk-Date", x_sdk_date)
+        .send()
+        .await
+        .with_context(|| format!("failed to call IAM projects API {url}"))?;
+
+    let status = resp.status();
+    let body = match resp.text().await {
+        Ok(text) => text,
+        Err(e) => format!("<failed to decode response body: {e}>"),
+    };
+    if !status.is_success() {
+        return Err(anyhow!("IAM projects API returned {status}: {body} (url={url})"));
+    }
+
+    let parsed: IamProjectsResponse = serde_json::from_str(&body)
+        .with_context(|| format!("failed to parse IAM projects response: {body}"))?;
+    parsed
+        .projects
+        .into_iter()
+        .find(|p| p.name == region)
+        .map(|p| p.id)
+        .ok_or_else(|| anyhow!("IAM returned no project with name {region}"))
+}
+
 /// Fetch the secret value (the RDS password) from DEW CSMS using the
 /// temporary Pod Identity credentials.
 async fn fetch_csms_secret(
@@ -310,7 +380,7 @@ async fn fetch_csms_secret(
     secret_name: &str,
 ) -> anyhow::Result<String> {
     let region = csms_region();
-    let project_id = csms_project_id()?;
+    let project_id = resolve_project_id(client, creds, &region).await?;
     // The DEW unified gateway: `csms.{region}.myhuaweicloud.com` does NOT exist
     // in all environments (the 203 intranet deployment only resolves `kms.`).
     // Default to the `kms.` gateway, overridable via LAKEBASE_CSMS_ENDPOINT.
