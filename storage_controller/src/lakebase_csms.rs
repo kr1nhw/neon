@@ -302,8 +302,9 @@ fn csms_project_id() -> anyhow::Result<String> {
     ))
 }
 
-/// Resolve the CSMS project id: explicit env, else Pod Identity URL parse,
-/// else query IAM `/v3/projects` and match the project name to the region.
+/// Resolve the CSMS project id: env > Pod Identity URL > IAM query (cached
+/// for the process lifetime — it is fixed per environment; a restart
+/// re-resolves).
 async fn resolve_project_id(
     client: &reqwest::Client,
     creds: &TempCredentials,
@@ -312,14 +313,23 @@ async fn resolve_project_id(
     if let Ok(v) = std::env::var(CSMS_PROJECT_ID_ENV) {
         return Ok(v);
     }
+    if let Some(pid) = PROJECT_ID_CACHE.get() {
+        return Ok(pid.clone());
+    }
     if let Ok(pid) = csms_project_id() {
         // From Pod Identity URL parsing.
         if !pid.is_empty() {
             return Ok(pid);
         }
     }
-    fetch_project_id_from_iam(client, creds, region).await
+    let pid = fetch_project_id_from_iam(client, creds, region).await?;
+    let _ = PROJECT_ID_CACHE.set(pid.clone());
+    Ok(pid)
 }
+
+/// Process-lifetime cache of the IAM-resolved project id (fixed per environment).
+static PROJECT_ID_CACHE: OnceCell<String> = OnceCell::new();
+
 
 /// IAM projects response: `{"projects": [{"name": ..., "id": ...}, ...]}`.
 #[derive(Deserialize)]
