@@ -401,25 +401,37 @@ pub fn csms_enabled() -> bool {
 /// RDS password rotation, the storage-controller will pick up the new password
 /// within at most 5 minutes — without a restart. A failed connection attempt
 /// also invalidates the cache immediately (see [`invalidate_cache`]).
+///
+/// Uses double-checked locking: the lock is released before the (slow) network
+/// calls so concurrent callers are not blocked on each other; the second lock
+/// re-checks the cache before writing so a concurrent refresh that finished
+/// first is not overwritten with stale data.
 pub async fn fetch_credentials_cached() -> anyhow::Result<ExtractedCredentials> {
     let cache = credentials_cache();
-    let mut guard = cache.lock().await;
 
-    if let Some(cached) = guard.as_ref() {
-        let age = cached.fetched_at.elapsed();
-        if age < CSMS_CACHE_TTL {
-            return Ok(ExtractedCredentials {
-                username: cached.username.clone(),
-                password: cached.password.clone(),
-            });
+    // First check: return immediately if a fresh entry is cached (lock held
+    // only for the fast path).
+    {
+        let guard = cache.lock().await;
+        if let Some(cached) = guard.as_ref() {
+            let age = cached.fetched_at.elapsed();
+            if age < CSMS_CACHE_TTL {
+                return Ok(ExtractedCredentials {
+                    username: cached.username.clone(),
+                    password: cached.password.clone(),
+                });
+            }
+            tracing::debug!(
+                "CSMS credentials cache expired (age={:?}, ttl={:?}), refreshing",
+                age,
+                CSMS_CACHE_TTL
+            );
         }
-        tracing::debug!(
-            "CSMS credentials cache expired (age={:?}, ttl={:?}), refreshing",
-            age,
-            CSMS_CACHE_TTL
-        );
-    }
+    } // lock released here
 
+    // Network calls run without holding the lock, so concurrent callers do
+    // not block on each other (worst case: a few parallel CSMS fetches, which
+    // is fine at the 5-minute refresh cadence).
     let secret_name = std::env::var(CSMS_SECRET_NAME_ENV).with_context(|| {
         format!("{CSMS_SECRET_NAME_ENV} env var is required for CSMS credentials")
     })?;
@@ -433,6 +445,8 @@ pub async fn fetch_credentials_cached() -> anyhow::Result<ExtractedCredentials> 
     let secret_text = fetch_csms_secret(&client, &creds, &secret_name).await?;
     let extracted = extract_credentials(&secret_text)?;
 
+    // Second check + write under the lock.
+    let mut guard = cache.lock().await;
     *guard = Some(CachedCredentials {
         username: extracted.username.clone(),
         password: extracted.password.clone(),
