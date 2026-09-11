@@ -330,7 +330,6 @@ async fn resolve_project_id(
 /// Process-lifetime cache of the IAM-resolved project id (fixed per environment).
 static PROJECT_ID_CACHE: OnceCell<String> = OnceCell::new();
 
-
 /// IAM projects response: `{"projects": [{"name": ..., "id": ...}, ...]}`.
 #[derive(Deserialize)]
 struct IamProjectsResponse {
