@@ -1314,7 +1314,7 @@ WORKDIR /ext-src
 COPY code/pgvectorscale ./pgvectorscale-src
 RUN cd pgvectorscale-src/pgvectorscale && \
     sed -i 's/pgrx = "=0.16.1"/pgrx = { version = "=0.16.1", features = ["unsafe-postgres"] }/g' Cargo.toml && \
-    cargo pgrx install --release && \
+    cargo pgrx install --release --no-default-features --features "pg${PG_VERSION#v} neon" && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/vectorscale.control
 
 
