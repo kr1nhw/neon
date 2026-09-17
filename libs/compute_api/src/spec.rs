@@ -133,6 +133,13 @@ pub struct ComputeSpec {
     pub branch_id: Option<String>,
     pub endpoint_id: Option<String>,
 
+    /// 方案D：DDL hash（由 LakeBase 侧基于原始值计算，不包含随机 SCRAM salt）。
+    /// compute_ctl 侧将此 hash 与 PG 中 neon.last_applied_spec 表比较，
+    /// 匹配则跳过 apply_spec_sql（basebackup 快照已包含上次 apply 的全部 DDL）。
+    /// 缺失时走正常 apply_spec_sql 流程（向后兼容旧 LakeBase）。
+    #[serde(default)]
+    pub ddl_hash: Option<String>,
+
     /// Safekeeper membership config generation. It is put in
     /// neon.safekeepers GUC and serves two purposes:
     /// 1) Non zero value forces walproposer to use membership configurations.

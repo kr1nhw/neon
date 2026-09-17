@@ -221,6 +221,7 @@ pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
         config,
         &node_info,
         connect_compute::TlsNegotiation::Postgres,
+        None,
     )
     .or_else(|e| async { Err(stream.throw_error(e, Some(ctx)).await) })
     .await?;

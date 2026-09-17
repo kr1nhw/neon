@@ -3,6 +3,7 @@ use thiserror::Error;
 use crate::auth::Backend;
 use crate::auth::backend::ComputeUserInfo;
 use crate::cache::common::Cache;
+use crate::cache::node_info::CachedNodeInfo;
 use crate::compute::{AuthInfo, ComputeConnection, ConnectionError, PostgresError};
 use crate::config::ProxyConfig;
 use crate::context::RequestContext;
@@ -45,6 +46,7 @@ pub(crate) async fn connect_to_compute_and_auth(
     user_info: &Backend<'_, ComputeUserInfo>,
     auth_info: AuthInfo,
     tls: TlsNegotiation,
+    pre_fetched_node_info: Option<CachedNodeInfo>,
 ) -> Result<ComputeConnection, AuthError> {
     let mut attempt = 0;
 
@@ -58,7 +60,9 @@ pub(crate) async fn connect_to_compute_and_auth(
     // As such, we retry once here if the `authenticate` function fails and the error is valid to retry.
     loop {
         attempt += 1;
-        let mut node = connect_to_compute(ctx, config, user_info, tls).await?;
+        // 方案L：首次尝试使用预取的 node_info（与 SCRAM 认证并行获取），重试时不使用
+        let pre_info = if attempt == 1 { pre_fetched_node_info.take() } else { None };
+        let mut node = connect_to_compute(ctx, config, user_info, tls, pre_info).await?;
 
         let res = auth_info.authenticate(ctx, &mut node).await;
         match res {
