@@ -1006,6 +1006,49 @@ impl Service {
         Ok(())
     }
 
+    /// 解析租户的加密开关（NULL 时回源 lakebase-admin 判定），并回填
+    /// 内存缓存 + 数据库。`get_tenant_plain_key` 与 `get_current_key_version`
+    /// 共用，保证两接口对 NULL 的处理一致。
+    ///
+    /// - `encryption_enabled` 已明确（true/false）：直接返回，不回源。
+    /// - NULL：先查内存缓存，miss 则调 admin encryption-info；admin 明确给出
+    ///   状态后回填缓存与 DB；admin 404（实体不存在）→ fail-loud，不静默当「未加密」。
+    async fn resolve_encryption_enabled(
+        &self,
+        neon_tenant_id: &[u8; 16],
+        lakebase: &str,
+        encryption_enabled: Option<bool>,
+    ) -> anyhow::Result<bool> {
+        let Some(enabled) = encryption_enabled else {
+            // 先查内存缓存（加速层）。
+            if let Some(cached) = self.encryption_enabled_cache.get(lakebase) {
+                // 缓存命中，回填数据库。
+                self.persistence
+                    .update_encryption_enabled(neon_tenant_id, cached)
+                    .await?;
+                return Ok(cached);
+            }
+            // 缓存 miss，调 encryption-info 接口。
+            let enabled = match self.lakebase_admin.fetch_encryption_info(lakebase).await? {
+                // admin 明确给出加密状态（200 + encryption_enabled）
+                Some(enabled) => enabled,
+                // admin 无该实体（404）：加密状态未知，fail-loud，不静默当「未加密」
+                None => {
+                    anyhow::bail!(
+                        "tenant {lakebase} not registered in lakebase-admin, encryption status unknown"
+                    );
+                }
+            };
+            // 回填内存缓存 + 数据库。
+            self.encryption_enabled_cache.insert(lakebase, enabled);
+            self.persistence
+                .update_encryption_enabled(neon_tenant_id, enabled)
+                .await?;
+            return Ok(enabled);
+        };
+        Ok(enabled)
+    }
+
     /// M6 (key service): fetch the plaintext DEK for a Neon tenant (resolved
     /// through the tenant -> LakeBase tenant mapping). Returns
     /// `(lakebase_tenant_id, key_id, plain_key)` when registered.
@@ -1029,37 +1072,10 @@ impl Service {
         };
 
         // 步骤 2: 如果加密状态未知（NULL），调 encryption-info 接口并回填数据库。
-        let encryption_enabled = match encryption_enabled {
-            Some(enabled) => enabled,
-            None => {
-                // 先查内存缓存（加速层）。
-                if let Some(cached) = self.encryption_enabled_cache.get(&lakebase) {
-                    // 缓存命中，回填数据库。
-                    self.persistence
-                        .update_encryption_enabled(&neon_tenant_id, cached)
-                        .await?;
-                    cached
-                } else {
-                    // 缓存 miss，调 encryption-info 接口。
-                    let enabled = match self.lakebase_admin.fetch_encryption_info(&lakebase).await? {
-                        // admin 明确给出加密状态（200 + encryption_enabled）
-                        Some(enabled) => enabled,
-                        // admin 无该实体（404）：加密状态未知，fail-loud，不静默当「未加密」
-                        None => {
-                            anyhow::bail!(
-                                "tenant {lakebase} not registered in lakebase-admin, encryption status unknown"
-                            );
-                        }
-                    };
-                    // 回填内存缓存 + 数据库。
-                    self.encryption_enabled_cache.insert(&lakebase, enabled);
-                    self.persistence
-                        .update_encryption_enabled(&neon_tenant_id, enabled)
-                        .await?;
-                    enabled
-                }
-            }
-        };
+        // 与 get_current_key_version 共用 resolve_encryption_enabled，保证一致。
+        let encryption_enabled = self
+            .resolve_encryption_enabled(&neon_tenant_id, &lakebase, encryption_enabled)
+            .await?;
 
         // 步骤 3: 租户未开启加密，返回 None（404）。
         if !encryption_enabled {
@@ -1119,6 +1135,10 @@ impl Service {
     /// 节点回退明文模式**——不假设 `neon_tenant_id == lakebase_tenant_id`：
     /// 两者是不同概念，SC 无法从 neon id 推导 lakebase id，任何猜测都会
     /// 产生错误映射并污染数据库。
+    ///
+    /// 加密状态未知（NULL）时回源 lakebase-admin 判定（与 `get_tenant_plain_key`
+    /// 一致）：admin 明确未加密 → 返回 `Ok(None)`（404，节点回退明文）；
+    /// admin 明确加密 → 返回 active 版本；admin 404 → fail-loud。
     pub async fn get_current_key_version(
         &self,
         neon_tenant_id: [u8; 16],
@@ -1134,8 +1154,15 @@ impl Service {
             return Ok(None);
         };
 
-        // 数据库中明确标记租户未加密 → 返回 None（404），不得误判为加密版本。
-        if encryption_enabled == Some(false) {
+        // NULL / false / true 统一经 resolve_encryption_enabled 判定：
+        // - false → Ok(None)（404，明文）
+        // - NULL → 回源 admin（缓存/encryption-info），admin 未加密 → None，
+        //   admin 加密 → 继续取版本；admin 404 → fail-loud
+        // - true → 继续取版本
+        if !self
+            .resolve_encryption_enabled(&neon_tenant_id, &lakebase, encryption_enabled)
+            .await?
+        {
             return Ok(None);
         }
 
