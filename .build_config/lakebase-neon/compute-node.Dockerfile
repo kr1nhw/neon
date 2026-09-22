@@ -137,7 +137,7 @@ SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 #          extension compile reports them missing.
 # pkgconfig verified present. libstdc++ headers come from gcc-c++ (no separate -dev).
 RUN yum makecache && \
-    yum install -y --allowerasing \
+    yum install -y --allowerasing --nobest \
     cmake git autoconf automake libtool gcc gcc-c++ make bison flex readline-devel \
     zlib-devel libxml2-devel libcurl-devel libuuid-devel wget ca-certificates pkgconfig openssl-devel \
     libicu-devel libxslt-devel lz4-devel libzstd-devel zstd curl unzip python3-pip \
@@ -273,7 +273,7 @@ RUN case "${PG_VERSION:?}" in \
 FROM pg-build AS postgis-build-deps
 # TODO(euler): verify boost-devel/CGAL-devel/OpenSceneGraph-devel/protobuf-c-compiler/libxslt names in EulerOS 2.0SP9.
 RUN yum makecache && \
-    yum install -y --allowerasing \
+    yum install -y --allowerasing --nobest \
     gdal gdal-devel boost-devel CGAL-devel gmp-devel mpfr-devel OpenSceneGraph-devel protobuf-c-devel protobuf-c-compiler libxslt \
     && yum clean all && rm -rf /var/cache/yum
 
@@ -398,7 +398,7 @@ WORKDIR /ext-src/plv8-src
 # ninja is pip-installed in build-deps (inherited here); ncurses-devel/binutils/
 # clang to be verified in EulerOS 2.0SP9.
 RUN yum makecache && \
-    yum install -y --allowerasing python3-devel ncurses-devel binutils clang \
+    yum install -y --allowerasing --nobest python3-devel ncurses-devel binutils clang \
     && yum clean all && rm -rf /var/cache/yum
 COPY --from=plv8-src /ext-src/ /ext-src/
 RUN make DOCKER=1 -j $(getconf _NPROCESSORS_ONLN) v8
@@ -909,7 +909,7 @@ FROM pg-build AS rdkit-build
 # TODO(euler): verify eigen3-devel / boost-devel in EulerOS 2.0SP9 (Debian used
 # versioned libboost-1.74 sub-packages; EulerOS boost-devel covers them all).
 RUN yum makecache && \
-    yum install -y --allowerasing boost-devel eigen3-devel \
+    yum install -y --allowerasing --nobest boost-devel eigen3-devel \
     && yum clean all && rm -rf /var/cache/yum
 
 COPY --from=rdkit-src /ext-src/ /ext-src/
@@ -1195,7 +1195,7 @@ COPY code/mp11 /tmp/mp11
 COPY code/dlpack /tmp/dlpack
 COPY code/FP16 /tmp/FP16
 
-RUN yum makecache && yum install -y --allowerasing zip && \
+RUN yum makecache && yum install -y --allowerasing --nobest zip && \
     MIRROR=/ext-src/onnxruntime-src/mirror/github.com && \
     mkdir -p $MIRROR/protocolbuffers/protobuf/archive/refs/tags \
              $MIRROR/google/re2/archive/refs/tags \
@@ -1221,7 +1221,7 @@ RUN yum makecache && yum install -y --allowerasing zip && \
 # TODO(euler): python3 venv module may need python3-libs / python3-devel on EulerOS.
 WORKDIR /ext-src/onnxruntime-src
 RUN yum makecache && \
-    yum install -y --allowerasing python3 python3-pip python3-libs && \
+    yum install -y --allowerasing --nobest python3 python3-pip python3-libs && \
     yum clean all && rm -rf /var/cache/yum && \
     python3 -m venv venv && \
     . venv/bin/activate && \
@@ -1862,7 +1862,7 @@ COPY .build_config/lakebase-neon/euleros.repo /etc/yum.repos.d/euleros.repo
 
 RUN set -e \
     && yum makecache \
-    && yum install -y --allowerasing \
+    && yum install -y --allowerasing --nobest \
         gcc gcc-c++ make \
         git \
         ca-certificates \
@@ -1961,7 +1961,7 @@ ARG DEBIAN_VERSION=bookworm
 
 # This is required for the PostGIS test
 # TODO(euler): verify proj-devel / gdal-devel in EulerOS 2.0SP9.
-RUN yum makecache && yum install -y --allowerasing proj-devel gdal-devel time \
+RUN yum makecache && yum install -y --allowerasing --nobest proj-devel gdal-devel time \
     && yum clean all && rm -rf /var/cache/yum
 
 COPY docker-compose/ext-src/ /ext-src/
@@ -2015,7 +2015,7 @@ RUN echo /usr/local/pgsql/lib > /etc/ld.so.conf.d/00-neon.conf && /sbin/ldconfig
 # TODO(euler): libtap-parser-sourcehandler-pgtap-perl is a Debian perl module name;
 # on EulerOS it may need `cpan TAP::Parser::SourceHandler::pgTAP` or a different rpm.
 # parallel/jq may need EPEL or different names on EulerOS 2.0SP9.
-RUN yum makecache && yum install -y --allowerasing jq parallel \
+RUN yum makecache && yum install -y --allowerasing --nobest jq parallel \
    && yum clean all && rm -f /ext-src/*.tar.gz /ext-src/*.patch /var/cache/yum
 ENV PATH=/usr/local/pgsql/bin:$PATH
 ENV PGHOST=compute1
@@ -2050,7 +2050,7 @@ COPY .build_config/lakebase-neon/euleros.repo /etc/yum.repos.d/euleros.repo
 # variant which EulerOS may not package), libprotobuf-c, rsyslog-gnutls,
 # procps-ng, locale data (glibc-langpack-en).
 RUN yum makecache && \
-    yum install -y --allowerasing \
+    yum install -y --allowerasing --nobest \
         ca-certificates \
         gdb \
         iproute \
