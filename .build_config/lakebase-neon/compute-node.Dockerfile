@@ -136,11 +136,11 @@ SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 # - clang-devel / jsonnet: dropped for now; re-add or source-build if a later
 #          extension compile reports them missing.
 # pkgconfig verified present. libstdc++ headers come from gcc-c++ (no separate -dev).
-RUN yum makecache && \
+RUN yum makecache && yum downgrade -y zstd && \
     yum install -y --allowerasing --nobest \
     cmake git autoconf automake libtool gcc gcc-c++ make bison flex readline-devel \
     zlib-devel libxml2-devel libcurl-devel libuuid-devel wget ca-certificates pkgconfig openssl-devel \
-    libicu-devel libxslt-devel lz4-devel libzstd-devel zstd curl unzip python3-pip \
+    libicu-devel libxslt-devel lz4-devel libzstd-devel zstd curl unzip python3-pip patch diffutils \
     && yum clean all && rm -rf /var/cache/yum \
     && python3 -m pip install --index-url https://mirrors.tools.huawei.com/pypi/simple/ --trusted-host mirrors.tools.huawei.com --upgrade "pip<24" \
     && python3 -m pip install --index-url https://mirrors.tools.huawei.com/pypi/simple/ --trusted-host mirrors.tools.huawei.com ninja \
