@@ -142,7 +142,8 @@ RUN yum makecache && \
     zlib-devel libxml2-devel libcurl-devel libuuid-devel wget ca-certificates pkgconfig openssl-devel \
     libicu-devel libxslt-devel lz4-devel libzstd-devel zstd curl unzip python3-pip \
     && yum clean all && rm -rf /var/cache/yum \
-    && pip3 install --index-url https://mirrors.tools.huawei.com/pypi/simple/ --trusted-host mirrors.tools.huawei.com ninja \
+    && python3 -m pip install --index-url https://mirrors.tools.huawei.com/pypi/simple/ --trusted-host mirrors.tools.huawei.com --upgrade "pip<24" \
+    && python3 -m pip install --index-url https://mirrors.tools.huawei.com/pypi/simple/ --trusted-host mirrors.tools.huawei.com ninja \
     && useradd -ms /bin/bash nonroot -b /home \
     # Install protoc from binary release, since the distro's version is too old. \
     && curl -fsSLk "https://cmc.cloudartifact.szv.dragon.tools.huawei.com/artifactory/opensource_general/protobuf/v${PROTOC_VERSION}/package/protoc-${PROTOC_VERSION}-linux-$(uname -m | sed 's/aarch64/aarch_64/g').zip" -o "protoc.zip" \
