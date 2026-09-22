@@ -183,9 +183,23 @@ impl SafeKeeperConf {
         ttid: &TenantTimelineId,
     ) -> anyhow::Result<Option<Arc<dyn crate::encryption::WalCrypto>>> {
         if self.key_service.is_some() {
-            // 当前项目版本固定 DEK 版本号为 1（不轮换）。
-            // 直接按版本 1 取明文 DEK：本地不缓存任何密钥状态（KeyCache 有 TTL）。
-            match self.key_service_data_key(&ttid.tenant_id, 1).await {
+            // key-service 模式：先探测租户是否加密，再拉 DEK。
+            //
+            // 与 pageserver 的 `layer_crypto_for` 一致：先调 `current` 判断
+            // 加密状态（404 = 明文/无映射 → 静默返回明文模式，不拉 DEK 也
+            // 不打 WARN）；确认加密后才按返回版本拉明文 DEK。
+            //
+            // 这样明文租户（SC 明确未加密或未注册映射）不再产生
+            // "failed to fetch DEK ... plaintext mode" 噪音日志；只有 SC
+            // 故障（网络/5xx）或加密租户取钥失败时才告警。
+            let version = match self.resolve_encryption_version(&ttid.tenant_id).await {
+                Some(v) => v,
+                None => {
+                    // 明文/无映射：静默返回，不告警（旧格式兼容）。
+                    return Ok(None);
+                }
+            };
+            match self.key_service_data_key(&ttid.tenant_id, version).await {
                 Ok(dk) => {
                     let base_iv = neon_kms::derive_base_iv(&ttid.tenant_id.as_arr());
                     let mut timeline_id = [0u8; 4];
@@ -195,11 +209,11 @@ impl SafeKeeperConf {
                     ))))
                 }
                 Err(e) => {
-                    // 租户未加密（SC 404）或取密钥失败，均视为无加密可用：
-                    // WAL 明文存储（与旧格式兼容）。
+                    // 租户已确认加密但 DEK 拉取失败（SC 密钥缺失/故障）：
+                    // WAL 明文存储降级，但这是异常路径，必须告警。
                     tracing::warn!(
                         tenant = %ttid.tenant_id,
-                        "failed to fetch DEK, timeline will operate \
+                        "tenant is encrypted but failed to fetch DEK, timeline will operate \
                          in plaintext mode: {e:#}"
                     );
                     Ok(None)
@@ -207,6 +221,52 @@ impl SafeKeeperConf {
             }
         } else {
             Ok(self.encryption.clone())
+        }
+    }
+
+    /// key-service 模式下探测租户的加密状态并返回当前 DEK 版本。
+    ///
+    /// 返回 `Some(version)` = 租户加密，应按该版本拉 DEK；
+    /// 返回 `None` = 明文/无映射（SC 404），或 SC 故障（已告警，降级明文）。
+    ///
+    /// 优化：若 DEK 已在本地缓存（此前拉取/推入），直接认定加密并返回其版本，
+    /// 跳过 `current` 网络查询——高频路径（WAL reader 创建）零额外开销。
+    async fn resolve_encryption_version(&self, tenant_id: &TenantId) -> Option<u32> {
+        use neon_kms::KeyId;
+
+        let cached_version = neon_encryption::key::DEK_VERSION;
+        if self
+            .key_cache
+            .get(&KeyId {
+                tenant_id: tenant_id.as_arr(),
+                version: cached_version,
+            })
+            .is_some()
+        {
+            return Some(cached_version);
+        }
+
+        let ks = self
+            .key_service
+            .as_ref()
+            .context("key service not configured")
+            .ok()?;
+        match ks.fetch_current_version(&tenant_id.as_arr()).await {
+            Ok(Some(v)) => Some(v),
+            Ok(None) => {
+                // SC 明确返回 404：租户未加密/无映射 → 明文模式，静默。
+                None
+            }
+            Err(e) => {
+                // SC 故障（网络/5xx）：无法确认加密状态，降级明文并告警。
+                // 不返回 Err —— timeline 仍需加载（与旧格式兼容），但告警提示
+                // 存在密钥服务异常，避免明文降级被静默掩盖。
+                tracing::warn!(
+                    tenant = %tenant_id,
+                    "key service unavailable, timeline will operate in plaintext mode: {e:#}"
+                );
+                None
+            }
         }
     }
 
