@@ -128,17 +128,21 @@ ENV PROTOC_VERSION=25.1
 # Use strict mode for bash to catch errors early
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
-# TODO(euler): verify ninja-build / jsonnet / clang-devel / pkgconfig exist in
-# EulerOS 2.0SP9 repo. EulerOS already ships cmake (no backports needed); libstdc++
-# headers come from gcc-c++ (Debian's libstdc++-12-dev is no longer separate).
-# build-essential + g++ -> gcc gcc-c++ make.
+# EulerOS 2.0SP9 base repo lacks ninja-build, clang-devel, jsonnet (verified on
+# first build: "Unable to find a match: ninja-build clang-devel jsonnet").
+# - ninja: install via pip (PyPI ninja wheel ships the binary, cross-distro),
+#          using the internal pypi mirror (same one onnxruntime uses below).
+#          pip-installed ninja is inherited by all ~30 build-deps child stages.
+# - clang-devel / jsonnet: dropped for now; re-add or source-build if a later
+#          extension compile reports them missing.
+# pkgconfig verified present. libstdc++ headers come from gcc-c++ (no separate -dev).
 RUN yum makecache && \
     yum install -y \
-    cmake ninja-build git autoconf automake libtool gcc gcc-c++ make bison flex readline-devel \
+    cmake git autoconf automake libtool gcc gcc-c++ make bison flex readline-devel \
     zlib-devel libxml2-devel libcurl-devel libuuid-devel wget ca-certificates pkgconfig openssl-devel \
-    libicu-devel libxslt-devel lz4-devel libzstd-devel zstd curl unzip \
-    clang-devel jsonnet \
+    libicu-devel libxslt-devel lz4-devel libzstd-devel zstd curl unzip python3-pip \
     && yum clean all && rm -rf /var/cache/yum \
+    && pip3 install --index-url https://mirrors.tools.huawei.com/pypi/simple/ --trusted-host mirrors.tools.huawei.com ninja \
     && useradd -ms /bin/bash nonroot -b /home \
     # Install protoc from binary release, since the distro's version is too old. \
     && curl -fsSLk "https://cmc.cloudartifact.szv.dragon.tools.huawei.com/artifactory/opensource_general/protobuf/v${PROTOC_VERSION}/package/protoc-${PROTOC_VERSION}-linux-$(uname -m | sed 's/aarch64/aarch_64/g').zip" -o "protoc.zip" \
@@ -391,9 +395,10 @@ RUN case "${PG_VERSION:?}" in \
 FROM build-deps AS plv8-build
 ARG PG_VERSION
 WORKDIR /ext-src/plv8-src
-# TODO(euler): verify ninja-build / ncurses-devel in EulerOS 2.0SP9.
+# ninja is pip-installed in build-deps (inherited here); ncurses-devel/binutils/
+# clang to be verified in EulerOS 2.0SP9.
 RUN yum makecache && \
-    yum install -y ninja-build python3-devel ncurses-devel binutils clang \
+    yum install -y python3-devel ncurses-devel binutils clang \
     && yum clean all && rm -rf /var/cache/yum
 COPY --from=plv8-src /ext-src/ /ext-src/
 RUN make DOCKER=1 -j $(getconf _NPROCESSORS_ONLN) v8
