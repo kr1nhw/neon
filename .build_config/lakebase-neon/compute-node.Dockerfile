@@ -2,8 +2,12 @@
 # This Dockerfile builds the compute image. It is built multiple times to produce
 # different images for each PostgreSQL major version.
 #
-# We use Debian as the base for all the steps. The production images use Debian bookworm
-# for v17, and Debian bullseye for older PostgreSQL versions.
+# Base image: EulerOS 2.0SP9 (registry-cbu.huawei.com/euleros_docker/euleros_x86_64:2.9.22),
+# replacing the externally-imported debian:bookworm-slim (non-compliant). yum is used
+# instead of apt; package names follow *-devel convention. The internal yum repo
+# (.build_config/lakebase-neon/euleros.repo, with sslverify=0) is COPYed into each
+# fresh-FROM stage and KEPT across build stages (build-deps is the base for ~30
+# inheriting layers); only the final shipped runtime stage removes it.
 #
 # ## Intermediary layers
 #
@@ -109,10 +113,14 @@ ARG EXTENSIONS=all
 # Layer "build-deps"
 #
 #########################################################################################
-FROM registry-cbu.huawei.com/test_0714/neondatabase/debian:bookworm-slim AS build-deps
+FROM registry-cbu.huawei.com/euleros_docker/euleros_x86_64:2.9.22 AS build-deps
 ARG DEBIAN_VERSION=bookworm
 
-RUN find /etc/apt -name '*.sources' -o -name '*.list' | xargs -r sed -i 's|deb.debian.org|mirrors.tools.huawei.com|g'
+# Internal yum repo (build context is repo root, see build.sh). sslverify=0 in the
+# file skips the https cert check for yum.fuxi.huawei.com. KEPT here (not removed)
+# because ~30 inheriting layers (FROM build-deps / FROM pg-build) reuse it for their
+# own yum install; only the final shipped runtime stage removes it.
+COPY .build_config/lakebase-neon/euleros.repo /etc/yum.repos.d/euleros.repo
 
 # Keep in sync with build-tools/Dockerfile
 ENV PROTOC_VERSION=25.1
@@ -120,40 +128,19 @@ ENV PROTOC_VERSION=25.1
 # Use strict mode for bash to catch errors early
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
-# By default, /bin/sh used in debian images will treat '\n' as eol,
-# but as we use bash as SHELL, and built-in echo in bash requires '-e' flag for that.
-RUN echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-retries && \
-    echo -e "retry_connrefused = on\ntimeout=15\ntries=5\nretry-on-host-error=on\n" > /root/.wgetrc && \
-    echo -e "--retry-connrefused\n--connect-timeout 15\n--retry 5\n--max-time 300\n" > /root/.curlrc
-
-RUN case $DEBIAN_VERSION in \
-      # Version-specific installs for Bullseye (PG14-PG16):
-      # The h3_pg extension needs a cmake 3.20+, but Debian bullseye has 3.18.
-      # Install newer version (3.25) from backports.
-      # libstdc++-10-dev is required for plv8
-      bullseye) \
-        echo "deb http://archive.debian.org/debian bullseye-backports main" > /etc/apt/sources.list.d/bullseye-backports.list; \
-        VERSION_INSTALLS="cmake/bullseye-backports cmake-data/bullseye-backports libstdc++-10-dev"; \
-      ;; \
-      # Version-specific installs for Bookworm (PG17):
-      bookworm) \
-        VERSION_INSTALLS="cmake libstdc++-12-dev"; \
-      ;; \
-      *) \
-        echo "Unknown Debian version ${DEBIAN_VERSION}" && exit 1 \
-      ;; \
-    esac && \
-    apt update &&  \
-    apt install --no-install-recommends --no-install-suggests -y \
-    ninja-build git autoconf automake libtool build-essential bison flex libreadline-dev \
-    zlib1g-dev libxml2-dev libcurl4-openssl-dev libossp-uuid-dev wget ca-certificates pkg-config libssl-dev \
-    libicu-dev libxslt1-dev liblz4-dev libzstd-dev zstd curl unzip g++ \
-    libclang-dev \
-    jsonnet \
-    $VERSION_INSTALLS \
-    && apt clean && rm -rf /var/lib/apt/lists/* \
+# TODO(euler): verify ninja-build / jsonnet / clang-devel / pkgconfig exist in
+# EulerOS 2.0SP9 repo. EulerOS already ships cmake (no backports needed); libstdc++
+# headers come from gcc-c++ (Debian's libstdc++-12-dev is no longer separate).
+# build-essential + g++ -> gcc gcc-c++ make.
+RUN yum makecache && \
+    yum install -y \
+    cmake ninja-build git autoconf automake libtool gcc gcc-c++ make bison flex readline-devel \
+    zlib-devel libxml2-devel libcurl-devel libuuid-devel wget ca-certificates pkgconfig openssl-devel \
+    libicu-devel libxslt-devel lz4-devel libzstd-devel zstd curl unzip \
+    clang-devel jsonnet \
+    && yum clean all && rm -rf /var/cache/yum \
     && useradd -ms /bin/bash nonroot -b /home \
-    # Install protoc from binary release, since Debian's versions are too old. \
+    # Install protoc from binary release, since the distro's version is too old. \
     && curl -fsSLk "https://cmc.cloudartifact.szv.dragon.tools.huawei.com/artifactory/opensource_general/protobuf/v${PROTOC_VERSION}/package/protoc-${PROTOC_VERSION}-linux-$(uname -m | sed 's/aarch64/aarch_64/g').zip" -o "protoc.zip" \
     && unzip -q protoc.zip -d protoc \
     && mv protoc/bin/protoc /usr/local/bin/protoc \
@@ -280,13 +267,11 @@ RUN case "${PG_VERSION:?}" in \
 
 # This is reused for pgrouting
 FROM pg-build AS postgis-build-deps
-RUN apt update && \
-    apt install --no-install-recommends --no-install-suggests -y \
-    gdal-bin libboost-dev libboost-thread-dev libboost-filesystem-dev \
-    libboost-system-dev libboost-iostreams-dev libboost-program-options-dev libboost-timer-dev \
-    libcgal-dev libgdal-dev libgmp-dev libmpfr-dev libopenscenegraph-dev libprotobuf-c-dev \
-    protobuf-c-compiler xsltproc \
-    && apt clean && rm -rf /var/lib/apt/lists/*
+# TODO(euler): verify boost-devel/CGAL-devel/OpenSceneGraph-devel/protobuf-c-compiler/libxslt names in EulerOS 2.0SP9.
+RUN yum makecache && \
+    yum install -y \
+    gdal gdal-devel boost-devel CGAL-devel gmp-devel mpfr-devel OpenSceneGraph-devel protobuf-c-devel protobuf-c-compiler libxslt \
+    && yum clean all && rm -rf /var/cache/yum
 
 FROM postgis-build-deps AS postgis-build
 COPY --from=postgis-src /ext-src/ /ext-src/
@@ -406,10 +391,10 @@ RUN case "${PG_VERSION:?}" in \
 FROM build-deps AS plv8-build
 ARG PG_VERSION
 WORKDIR /ext-src/plv8-src
-RUN apt update && \
-    apt install --no-install-recommends --no-install-suggests -y \
-    ninja-build python3-dev libncurses5 binutils clang \
-    && apt clean && rm -rf /var/lib/apt/lists/*
+# TODO(euler): verify ninja-build / ncurses-devel in EulerOS 2.0SP9.
+RUN yum makecache && \
+    yum install -y ninja-build python3-devel ncurses-devel binutils clang \
+    && yum clean all && rm -rf /var/cache/yum
 COPY --from=plv8-src /ext-src/ /ext-src/
 RUN make DOCKER=1 -j $(getconf _NPROCESSORS_ONLN) v8
 
@@ -916,15 +901,11 @@ RUN case "${PG_VERSION:?}" in \
     esac
 
 FROM pg-build AS rdkit-build
-RUN apt update && \
-    apt install --no-install-recommends --no-install-suggests -y \
-        libboost-iostreams1.74-dev \
-        libboost-regex1.74-dev \
-        libboost-serialization1.74-dev \
-        libboost-system1.74-dev \
-        libeigen3-dev \
-        libboost-all-dev \
-    && apt clean && rm -rf /var/lib/apt/lists/*
+# TODO(euler): verify eigen3-devel / boost-devel in EulerOS 2.0SP9 (Debian used
+# versioned libboost-1.74 sub-packages; EulerOS boost-devel covers them all).
+RUN yum makecache && \
+    yum install -y boost-devel eigen3-devel \
+    && yum clean all && rm -rf /var/cache/yum
 
 COPY --from=rdkit-src /ext-src/ /ext-src/
 COPY 3rd/Catch2-3.4.0.tar.gz /ext-src/
@@ -1209,7 +1190,7 @@ COPY code/mp11 /tmp/mp11
 COPY code/dlpack /tmp/dlpack
 COPY code/FP16 /tmp/FP16
 
-RUN apt update && apt install -y --no-install-recommends zip && \
+RUN yum makecache && yum install -y zip && \
     MIRROR=/ext-src/onnxruntime-src/mirror/github.com && \
     mkdir -p $MIRROR/protocolbuffers/protobuf/archive/refs/tags \
              $MIRROR/google/re2/archive/refs/tags \
@@ -1231,12 +1212,12 @@ RUN apt update && apt install -y --no-install-recommends zip && \
     rm -rf /tmp/protobuf-21.12 /tmp/re2_20220601 /tmp/mimalloc /tmp/nlohmann_json /tmp/eign_e7248b26a1ed53fa030c5c459f7ea095dfd276ac /tmp/mp11 /tmp/dlpack /tmp/FP16
 
 # Install build-time dependencies
-# cmake 3.26 or higher is required, so installing it using pip (bullseye-backports has cmake 3.25).
-# Install it using virtual environment, because Python 3.11 (the default version on Debian 12 (Bookworm)) complains otherwise
+# cmake 3.26 or higher is required, so installing it using pip.
+# TODO(euler): python3 venv module may need python3-libs / python3-devel on EulerOS.
 WORKDIR /ext-src/onnxruntime-src
-RUN apt update && apt install --no-install-recommends --no-install-suggests -y \
-    python3 python3-pip python3-venv && \
-    apt clean && rm -rf /var/lib/apt/lists/* && \
+RUN yum makecache && \
+    yum install -y python3 python3-pip python3-libs && \
+    yum clean all && rm -rf /var/cache/yum && \
     python3 -m venv venv && \
     . venv/bin/activate && \
     python3 -m pip install --index-url https://mirrors.tools.huawei.com/pypi/simple/ --trusted-host mirrors.tools.huawei.com cmake==3.30.5
@@ -1865,30 +1846,29 @@ RUN mkdir -p /home/nonroot/.cargo && \
 #
 #########################################################################################
 
-FROM registry-cbu.huawei.com/test_0714/neondatabase/debian:bookworm-slim AS pgbouncer
+FROM registry-cbu.huawei.com/euleros_docker/euleros_x86_64:2.9.22 AS pgbouncer
 
 ENV RUSTUP_UPDATE_ROOT=http://rust.inhuawei.com/rustup-static/rustup
 ENV RUSTUP_DIST_SERVER=http://rust.inhuawei.com/rustup-static
 RUN mkdir -p /home/nonroot/.cargo && \
     echo -e "[source.crates-io]\nreplace-with = 'mirror'\n\n[source.mirror]\nregistry = \"sparse+http://mirrors.tools.huawei.com/cargo/\"\n\n[net]\ngit-fetch-with-cli = true\n\n[http]\nssl-check = false" > /home/nonroot/.cargo/config.toml
 
-RUN find /etc/apt -name '*.sources' -o -name '*.list' | xargs -r sed -i 's|deb.debian.org|mirrors.tools.huawei.com|g'
+COPY .build_config/lakebase-neon/euleros.repo /etc/yum.repos.d/euleros.repo
 
 RUN set -e \
-    && echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-retries \
-    && apt update \
-    && apt install --no-install-suggests --no-install-recommends -y \
-        build-essential \
+    && yum makecache \
+    && yum install -y \
+        gcc gcc-c++ make \
         git \
         ca-certificates \
         autoconf \
         automake \
-        libevent-dev \
+        libevent-devel \
         libtool \
-        pkg-config \
-        libcurl4-openssl-dev \
-        libssl-dev \
-    && apt clean && rm -rf /var/lib/apt/lists/*
+        pkgconfig \
+        libcurl-devel \
+        openssl-devel \
+    && yum clean all && rm -rf /var/cache/yum
 
 # Use `dist_man_MANS=` to skip manpage generation (which requires python3/pandoc)
 ENV PGBOUNCER_TAG=pgbouncer_1_24_1
@@ -1974,20 +1954,10 @@ FROM pg-build AS extension-tests
 ARG PG_VERSION=v17
 ARG DEBIAN_VERSION=bookworm
 
-RUN find /etc/apt -name '*.sources' -o -name '*.list' | xargs -r sed -i 's|deb.debian.org|mirrors.tools.huawei.com|g'
-
 # This is required for the PostGIS test
-RUN apt-get update && case $DEBIAN_VERSION in \
-      bullseye) \
-        apt-get install -y libproj19 libgdal28 time; \
-      ;; \
-      bookworm) \
-        apt-get install -y libgdal32 libproj25 time; \
-      ;; \
-      *) \
-        echo "Unknown Debian version ${DEBIAN_VERSION}" && exit 1 \
-      ;; \
-    esac
+# TODO(euler): verify proj-devel / gdal-devel in EulerOS 2.0SP9.
+RUN yum makecache && yum install -y proj-devel gdal-devel time \
+    && yum clean all && rm -rf /var/cache/yum
 
 COPY docker-compose/ext-src/ /ext-src/
 
@@ -2037,8 +2007,11 @@ RUN cd /ext-src/pg_repack-src && patch -p1 </ext-src/pg_repack.patch && rm -f /e
 COPY docker-compose/run-tests.sh /run-tests.sh
 RUN chmod 755 /run-tests.sh
 RUN echo /usr/local/pgsql/lib > /etc/ld.so.conf.d/00-neon.conf && /sbin/ldconfig
-RUN apt-get update && apt-get install -y libtap-parser-sourcehandler-pgtap-perl jq parallel \
-   && apt clean && rm -rf /ext-src/*.tar.gz /ext-src/*.patch /var/lib/apt/lists/*
+# TODO(euler): libtap-parser-sourcehandler-pgtap-perl is a Debian perl module name;
+# on EulerOS it may need `cpan TAP::Parser::SourceHandler::pgTAP` or a different rpm.
+# parallel/jq may need EPEL or different names on EulerOS 2.0SP9.
+RUN yum makecache && yum install -y jq parallel \
+   && yum clean all && rm -f /ext-src/*.tar.gz /ext-src/*.patch /var/cache/yum
 ENV PATH=/usr/local/pgsql/bin:$PATH
 ENV PGHOST=compute1
 ENV PGPORT=55433
@@ -2052,7 +2025,7 @@ ENV PG_VERSION=${PG_VERSION:?}
 # Put it all together into the final image
 #
 #########################################################################################
-FROM registry-cbu.huawei.com/test_0714/neondatabase/debian:bookworm-slim
+FROM registry-cbu.huawei.com/euleros_docker/euleros_x86_64:2.9.22
 ARG DEBIAN_VERSION=bookworm
 
 ENV RUSTUP_UPDATE_ROOT=http://rust.inhuawei.com/rustup-static/rustup
@@ -2063,66 +2036,42 @@ RUN mkdir -p /home/nonroot/.cargo && \
 # Use strict mode for bash to catch errors early
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
-RUN find /etc/apt -name '*.sources' -o -name '*.list' | xargs -r sed -i 's|deb.debian.org|mirrors.tools.huawei.com|g'
+# Internal yum repo for the shipped runtime image; removed after install.
+COPY .build_config/lakebase-neon/euleros.repo /etc/yum.repos.d/euleros.repo
 
-# Install:
-# libreadline8 for psql
-# liblz4-1 for lz4
-# libossp-uuid16 for extension ossp-uuid
-# libgeos, libsfcgal1, and libprotobuf-c1 for PostGIS
-# libxml2, libxslt1.1 for xml2
-# libzstd1 for zstd
-# libboost* for rdkit
-# ca-certificates for communicating with s3 by compute_ctl
-# libevent for pgbouncer
-RUN echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-retries && \
-    echo -e "retry_connrefused = on\ntimeout=15\ntries=5\n" > /root/.wgetrc
-RUN apt update && \
-    case $DEBIAN_VERSION in \
-      # Version-specific installs for Bullseye (PG14-PG16):
-      # libicu67, locales for collations (including ICU and plpgsql_check)
-      # libgdal28, libproj19 for PostGIS
-      bullseye) \
-        VERSION_INSTALLS="libicu67 libgdal28 libproj19"; \
-      ;; \
-      # Version-specific installs for Bookworm (PG17):
-      # libicu72, locales for collations (including ICU and plpgsql_check)
-      # libgdal32, libproj25 for PostGIS
-      bookworm) \
-        VERSION_INSTALLS="libicu72 libgdal32 libproj25"; \
-      ;; \
-      *) \
-        echo "Unknown Debian version ${DEBIAN_VERSION}" && exit 1 \
-      ;; \
-    esac && \
-    apt install --no-install-recommends -y \
+# TODO(euler): verify EACH of these runtime package names in EulerOS 2.0SP9, in
+# particular: boost-iostreams/regex/serialization/system subpackages (may need
+# `boost` main instead), SFCGAL, libuuid (ossp-uuid extension needs the ossp
+# variant which EulerOS may not package), libprotobuf-c, rsyslog-gnutls,
+# procps-ng, locale data (glibc-langpack-en).
+RUN yum makecache && \
+    yum install -y \
         ca-certificates \
         gdb \
-        iproute2 \
-        libboost-iostreams1.74.0 \
-        libboost-regex1.74.0 \
-        libboost-serialization1.74.0 \
-        libboost-system1.74.0 \
-        libcurl4 \
-        libevent-2.1-7 \
-        libgeos-c1v5 \
-        liblz4-1 \
-        libossp-uuid16 \
-        libprotobuf-c1 \
-        libreadline8 \
-        libsfcgal1 \
+        iproute \
+        boost-iostreams boost-regex boost-serialization boost-system \
+        libcurl \
+        libevent \
+        geos \
+        lz4 \
+        libuuid \
+        protobuf-c \
+        readline \
+        SFCGAL \
         libxml2 \
-        libxslt1.1 \
-        libzstd1 \
-        locales \
+        libxslt \
+        libzstd \
+        glibc-langpack-en glibc-common \
         lsof \
-        procps \
+        procps-ng \
         rsyslog-gnutls \
         screen \
         tcpdump \
-        $VERSION_INSTALLS && \
-    apt clean && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* && \
-    localedef -i en_US -c -f UTF-8 -A /usr/share/locale/locale.alias en_US.UTF-8
+        libicu gdal proj \
+    && yum clean all \
+    && rm -f /etc/yum.repos.d/euleros.repo \
+    && rm -rf /var/cache/yum /tmp/* /var/tmp/* \
+    && localedef -i en_US -c -f UTF-8 en_US.UTF-8
 
 # Add user postgres
 RUN mkdir /var/db && useradd -m -d /var/db/postgres postgres && \
