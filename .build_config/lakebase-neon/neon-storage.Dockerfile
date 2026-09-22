@@ -143,9 +143,16 @@ RUN RUSTFLAGS="-Clinker=clang -Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,--no-rosegm
     && make -j $(nproc) -s neon-pg-ext
 
 # Assemble the final image
-FROM registry-cbu.huawei.com/test_0714/neondatabase/debian:bookworm-slim
+# Base image switched from the externally-imported debian:bookworm-slim
+# (non-compliant) to the internal EulerOS image in the business SWR registry,
+# the same pattern memarts-develop uses (src/service/cc/CI/docker/x86_64/
+# Dockerfile in that project). registry-cbu/euleros_docker is pullable by the
+# build daemon (unlike the kweecr05 platform-internal toolbox image), so no
+# re-tag/push is needed. EulerOS is RPM-based: COPY an internal yum repo,
+# install runtime libs with yum, then drop the repo. Debian *-dev -> *-devel.
+# Note: this tag is x86-64 only; for aarch64 pick registry-cbu.../euleros_arm.
+FROM registry-cbu.huawei.com/euleros_docker/euleros_x86_64:2.9.22
 ARG DEBIAN_VERSION
-ARG APT_BASE_URL
 WORKDIR /data
 
 # Pre-fetched awscli installer (was a curl to awscli.amazonaws.com). Pick the
@@ -153,14 +160,14 @@ WORKDIR /data
 COPY 3rd/awscli-exe-linux-x86_64.zip .
 COPY 3rd/awscli-exe-linux-aarch64.zip .
 
-RUN find /etc/apt -name '*.sources' -o -name '*.list' | xargs -r sed -i 's|deb.debian.org|mirrors.tools.huawei.com|g'
+# Internal yum repo (docker build context is repo root, see build.sh: `docker build ... .`)
+COPY .build_config/lakebase-neon/euleros.repo /etc/yum.repos.d/euleros.repo
 
 RUN set -e \
-    && echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-retries \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends \
-        libreadline-dev \
-        libseccomp-dev \
+    && yum makecache \
+    && yum install -y \
+        readline-devel \
+        libseccomp-devel \
         ca-certificates \
         openssl \
         unzip \
@@ -176,8 +183,9 @@ RUN set -e \
     && unzip awscliv2.zip \
     && ./aws/install \
     && rm -rf awscli awscliv2.zip \
-    && rm -f /etc/apt/apt.conf.d/80-retries \
-    && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* \
+    && yum clean all \
+    && rm -f /etc/yum.repos.d/euleros.repo \
+    && rm -rf /var/cache/yum /tmp/* /var/tmp/* \
     && useradd -d /data neon \
     && chown -R neon:neon /data
 
