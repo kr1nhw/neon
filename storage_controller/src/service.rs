@@ -1039,11 +1039,13 @@ impl Service {
                     );
                 }
             };
-            // 回填内存缓存 + 数据库。
-            self.encryption_enabled_cache.insert(lakebase, enabled);
+            // 回填内存缓存 + 数据库。先写持久层、成功后回填加速层：
+            // 若 DB 更新失败提前返回，内存缓存未被污染，后续请求仍会回源
+            // admin 重试，而不是命中一个与 DB 不一致的缓存条目反复失败。
             self.persistence
                 .update_encryption_enabled(neon_tenant_id, enabled)
                 .await?;
+            self.encryption_enabled_cache.insert(lakebase, enabled);
             return Ok(enabled);
         };
         Ok(enabled)
