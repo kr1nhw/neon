@@ -2,12 +2,11 @@
 # This Dockerfile builds the compute image. It is built multiple times to produce
 # different images for each PostgreSQL major version.
 #
-# Base image: EulerOS 2.0SP9 (registry-cbu.huawei.com/euleros_docker/euleros_x86_64:2.9.22),
+# Base image: HCE 2.0 (registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1),
 # replacing the externally-imported debian:bookworm-slim (non-compliant). yum is used
-# instead of apt; package names follow *-devel convention. The internal yum repo
-# (.build_config/lakebase-neon/euleros.repo, with sslverify=0) is COPYed into each
-# fresh-FROM stage and KEPT across build stages (build-deps is the base for ~30
-# inheriting layers); only the final shipped runtime stage removes it.
+# instead of apt; package names follow *-devel convention. HCE ships its own internal
+# yum repo, so no external repo COPY is needed (the HCE repo config is reused across
+# all build stages; build-deps is the base for ~30 inheriting layers).
 #
 # ## Intermediary layers
 #
@@ -113,14 +112,16 @@ ARG EXTENSIONS=all
 # Layer "build-deps"
 #
 #########################################################################################
-FROM registry-cbu.huawei.com/euleros_docker/euleros_x86_64:2.9.22 AS build-deps
+FROM registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1 AS build-deps
 ARG DEBIAN_VERSION=bookworm
 
 # Internal yum repo (build context is repo root, see build.sh). sslverify=0 in the
 # file skips the https cert check for yum.fuxi.huawei.com. KEPT here (not removed)
 # because ~30 inheriting layers (FROM build-deps / FROM pg-build) reuse it for their
 # own yum install; only the final shipped runtime stage removes it.
-COPY .build_config/lakebase-neon/euleros.repo /etc/yum.repos.d/euleros.repo
+# HCE 2.0 base image ships its own yum repo config (internal HCE source); no
+# external repo COPY needed. ~30 inheriting layers reuse the base image's repo.
+# (was: COPY euleros.repo for EulerOS 2.9 + sslverify=0)
 
 # Keep in sync with build-tools/Dockerfile
 ENV PROTOC_VERSION=25.1
@@ -136,7 +137,7 @@ SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 # - clang-devel / jsonnet: dropped for now; re-add or source-build if a later
 #          extension compile reports them missing.
 # pkgconfig verified present. libstdc++ headers come from gcc-c++ (no separate -dev).
-RUN yum makecache && yum downgrade -y zstd && \
+RUN yum makecache && \
     yum install -y --allowerasing --nobest \
     cmake git autoconf automake libtool gcc gcc-c++ make bison flex readline-devel \
     zlib-devel libxml2-devel libcurl-devel libuuid-devel wget ca-certificates pkgconfig openssl-devel \
@@ -186,9 +187,10 @@ RUN cd postgres && \
     patch -p1 < /postgres_fdw.patch && \
     export CONFIGURE_CMD="./configure CFLAGS='-O2 -g3 -fsigned-char' --enable-debug --with-openssl --with-uuid=ossp \
     --with-icu --with-libxml --with-libxslt --with-lz4" && \
-    # TODO(euler): EulerOS 2.9 ships zstd 1.3.6, but PG requires libzstd >= 1.4.0
-    # for --with-zstd. Dropped for now; re-add after installing a newer zstd
-    # (source build) if neon needs PG-level zstd compression.
+    if [ "${PG_VERSION:?}" != "v14" ]; then \
+        # zstd is available only from PG15; HCE 2.0 ships zstd 1.5+ (>= 1.4.0)
+        export CONFIGURE_CMD="${CONFIGURE_CMD} --with-zstd"; \
+    fi && \
     eval $CONFIGURE_CMD && \
     make MAKELEVEL=0 -j $(getconf _NPROCESSORS_ONLN) -s install && \
     make MAKELEVEL=0 -j $(getconf _NPROCESSORS_ONLN) -s -C contrib/ install && \
@@ -1851,14 +1853,16 @@ RUN mkdir -p /home/nonroot/.cargo && \
 #
 #########################################################################################
 
-FROM registry-cbu.huawei.com/euleros_docker/euleros_x86_64:2.9.22 AS pgbouncer
+FROM registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1 AS pgbouncer
 
 ENV RUSTUP_UPDATE_ROOT=http://rust.inhuawei.com/rustup-static/rustup
 ENV RUSTUP_DIST_SERVER=http://rust.inhuawei.com/rustup-static
 RUN mkdir -p /home/nonroot/.cargo && \
     echo -e "[source.crates-io]\nreplace-with = 'mirror'\n\n[source.mirror]\nregistry = \"sparse+http://mirrors.tools.huawei.com/cargo/\"\n\n[net]\ngit-fetch-with-cli = true\n\n[http]\nssl-check = false" > /home/nonroot/.cargo/config.toml
 
-COPY .build_config/lakebase-neon/euleros.repo /etc/yum.repos.d/euleros.repo
+# HCE 2.0 base image ships its own yum repo config (internal HCE source); no
+# external repo COPY needed. ~30 inheriting layers reuse the base image's repo.
+# (was: COPY euleros.repo for EulerOS 2.9 + sslverify=0)
 
 RUN set -e \
     && yum makecache \
@@ -2030,7 +2034,7 @@ ENV PG_VERSION=${PG_VERSION:?}
 # Put it all together into the final image
 #
 #########################################################################################
-FROM registry-cbu.huawei.com/euleros_docker/euleros_x86_64:2.9.22
+FROM registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1
 ARG DEBIAN_VERSION=bookworm
 
 ENV RUSTUP_UPDATE_ROOT=http://rust.inhuawei.com/rustup-static/rustup
@@ -2042,7 +2046,9 @@ RUN mkdir -p /home/nonroot/.cargo && \
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
 # Internal yum repo for the shipped runtime image; removed after install.
-COPY .build_config/lakebase-neon/euleros.repo /etc/yum.repos.d/euleros.repo
+# HCE 2.0 base image ships its own yum repo config (internal HCE source); no
+# external repo COPY needed. ~30 inheriting layers reuse the base image's repo.
+# (was: COPY euleros.repo for EulerOS 2.9 + sslverify=0)
 
 # TODO(euler): verify EACH of these runtime package names in EulerOS 2.0SP9, in
 # particular: boost-iostreams/regex/serialization/system subpackages (may need
