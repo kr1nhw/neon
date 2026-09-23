@@ -115,13 +115,11 @@ ARG EXTENSIONS=all
 FROM registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1 AS build-deps
 ARG DEBIAN_VERSION=bookworm
 
-# Internal yum repo (build context is repo root, see build.sh). sslverify=0 in the
-# file skips the https cert check for yum.fuxi.huawei.com. KEPT here (not removed)
-# because ~30 inheriting layers (FROM build-deps / FROM pg-build) reuse it for their
-# own yum install; only the final shipped runtime stage removes it.
-# HCE 2.0 base image ships its own yum repo config (internal HCE source); no
-# external repo COPY needed. ~30 inheriting layers reuse the base image's repo.
-# (was: COPY euleros.repo for EulerOS 2.9 + sslverify=0)
+# Internal HCE yum repo (see .build_config/lakebase-neon/hce.repo). sslverify=0
+# skips the https cert check for repo.huaweicloud.com. KEPT here (not removed)
+# because ~30 inheriting layers (FROM build-deps / FROM pg-build) reuse it for
+# their own yum install; only the final shipped runtime stage removes it.
+COPY .build_config/lakebase-neon/hce.repo /etc/yum.repos.d/hce.repo
 
 # Keep in sync with build-tools/Dockerfile
 ENV PROTOC_VERSION=25.1
@@ -1860,9 +1858,7 @@ ENV RUSTUP_DIST_SERVER=http://rust.inhuawei.com/rustup-static
 RUN mkdir -p /home/nonroot/.cargo && \
     echo -e "[source.crates-io]\nreplace-with = 'mirror'\n\n[source.mirror]\nregistry = \"sparse+http://mirrors.tools.huawei.com/cargo/\"\n\n[net]\ngit-fetch-with-cli = true\n\n[http]\nssl-check = false" > /home/nonroot/.cargo/config.toml
 
-# HCE 2.0 base image ships its own yum repo config (internal HCE source); no
-# external repo COPY needed. ~30 inheriting layers reuse the base image's repo.
-# (was: COPY euleros.repo for EulerOS 2.9 + sslverify=0)
+COPY .build_config/lakebase-neon/hce.repo /etc/yum.repos.d/hce.repo
 
 RUN set -e \
     && yum makecache \
@@ -2046,9 +2042,7 @@ RUN mkdir -p /home/nonroot/.cargo && \
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
 # Internal yum repo for the shipped runtime image; removed after install.
-# HCE 2.0 base image ships its own yum repo config (internal HCE source); no
-# external repo COPY needed. ~30 inheriting layers reuse the base image's repo.
-# (was: COPY euleros.repo for EulerOS 2.9 + sslverify=0)
+COPY .build_config/lakebase-neon/hce.repo /etc/yum.repos.d/hce.repo
 
 # TODO(euler): verify EACH of these runtime package names in EulerOS 2.0SP9, in
 # particular: boost-iostreams/regex/serialization/system subpackages (may need
@@ -2080,7 +2074,7 @@ RUN yum makecache && \
         tcpdump \
         libicu gdal proj \
     && yum clean all \
-    && rm -f /etc/yum.repos.d/euleros.repo \
+    && rm -f /etc/yum.repos.d/hce.repo \
     && rm -rf /var/cache/yum /tmp/* /var/tmp/* \
     && localedef -i en_US -c -f UTF-8 en_US.UTF-8
 
