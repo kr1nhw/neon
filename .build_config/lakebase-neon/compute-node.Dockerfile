@@ -123,6 +123,8 @@ COPY .build_config/lakebase-neon/hce.repo /etc/yum.repos.d/hce.repo
 
 # Keep in sync with build-tools/Dockerfile
 ENV PROTOC_VERSION=25.1
+# pgrx (Rust PG bindings) bindgen needs libclang.so; clang-devel provides it.
+ENV LIBCLANG_PATH=/usr/lib64
 
 # Use strict mode for bash to catch errors early
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
@@ -132,14 +134,14 @@ SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 # - ninja: install via pip (PyPI ninja wheel ships the binary, cross-distro),
 #          using the internal pypi mirror (same one onnxruntime uses below).
 #          pip-installed ninja is inherited by all ~30 build-deps child stages.
-# - clang-devel / jsonnet: dropped for now; re-add or source-build if a later
-#          extension compile reports them missing.
+# - clang-devel: re-added for HCE (pgrx bindgen needs libclang.so); LIBCLANG_PATH set below.
+# - jsonnet: dropped for now; re-add if a later extension compile reports it missing.
 # pkgconfig verified present. libstdc++ headers come from gcc-c++ (no separate -dev).
 RUN yum makecache && \
     yum install -y --allowerasing --nobest \
     cmake git autoconf automake libtool gcc gcc-c++ make bison flex readline-devel \
     zlib-devel libxml2-devel libcurl-devel libuuid-devel wget ca-certificates pkgconfig openssl-devel \
-    libicu-devel libxslt-devel lz4-devel libzstd-devel zstd curl unzip python3-pip patch diffutils \
+    libicu-devel libxslt-devel lz4-devel libzstd-devel zstd curl unzip python3-pip patch diffutils clang-devel \
     && yum clean all && rm -rf /var/cache/yum \
     # HCE ships pip 21.3.1 (new enough for PEP517/manylinux); no upgrade needed.
     # Upgrading the rpm-installed pip fails: "Cannot uninstall pip, RECORD file not found".
