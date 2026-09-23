@@ -286,7 +286,7 @@ COPY --from=postgis-src /ext-src/ /ext-src/
 # without 3D/SFCGAL. gdal absent -> raster disabled automatically by configure.
 WORKDIR /ext-src/postgis-src
 RUN ./autogen.sh && \
-    ./configure && \
+    ./configure --without-raster && \
     make -j $(getconf _NPROCESSORS_ONLN) && \
     make -j $(getconf _NPROCESSORS_ONLN) install && \
     make staged-install && \
