@@ -1,19 +1,20 @@
 # HCE 2.0 yum repo for the compute-node / storage Docker builds.
-# repo.huaweicloud.com is the Huawei public mirror (reachable from the internal
-# build network). releasever/basearch are hardcoded to 2.0/x86_64 because the
-# HCE docker image strips /etc/yum.repos.d and may not resolve $releasever.
-# sslverify=0 skips https peer verification (same approach as the old euleros.repo
-# for the internal build network); gpgcheck=0 avoids fetching the GPG key.
+# mirrors.tools.huawei.com is the Huawei internal mirror (reachable from the
+# build network; the public repo.huaweicloud.com times out at port 443).
+# releasever/basearch are hardcoded to 2.0/x86_64 because the HCE docker image
+# strips /etc/yum.repos.d and may not resolve $releasever. gpgcheck=0 avoids
+# fetching the GPG key; sslverify=0 is a harmless no-op for http (kept in case
+# a mirror ever redirects to https).
 [base]
 name=HCE 2.0 base
-baseurl=https://repo.huaweicloud.com/hce/2.0/os/x86_64/
+baseurl=http://mirrors.tools.huawei.com/hce/2.0/os/x86_64/
 enabled=1
 gpgcheck=0
 sslverify=0
 
 [updates]
 name=HCE 2.0 updates
-baseurl=https://repo.huaweicloud.com/hce/2.0/updates/x86_64/
+baseurl=http://mirrors.tools.huawei.com/hce/2.0/updates/x86_64/
 enabled=1
 gpgcheck=0
 sslverify=0
