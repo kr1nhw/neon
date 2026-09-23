@@ -904,8 +904,8 @@ RUN case "${PG_VERSION:?}" in \
 FROM pg-build AS rdkit-build
 # TODO(euler): verify eigen3-devel / boost-devel in EulerOS 2.0SP9 (Debian used
 # versioned libboost-1.74 sub-packages; EulerOS boost-devel covers them all).
-RUN yum makecache && \
-    yum install -y --allowerasing --nobest boost-devel eigen3-devel \
+RUN yum makecache --enablerepo=oe-everything --enablerepo=oe-epol && \
+    yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol boost-devel eigen3-devel \
     && yum clean all && rm -rf /var/cache/yum
 
 COPY --from=rdkit-src /ext-src/ /ext-src/
