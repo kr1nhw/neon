@@ -921,6 +921,9 @@ RUN tar xzf /ext-src/Catch2-3.4.0.tar.gz -C /ext-src && \
     rm -f /ext-src/rdkit-src/External/CoordGen/*.tar.gz && \
     rm -f /ext-src/rdkit-src/External/AvalonTools/*.tar.gz && \
     rm -f /ext-src/rdkit-src/External/INCHI-API/*.zip && \
+    # openEuler boost-devel lacks BoostConfig.cmake; drop CONFIG mode so cmake
+    # uses FindBoost.cmake (module) to find boost headers+libs.
+    sed -i '/find_package(Boost/s/ CONFIG)/)/' CMakeLists.txt && \
     cmake \
         -D FETCHCONTENT_SOURCE_DIR_CATCH2=/ext-src/Catch2-3.4.0 \
         -D FETCHCONTENT_FULLY_DISCONNECTED=ON \
