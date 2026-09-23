@@ -272,23 +272,21 @@ RUN case "${PG_VERSION:?}" in \
 
 # This is reused for pgrouting
 FROM pg-build AS postgis-build-deps
-# TODO(euler): verify boost-devel/CGAL-devel/OpenSceneGraph-devel/protobuf-c-compiler/libxslt names in EulerOS 2.0SP9.
-# Enable openEuler 22.03 repos for gdal/CGAL/OpenSceneGraph (HCE base lacks them)
+# HCE/openEuler lack gdal/CGAL/OpenSceneGraph (GIS/scientific libs not packaged),
+# so postgis is built WITHOUT raster (gdal) and WITHOUT SFCGAL/3D (CGAL).
+# Core 2D postgis needs geos/proj/json-c (installed via openEuler repos).
 RUN yum makecache --enablerepo=oe-everything --enablerepo=oe-epol && \
     yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol \
-    gdal gdal-devel boost-devel CGAL-devel gmp-devel mpfr-devel OpenSceneGraph-devel protobuf-c-devel protobuf-c-compiler libxslt \
+    geos geos-devel proj proj-devel json-c json-c-devel boost-devel protobuf-c-devel protobuf-c-compiler libxslt \
     && yum clean all && rm -rf /var/cache/yum
 
 FROM postgis-build-deps AS postgis-build
 COPY --from=postgis-src /ext-src/ /ext-src/
-WORKDIR /ext-src/sfcgal-src
-RUN cmake -DCMAKE_BUILD_TYPE=Release -GNinja . && ninja -j $(getconf _NPROCESSORS_ONLN) && \
-    DESTDIR=/sfcgal ninja install -j $(getconf _NPROCESSORS_ONLN) && \
-    ninja clean && cp -R /sfcgal/* /
-
+# SFCGAL build skipped (HCE/openEuler lack CGAL/OpenSceneGraph); postgis built
+# without 3D/SFCGAL. gdal absent -> raster disabled automatically by configure.
 WORKDIR /ext-src/postgis-src
 RUN ./autogen.sh && \
-    ./configure --with-sfcgal=/usr/local/bin/sfcgal-config && \
+    ./configure && \
     make -j $(getconf _NPROCESSORS_ONLN) && \
     make -j $(getconf _NPROCESSORS_ONLN) install && \
     make staged-install && \
@@ -296,16 +294,12 @@ RUN ./autogen.sh && \
     make clean && \
     make -j $(getconf _NPROCESSORS_ONLN) install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/postgis.control && \
-    echo 'trusted = true' >> /usr/local/pgsql/share/extension/postgis_raster.control && \
-    echo 'trusted = true' >> /usr/local/pgsql/share/extension/postgis_sfcgal.control && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/postgis_tiger_geocoder.control && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/postgis_topology.control && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/address_standardizer.control && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/address_standardizer_data_us.control && \
     mkdir -p /extensions/postgis && \
     cp /usr/local/pgsql/share/extension/postgis.control /extensions/postgis && \
-    cp /usr/local/pgsql/share/extension/postgis_raster.control /extensions/postgis && \
-    cp /usr/local/pgsql/share/extension/postgis_sfcgal.control /extensions/postgis && \
     cp /usr/local/pgsql/share/extension/postgis_tiger_geocoder.control /extensions/postgis && \
     cp /usr/local/pgsql/share/extension/postgis_topology.control /extensions/postgis && \
     cp /usr/local/pgsql/share/extension/address_standardizer.control /extensions/postgis && \
