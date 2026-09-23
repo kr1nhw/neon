@@ -948,6 +948,7 @@ RUN tar xzf /ext-src/Catch2-3.4.0.tar.gz -C /ext-src && \
         -D RDK_INSTALL_INTREE=OFF \
         -D RDK_INSTALL_COMIC_FONTS=OFF \
         -D RDK_BUILD_FREETYPE_SUPPORT=OFF \
+        -D Boost_NO_BOOST_CMAKE=ON \
         -D CMAKE_BUILD_TYPE=Release \
         -D FETCHCONTENT_SOURCE_DIR_CATCH2=/ext-src/Catch2-3.4.0 \
         -D FETCHCONTENT_FULLY_DISCONNECTED=ON \
