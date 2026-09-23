@@ -273,8 +273,9 @@ RUN case "${PG_VERSION:?}" in \
 # This is reused for pgrouting
 FROM pg-build AS postgis-build-deps
 # TODO(euler): verify boost-devel/CGAL-devel/OpenSceneGraph-devel/protobuf-c-compiler/libxslt names in EulerOS 2.0SP9.
-RUN yum makecache && \
-    yum install -y --allowerasing --nobest \
+# Enable openEuler 22.03 repos for gdal/CGAL/OpenSceneGraph (HCE base lacks them)
+RUN yum makecache --enablerepo=oe-everything --enablerepo=oe-epol && \
+    yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol \
     gdal gdal-devel boost-devel CGAL-devel gmp-devel mpfr-devel OpenSceneGraph-devel protobuf-c-devel protobuf-c-compiler libxslt \
     && yum clean all && rm -rf /var/cache/yum
 
