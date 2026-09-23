@@ -141,7 +141,8 @@ RUN yum makecache && \
     zlib-devel libxml2-devel libcurl-devel libuuid-devel wget ca-certificates pkgconfig openssl-devel \
     libicu-devel libxslt-devel lz4-devel libzstd-devel zstd curl unzip python3-pip patch diffutils \
     && yum clean all && rm -rf /var/cache/yum \
-    && python3 -m pip install --index-url https://mirrors.tools.huawei.com/pypi/simple/ --trusted-host mirrors.tools.huawei.com --upgrade "pip<24" \
+    # HCE ships pip 21.3.1 (new enough for PEP517/manylinux); no upgrade needed.
+    # Upgrading the rpm-installed pip fails: "Cannot uninstall pip, RECORD file not found".
     && python3 -m pip install --index-url https://mirrors.tools.huawei.com/pypi/simple/ --trusted-host mirrors.tools.huawei.com ninja \
     && useradd -ms /bin/bash nonroot -b /home \
     # Install protoc from binary release, since the distro's version is too old. \
