@@ -184,7 +184,7 @@ RUN cd postgres && \
     echo "No contrib patches for this PostgreSQL version" && exit 1;; \
     esac && \
     patch -p1 < /postgres_fdw.patch && \
-    export CONFIGURE_CMD="./configure CFLAGS='-O2 -g3 -fsigned-char' --enable-debug --with-openssl --with-uuid=ossp \
+    export CONFIGURE_CMD="./configure CFLAGS='-O2 -g3 -fsigned-char' --enable-debug --with-openssl --with-uuid=e2fs \
     --with-icu --with-libxml --with-libxslt --with-lz4" && \
     if [ "${PG_VERSION:?}" != "v14" ]; then \
         # zstd is available only from PG15; HCE 2.0 ships zstd 1.5+ (>= 1.4.0)
