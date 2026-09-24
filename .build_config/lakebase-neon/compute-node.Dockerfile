@@ -159,8 +159,9 @@ RUN yum makecache && \
     && curl -fsSLk "https://cmc.cloudartifact.szv.dragon.tools.huawei.com/artifactory/opensource_general/jsonnet/0.20.0/package/jsonnet-0.20.0.tar.gz" -o /tmp/jsonnet.tar.gz \
     && mkdir -p /tmp/jsonnet-dir \
     && tar xzf /tmp/jsonnet.tar.gz -C /tmp/jsonnet-dir \
-    && install -m 0755 "$(find /tmp/jsonnet-dir -name jsonnet -type f | head -1)" /usr/local/bin/jsonnet \
-    && (install -m 0755 "$(find /tmp/jsonnet-dir -name jsonnetfmt -type f | head -1)" /usr/local/bin/jsonnetfmt || true) \
+    && echo "=== jsonnet tarball contents ===" && find /tmp/jsonnet-dir -maxdepth 3 -type f \
+    && install -m 0755 "$(find /tmp/jsonnet-dir -type f -name 'jsonnet*' | grep -v fmt | head -1)" /usr/local/bin/jsonnet \
+    && (install -m 0755 "$(find /tmp/jsonnet-dir -type f -name 'jsonnetfmt*' | head -1)" /usr/local/bin/jsonnetfmt || true) \
     && rm -rf /tmp/jsonnet.tar.gz /tmp/jsonnet-dir
 
 #########################################################################################
