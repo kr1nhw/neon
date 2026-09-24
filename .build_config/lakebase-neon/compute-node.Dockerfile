@@ -153,12 +153,10 @@ RUN yum makecache && \
     && mv protoc/bin/protoc /usr/local/bin/protoc \
     && mv protoc/include/google /usr/local/include/google \
     && rm -rf protoc.zip protoc \
-    # jsonnet + jsonnetfmt: HCE/openEuler lack the package; build from source
-    # (codehub mirror). compute/Makefile uses both jsonnet and jsonnetfmt CLIs.
-    && git -c http.sslVerify=false clone --depth 1 https://codehub-dg-g.huawei.com/opensourcecenter/google/jsonnet.git /tmp/jsonnet \
-    && make -C /tmp/jsonnet jsonnet jsonnetfmt \
-    && install -m 0755 /tmp/jsonnet/jsonnet /tmp/jsonnet/jsonnetfmt /usr/local/bin/ \
-    && rm -rf /tmp/jsonnet
+    # jsonnet: HCE base lacks it; try openEuler repos (closest to the original
+    # debian apt jsonnet system package). compute/Makefile uses jsonnet to
+    # generate neon_collector/sql_exporter yml files.
+    && yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol jsonnet
 
 #########################################################################################
 #
