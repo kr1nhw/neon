@@ -143,15 +143,14 @@ RUN RUSTFLAGS="-Clinker=clang -Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,--no-rosegm
     && make -j $(nproc) -s neon-pg-ext
 
 # Assemble the final image
-# Base image switched from the externally-imported debian:bookworm-slim
-# (non-compliant) to the internal EulerOS image in the business SWR registry,
-# the same pattern memarts-develop uses (src/service/cc/CI/docker/x86_64/
-# Dockerfile in that project). registry-cbu/euleros_docker is pullable by the
-# build daemon (unlike the kweecr05 platform-internal toolbox image), so no
-# re-tag/push is needed. EulerOS is RPM-based: COPY an internal yum repo,
-# install runtime libs with yum, then drop the repo. Debian *-dev -> *-devel.
-# Note: this tag is x86-64 only; for aarch64 pick registry-cbu.../euleros_arm.
-FROM registry-cbu.huawei.com/euleros_docker/euleros_x86_64:2.9.22
+# Base image: HCE 2.0 (registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1),
+# replacing the externally-imported debian:bookworm-slim (non-compliant), the
+# same base used by compute-node.Dockerfile. registry-cbu/hce_docker is pullable
+# by the build daemon, so no re-tag/push is needed. HCE is RPM-based: COPY an
+# internal HCE yum repo (.build_config/lakebase-neon/hce.repo), install runtime
+# libs with yum, then drop the repo. Package names follow the *-devel convention.
+# Note: this tag is x86-64 only; for aarch64 pick the matching HCE arm image.
+FROM registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1
 ARG DEBIAN_VERSION
 WORKDIR /data
 
@@ -160,8 +159,9 @@ WORKDIR /data
 COPY 3rd/awscli-exe-linux-x86_64.zip .
 COPY 3rd/awscli-exe-linux-aarch64.zip .
 
-# Internal yum repo (docker build context is repo root, see build.sh: `docker build ... .`)
-COPY .build_config/lakebase-neon/euleros.repo /etc/yum.repos.d/euleros.repo
+# Internal HCE yum repo (see .build_config/lakebase-neon/hce.repo; docker
+# build context is repo root, see build.sh: `docker build ... .`).
+COPY .build_config/lakebase-neon/hce.repo /etc/yum.repos.d/hce.repo
 
 RUN set -e \
     && yum makecache \
@@ -184,7 +184,7 @@ RUN set -e \
     && ./aws/install \
     && rm -rf awscli awscliv2.zip \
     && yum clean all \
-    && rm -f /etc/yum.repos.d/euleros.repo \
+    && rm -f /etc/yum.repos.d/hce.repo \
     && rm -rf /var/cache/yum /tmp/* /var/tmp/* \
     && useradd -d /data neon \
     && chown -R neon:neon /data
