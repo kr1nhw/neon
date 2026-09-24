@@ -160,7 +160,7 @@ RUN yum makecache && \
     # CLI wrapper is COPYed to /usr/local/bin/jsonnet above. compute/Makefile
     # uses jsonnet (all target) to generate neon_collector/sql_exporter yml files.
     && python3 -m pip install --index-url https://mirrors.tools.huawei.com/pypi/simple/ --trusted-host mirrors.tools.huawei.com jsonnet \
-    && chmod +x /usr/local/bin/jsonnet
+    && chmod 755 /usr/local/bin/jsonnet
 
 #########################################################################################
 #
