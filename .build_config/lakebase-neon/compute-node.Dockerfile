@@ -120,6 +120,8 @@ ARG DEBIAN_VERSION=bookworm
 # because ~30 inheriting layers (FROM build-deps / FROM pg-build) reuse it for
 # their own yum install; only the final shipped runtime stage removes it.
 COPY .build_config/lakebase-neon/hce.repo /etc/yum.repos.d/hce.repo
+# jsonnet CLI wrapper (uses _jsonnet module from PyPI; installed below).
+COPY .build_config/lakebase-neon/jsonnet-wrapper.py /usr/local/bin/jsonnet
 
 # Keep in sync with build-tools/Dockerfile
 ENV PROTOC_VERSION=25.1
@@ -153,10 +155,12 @@ RUN yum makecache && \
     && mv protoc/bin/protoc /usr/local/bin/protoc \
     && mv protoc/include/google /usr/local/include/google \
     && rm -rf protoc.zip protoc \
-    # jsonnet: HCE base lacks it; try openEuler repos (closest to the original
-    # debian apt jsonnet system package). compute/Makefile uses jsonnet to
-    # generate neon_collector/sql_exporter yml files.
-    && yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol jsonnet
+    # jsonnet: HCE/openEuler lack the package; codehub has no google/jsonnet
+    # mirror (403). PyPI 'jsonnet' wheel provides the _jsonnet C extension; the
+    # CLI wrapper is COPYed to /usr/local/bin/jsonnet above. compute/Makefile
+    # uses jsonnet (all target) to generate neon_collector/sql_exporter yml files.
+    && python3 -m pip install --index-url https://mirrors.tools.huawei.com/pypi/simple/ --trusted-host mirrors.tools.huawei.com jsonnet \
+    && chmod +x /usr/local/bin/jsonnet
 
 #########################################################################################
 #
