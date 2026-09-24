@@ -159,10 +159,13 @@ RUN yum makecache && \
     && curl -fsSLk "https://cmc.cloudartifact.szv.dragon.tools.huawei.com/artifactory/opensource_general/jsonnet/0.20.0/package/jsonnet-0.20.0.tar.gz" -o /tmp/jsonnet.tar.gz \
     && mkdir -p /tmp/jsonnet-dir \
     && tar xzf /tmp/jsonnet.tar.gz -C /tmp/jsonnet-dir \
-    && echo "=== jsonnet tarball contents ===" && find /tmp/jsonnet-dir -maxdepth 3 -type f \
-    && install -m 0755 "$(find /tmp/jsonnet-dir -type f -name 'jsonnet*' | grep -v fmt | head -1)" /usr/local/bin/jsonnet \
-    && (install -m 0755 "$(find /tmp/jsonnet-dir -type f -name 'jsonnetfmt*' | head -1)" /usr/local/bin/jsonnetfmt || true) \
-    && rm -rf /tmp/jsonnet.tar.gz /tmp/jsonnet-dir
+    # cmc jsonnet-0.20.0.tar.gz is the SOURCE tree (CMakeLists.txt + test_suite),
+    # not a prebuilt binary; build jsonnet + jsonnetfmt with cmake/ninja.
+    && cmake -S /tmp/jsonnet-dir/jsonnet-0.20.0 -B /tmp/jsonnet-build -DCMAKE_BUILD_TYPE=Release -GNinja -DBUILD_TESTS=OFF \
+    && cmake --build /tmp/jsonnet-build -j $(getconf _NPROCESSORS_ONLN) --target jsonnet jsonnetfmt \
+    && install -m 0755 /tmp/jsonnet-build/jsonnet /usr/local/bin/jsonnet \
+    && install -m 0755 /tmp/jsonnet-build/jsonnetfmt /usr/local/bin/jsonnetfmt \
+    && rm -rf /tmp/jsonnet.tar.gz /tmp/jsonnet-dir /tmp/jsonnet-build
 
 #########################################################################################
 #
