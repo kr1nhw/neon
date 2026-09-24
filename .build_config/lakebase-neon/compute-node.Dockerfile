@@ -120,8 +120,6 @@ ARG DEBIAN_VERSION=bookworm
 # because ~30 inheriting layers (FROM build-deps / FROM pg-build) reuse it for
 # their own yum install; only the final shipped runtime stage removes it.
 COPY .build_config/lakebase-neon/hce.repo /etc/yum.repos.d/hce.repo
-# jsonnet CLI wrapper (uses _jsonnet module from PyPI; installed below).
-COPY .build_config/lakebase-neon/jsonnet-wrapper.py /usr/local/bin/jsonnet
 
 # Keep in sync with build-tools/Dockerfile
 ENV PROTOC_VERSION=25.1
@@ -155,12 +153,15 @@ RUN yum makecache && \
     && mv protoc/bin/protoc /usr/local/bin/protoc \
     && mv protoc/include/google /usr/local/include/google \
     && rm -rf protoc.zip protoc \
-    # jsonnet: HCE/openEuler lack the package; codehub has no google/jsonnet
-    # mirror (403). PyPI 'jsonnet' wheel provides the _jsonnet C extension; the
-    # CLI wrapper is COPYed to /usr/local/bin/jsonnet above. compute/Makefile
-    # uses jsonnet (all target) to generate neon_collector/sql_exporter yml files.
-    && python3 -m pip install --index-url https://mirrors.tools.huawei.com/pypi/simple/ --trusted-host mirrors.tools.huawei.com jsonnet \
-    && chmod 755 /usr/local/bin/jsonnet
+    # jsonnet + jsonnetfmt: HCE/openEuler lack the package; install the prebuilt
+    # 0.20.0 binary from cmc.cloudartifact (compute/Makefile uses jsonnet with
+    # importstr to generate neon_collector/sql_exporter yml files).
+    && curl -fsSLk "https://cmc.cloudartifact.szv.dragon.tools.huawei.com/artifactory/opensource_general/jsonnet/0.20.0/package/jsonnet-0.20.0.tar.gz" -o /tmp/jsonnet.tar.gz \
+    && mkdir -p /tmp/jsonnet-dir \
+    && tar xzf /tmp/jsonnet.tar.gz -C /tmp/jsonnet-dir \
+    && install -m 0755 "$(find /tmp/jsonnet-dir -name jsonnet -type f | head -1)" /usr/local/bin/jsonnet \
+    && (install -m 0755 "$(find /tmp/jsonnet-dir -name jsonnetfmt -type f | head -1)" /usr/local/bin/jsonnetfmt || true) \
+    && rm -rf /tmp/jsonnet.tar.gz /tmp/jsonnet-dir
 
 #########################################################################################
 #
