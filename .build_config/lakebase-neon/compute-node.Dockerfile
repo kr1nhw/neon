@@ -2030,8 +2030,10 @@ RUN echo /usr/local/pgsql/lib > /etc/ld.so.conf.d/00-neon.conf && /sbin/ldconfig
 # TODO(euler): libtap-parser-sourcehandler-pgtap-perl is a Debian perl module name;
 # on EulerOS it may need `cpan TAP::Parser::SourceHandler::pgTAP` or a different rpm.
 # parallel/jq may need EPEL or different names on EulerOS 2.0SP9.
-RUN yum makecache && yum install -y --allowerasing --nobest jq parallel \
-   && yum clean all && rm -f /ext-src/*.tar.gz /ext-src/*.patch /var/cache/yum
+RUN yum makecache --enablerepo=oe-everything --enablerepo=oe-epol \
+    && yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol jq \
+    && (yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol parallel || echo "WARN: parallel not packaged; run-tests may run serially") \
+    && yum clean all && rm -f /ext-src/*.tar.gz /ext-src/*.patch /var/cache/yum
 ENV PATH=/usr/local/pgsql/bin:$PATH
 ENV PGHOST=compute1
 ENV PGPORT=55433
