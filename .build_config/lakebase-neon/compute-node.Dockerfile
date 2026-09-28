@@ -1973,9 +1973,11 @@ FROM pg-build AS extension-tests
 ARG PG_VERSION=v17
 ARG DEBIAN_VERSION=bookworm
 
-# This is required for the PostGIS test
-# TODO(euler): verify proj-devel / gdal-devel in EulerOS 2.0SP9.
-RUN yum makecache && yum install -y --allowerasing --nobest proj-devel gdal-devel time \
+# This is required for the PostGIS test. proj-devel from openEuler repos;
+# gdal-devel dropped (HCE/openEuler lack it; postgis built --without-raster so
+# raster tests are off and gdal is not needed).
+RUN yum makecache --enablerepo=oe-everything --enablerepo=oe-epol \
+    && yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol proj-devel time \
     && yum clean all && rm -rf /var/cache/yum
 
 COPY docker-compose/ext-src/ /ext-src/
