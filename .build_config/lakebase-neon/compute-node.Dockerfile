@@ -2066,8 +2066,8 @@ COPY .build_config/lakebase-neon/hce.repo /etc/yum.repos.d/hce.repo
 # `boost` main instead), SFCGAL, libuuid (ossp-uuid extension needs the ossp
 # variant which EulerOS may not package), libprotobuf-c, rsyslog-gnutls,
 # procps-ng, locale data (glibc-langpack-en).
-RUN yum makecache && \
-    yum install -y --allowerasing --nobest \
+RUN yum makecache --enablerepo=oe-everything --enablerepo=oe-epol && \
+    yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol \
         ca-certificates \
         gdb \
         iproute \
@@ -2079,7 +2079,6 @@ RUN yum makecache && \
         libuuid \
         protobuf-c \
         readline \
-        SFCGAL \
         libxml2 \
         libxslt \
         libzstd \
@@ -2089,7 +2088,7 @@ RUN yum makecache && \
         rsyslog-gnutls \
         screen \
         tcpdump \
-        libicu gdal proj \
+        libicu proj \
     && yum clean all \
     && rm -f /etc/yum.repos.d/hce.repo \
     && rm -rf /var/cache/yum /tmp/* /var/tmp/* \
