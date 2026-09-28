@@ -29,7 +29,6 @@ use crate::compute::{ComputeConnection, PostgresError, RustlsStream};
 use crate::config::ProxyConfig;
 use crate::context::RequestContext;
 use crate::control_plane::client::ControlPlaneClient;
-use crate::cache::node_info::CachedNodeInfo;
 use crate::proxy::wake_compute::WakeComputeBackend;
 pub use crate::pglb::copy_bidirectional::{ErrorSource, copy_bidirectional_client_compute};
 use crate::pglb::{ClientMode, ClientRequestError};
@@ -74,7 +73,7 @@ pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
         auth::Backend::ControlPlane(api, info) => {
             std::convert::TryInto::<auth::backend::ComputeUserInfo>::try_into(info.clone())
                 .ok()
-                .map(|ci| (*api, ci))
+                .map(|ci| (auth::backend::MaybeOwned::Owned((**api).clone()), ci))
         }
         auth::Backend::Local(_) => None,
     };

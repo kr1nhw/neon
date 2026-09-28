@@ -26,6 +26,8 @@ use crate::spec_apply::ApplySpecPhase::{
     DisablePostgresDBPgAudit, DropInvalidDatabases, DropRoles, FinalizeDropLogicalSubscriptions,
     HandleDatabricksAuthExtension, HandleNeonExtension, HandleOtherExtensions,
     RenameAndDeleteDatabases, RenameRoles, RunInEachDatabase,
+    // 方案A merged phases
+    CreateAndAlterAllRoles, SetupDatabasesAndSchema, SetupExtensionsGrantsMisc,
 };
 use crate::spec_apply::PerDatabasePhase::{
     ChangeSchemaPerms, DeleteDBRoleReferences, DropLogicalSubscriptions,
@@ -1277,7 +1279,8 @@ async fn get_operations<'a>(
                 ApplySpecPhase::RenameRoles,
                 ApplySpecPhase::CreateAndAlterRoles,
             ] {
-                all_ops.extend(get_operations(params, spec, ctx, jwks_roles, &sub).await?);
+                let ops = Box::pin(get_operations(params, spec, ctx, jwks_roles, &sub)).await?;
+                all_ops.extend(ops);
             }
             Ok(Box::new(all_ops.into_iter()))
         }
@@ -1288,7 +1291,8 @@ async fn get_operations<'a>(
                 ApplySpecPhase::CreateAndAlterDatabases,
                 ApplySpecPhase::CreateSchemaNeon,
             ] {
-                all_ops.extend(get_operations(params, spec, ctx, jwks_roles, &sub).await?);
+                let ops = Box::pin(get_operations(params, spec, ctx, jwks_roles, &sub)).await?;
+                all_ops.extend(ops);
             }
             Ok(Box::new(all_ops.into_iter()))
         }
@@ -1303,7 +1307,8 @@ async fn get_operations<'a>(
                 ApplySpecPhase::AddDatabricksGrants,
                 ApplySpecPhase::CreateDatabricksMisc,
             ] {
-                all_ops.extend(get_operations(params, spec, ctx, jwks_roles, &sub).await?);
+                let ops = Box::pin(get_operations(params, spec, ctx, jwks_roles, &sub)).await?;
+                all_ops.extend(ops);
             }
             Ok(Box::new(all_ops.into_iter()))
         }

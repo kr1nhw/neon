@@ -46,7 +46,7 @@ pub(crate) async fn connect_to_compute_and_auth(
     user_info: &Backend<'_, ComputeUserInfo>,
     auth_info: AuthInfo,
     tls: TlsNegotiation,
-    pre_fetched_node_info: Option<CachedNodeInfo>,
+    mut pre_fetched_node_info: Option<CachedNodeInfo>,
 ) -> Result<ComputeConnection, AuthError> {
     let mut attempt = 0;
 
