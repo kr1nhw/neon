@@ -2092,7 +2092,7 @@ RUN yum makecache --enablerepo=oe-everything --enablerepo=oe-epol && \
     && yum clean all \
     && rm -f /etc/yum.repos.d/hce.repo \
     && rm -rf /var/cache/yum /tmp/* /var/tmp/* \
-    && localedef -i en_US -c -f UTF-8 en_US.UTF-8
+    && (localedef -i en_US -c -f UTF-8 en_US.UTF-8 || true)
 
 # Add user postgres
 RUN mkdir /var/db && useradd -m -d /var/db/postgres postgres && \
