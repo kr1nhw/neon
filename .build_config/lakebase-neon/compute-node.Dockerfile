@@ -83,6 +83,11 @@ ARG PG_VERSION
 ARG BUILD_TAG
 ARG DEBIAN_VERSION=bookworm
 ARG DEBIAN_FLAVOR=${DEBIAN_VERSION}-slim
+# Multi-arch: HCE base images are tagged hce_x86_64 / hce_aarch64. build.sh passes
+# HCE_ARCH (x86_64|aarch64) + HCE_IMAGE_TAG; TARGETARCH (amd64|arm64) drives the
+# exporters stage's per-arch sha256 selection. Defaults keep the previous x86 build.
+ARG HCE_ARCH=x86_64
+ARG HCE_IMAGE_TAG=2.0.2607.1
 
 # Here are the INDEX DIGESTS for the images we use.
 # You can get them following next steps for now:
@@ -112,7 +117,7 @@ ARG EXTENSIONS=all
 # Layer "build-deps"
 #
 #########################################################################################
-FROM registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1 AS build-deps
+FROM registry-cbu.huawei.com/hce_docker/hce_${HCE_ARCH}:${HCE_IMAGE_TAG} AS build-deps
 ARG DEBIAN_VERSION=bookworm
 
 # Internal HCE yum repo (see .build_config/lakebase-neon/hce.repo). sslverify=0
@@ -1865,7 +1870,7 @@ RUN mkdir -p /home/nonroot/.cargo && \
 #
 #########################################################################################
 
-FROM registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1 AS pgbouncer
+FROM registry-cbu.huawei.com/hce_docker/hce_${HCE_ARCH}:${HCE_IMAGE_TAG} AS pgbouncer
 
 ENV RUSTUP_UPDATE_ROOT=http://rust.inhuawei.com/rustup-static/rustup
 ENV RUSTUP_DIST_SERVER=http://rust.inhuawei.com/rustup-static
@@ -2047,7 +2052,7 @@ ENV PG_VERSION=${PG_VERSION:?}
 # Put it all together into the final image
 #
 #########################################################################################
-FROM registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1
+FROM registry-cbu.huawei.com/hce_docker/hce_${HCE_ARCH}:${HCE_IMAGE_TAG}
 ARG DEBIAN_VERSION=bookworm
 
 ENV RUSTUP_UPDATE_ROOT=http://rust.inhuawei.com/rustup-static/rustup

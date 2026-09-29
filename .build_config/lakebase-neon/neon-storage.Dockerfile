@@ -7,6 +7,13 @@ ARG IMAGE=build-tools
 ARG TAG=pinned
 ARG DEBIAN_VERSION=bookworm
 ARG DEBIAN_FLAVOR=${DEBIAN_VERSION}-slim
+# build-tools image tag (was hardcoded 1.0.1.20260819155750 in 3 stages). build.sh
+# passes BUILD_TOOLS_TAG; default keeps the previously-pinned tag.
+ARG BUILD_TOOLS_TAG=1.0.1.20260819155750
+# Multi-arch: HCE base images are tagged hce_x86_64 / hce_aarch64. build.sh passes
+# HCE_ARCH (x86_64|aarch64) + HCE_IMAGE_TAG for the final runtime stage.
+ARG HCE_ARCH=x86_64
+ARG HCE_IMAGE_TAG=2.0.2607.1
 
 # Internal apt mirror for the runtime stage (same mirror the build-tools base
 # image uses). The final stage is a fresh debian slim with no public-internet
@@ -43,7 +50,7 @@ ARG BASE_IMAGE_SHA=debian:${DEBIAN_FLAVOR}
 # - Use cargo chef to build all rust dependencies
 
 # 1. Build all postgres versions
-FROM registry-cbu.huawei.com/lakebase/neondatabase/build-tools:1.0.1.20260819155750 AS pg-build
+FROM registry-cbu.huawei.com/lakebase/neondatabase/build-tools:${BUILD_TOOLS_TAG} AS pg-build
 WORKDIR /home/nonroot
 
 COPY --chown=nonroot vendor/postgres-v14 vendor/postgres-v14
@@ -59,7 +66,7 @@ RUN set -e \
     && make -j $(nproc) -s postgres
 
 # 2. Prepare cargo-chef recipe
-FROM registry-cbu.huawei.com/lakebase/neondatabase/build-tools:1.0.1.20260819155750 AS plan
+FROM registry-cbu.huawei.com/lakebase/neondatabase/build-tools:${BUILD_TOOLS_TAG} AS plan
 WORKDIR /home/nonroot
 
 COPY --chown=nonroot . .
@@ -90,7 +97,7 @@ ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 RUN cargo chef prepare --recipe-path recipe.json
 
 # Main build image
-FROM registry-cbu.huawei.com/lakebase/neondatabase/build-tools:1.0.1.20260819155750 AS build
+FROM registry-cbu.huawei.com/lakebase/neondatabase/build-tools:${BUILD_TOOLS_TAG} AS build
 WORKDIR /home/nonroot
 ARG GIT_VERSION=local
 ARG BUILD_TAG
@@ -143,14 +150,14 @@ RUN RUSTFLAGS="-Clinker=clang -Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,--no-rosegm
     && make -j $(nproc) -s neon-pg-ext
 
 # Assemble the final image
-# Base image: HCE 2.0 (registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1),
+# Base image: HCE 2.0 (registry-cbu.huawei.com/hce_docker/hce_${HCE_ARCH}:${HCE_IMAGE_TAG}),
 # replacing the externally-imported debian:bookworm-slim (non-compliant), the
 # same base used by compute-node.Dockerfile. registry-cbu/hce_docker is pullable
 # by the build daemon, so no re-tag/push is needed. HCE is RPM-based: COPY an
 # internal HCE yum repo (.build_config/lakebase-neon/hce.repo), install runtime
 # libs with yum, then drop the repo. Package names follow the *-devel convention.
-# Note: this tag is x86-64 only; for aarch64 pick the matching HCE arm image.
-FROM registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1
+# HCE_ARCH (x86_64|aarch64) selects the matching arch image.
+FROM registry-cbu.huawei.com/hce_docker/hce_${HCE_ARCH}:${HCE_IMAGE_TAG}
 ARG DEBIAN_VERSION
 WORKDIR /data
 
@@ -221,9 +228,22 @@ RUN mkdir -p /data/.neon/ && \
   > /data/.neon/pageserver.toml && \
   chown -R neon:neon /data/.neon
 
+# --- runtime log persistence (日志落盘) ---
+# neon services log to stdout/stderr; the entrypoint tees them to a rotating log
+# file under /data/logs (on the /data volume), keeping `docker logs` working.
+# Override at runtime: LOG_DIR / LOG_FILE / SERVICE_NAME / LOG_MAX_BYTES / LOG_KEEP.
+COPY .build_config/lakebase-neon/neon-entrypoint.sh /usr/local/bin/neon-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/neon-entrypoint.sh && \
+    mkdir -p /data/logs && \
+    chown -R neon:neon /data/logs
+
 VOLUME ["/data"]
 USER neon
 EXPOSE 6400
 EXPOSE 9898
 
+# ENTRYPOINT wraps the original CMD (pageserver args) to persist logs to disk.
+# CMD stays the pageserver invocation; override args to run other services
+# (e.g. `safekeeper -D /data/.neon`, proxy, storage_broker) — same log file.
+ENTRYPOINT ["/usr/local/bin/neon-entrypoint.sh"]
 CMD ["/usr/local/bin/pageserver", "-D", "/data/.neon"]

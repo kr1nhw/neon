@@ -1,49 +1,135 @@
-# 修改~/.cargo/config.toml
+#!/bin/bash
+# Build one of the lakebase-neon Docker images (compute / storage / build_tool).
+#
+# Multi-arch + multi-PG-version build driver. The cloudbuild pipeline runs this
+# on an x86 or aarch64 build host; the host arch decides which arch we build for
+# (native build, no QEMU), exactly like the lakebase-admin dual-arch flow.
+#
+# Image tag (mirrors the previous behavior, plus an arch suffix):
+#   - build_type == release        => ${VERSION}.${ARCH}
+#   - otherwise (snapshot)          => ${VERSION}.${CID_BUILD_TIME}.${ARCH}
+#   - compute adds the PG version to the image NAME: compute-node-${PG_VERSION}
+#
+# Env vars (all optional unless noted):
+#   VERSION          base version number                       (required)
+#   CID_BUILD_TIME   CI build timestamp                        (snapshot tags)
+#   build_type       release => version-only tag; else version+timestamp
+#   IMAGE_TYPE       compute | storage | build_tool            (default: compute)
+#   PG_VERSION       v14 | v15 | v16 | v17 (and v18 later)     (default: v17,
+#                                                              compute only)
+#   ARCH             x86_64 | aarch64                          (default: uname -m)
+#   BASE_IMAGE_SHA   base image digest (forwarded to the Dockerfile)
+#   HCE_IMAGE_TAG    HCE base image tag                        (default: 2.0.2607.1)
+#   BUILD_TOOLS_TAG  build-tools image tag                    (storage only;
+#                                                              default: pinned)
+#
+# Opt-in build-speed enhancements (no effect when unset):
+#   DOCKER_BUILDKIT   force BuildKit on/off, defaults to 1 (cache mounts, parallel
+#                     multi-stage build, TARGETARCH auto-injection)
+#   CACHE_FROM        image ref for --cache-from (registry-backed build cache)
+#   CACHE_TO          image ref for --cache-to   (exported with mode=max)
+#   EXTRA_BUILD_ARGS  extra "--build-arg KEY=VAL" pairs, space-separated
+#
+# Usage (from repo root, like CI does):
+#   sh .build_config/lakebase-neon/build.sh
+#   IMAGE_TYPE=storage build_type=release VERSION=1.0.1 sh .build_config/lakebase-neon/build.sh
+#   IMAGE_TYPE=compute PG_VERSION=v17 ARCH=aarch64 sh .build_config/lakebase-neon/build.sh
+set -euo pipefail
 
 WORKSPACE=$(
-  cd $(dirname $0/)/../..
+  cd "$(dirname "$0")/../.." || exit 1
   pwd
 )
+echo "[build] workspace=${WORKSPACE}"
 
-echo ${WORKSPACE}
+# ---- arch normalization -----------------------------------------------------
+# Build host arch (native build per arch, like lakebase-admin). uname -m gives
+# x86_64 / aarch64 on the linux build hosts.
+ARCH="${ARCH:-$(uname -m)}"
+case "${ARCH}" in
+  x86_64|amd64)   ARCH=x86_64;  GOARCH=amd64 ;;
+  aarch64|arm64)  ARCH=aarch64; GOARCH=arm64  ;;
+  *) echo "[build] ERROR: unsupported ARCH '${ARCH}'" >&2; exit 1 ;;
+esac
+echo "[build] arch=${ARCH} (goarch=${GOARCH})"
 
-# 根据 build_type 计算最终镜像版本
-if [ "$build_type" = "release" ]; then
-  IMAGE_TAG="${VERSION}"
+# ---- PG version (compute only; v14..v17 now, v18 when introduced) -----------
+PG_VERSION="${PG_VERSION:-v17}"
+HCE_IMAGE_TAG="${HCE_IMAGE_TAG:-2.0.2607.1}"
+
+# ---- image tag: release => version+arch; otherwise version+timestamp+arch ---
+if [ "${build_type:-}" = "release" ]; then
+  IMAGE_TAG="${VERSION}.${ARCH}"
 else
-  IMAGE_TAG="${VERSION}.${CID_BUILD_TIME}"
+  IMAGE_TAG="${VERSION}.${CID_BUILD_TIME}.${ARCH}"
 fi
 
-# 默认 IMAGE_TYPE 为 compute
 IMAGE_TYPE="${IMAGE_TYPE:-compute}"
+REGISTRY="registry-cbu.huawei.com/lakebase/neondatabase"
 
-# 根据 IMAGE_TYPE 设置不同的构建参数
+# ---- common base-image build-args (multi-arch) -----------------------------
+# HCE base images are named hce_x86_64 / hce_aarch64; TARGETARCH (GOARCH) drives
+# the exporters stage's per-arch sha256 selection.
+BASE_ARGS=(
+  --build-arg "HCE_ARCH=${ARCH}"
+  --build-arg "HCE_IMAGE_TAG=${HCE_IMAGE_TAG}"
+  --build-arg "TARGETARCH=${GOARCH}"
+  --build-arg "BASE_IMAGE_SHA=${BASE_IMAGE_SHA:-}"
+  --build-arg "DEBIAN_VERSION=bookworm"
+)
+
+# ---- per-type target image, Dockerfile and extra build-args ----------------
 case "${IMAGE_TYPE}" in
   compute)
-    TARGET_IMAGE="registry-cbu.huawei.com/lakebase/neondatabase/compute-node-v17:${IMAGE_TAG}"
+    TARGET_IMAGE="${REGISTRY}/compute-node-${PG_VERSION}:${IMAGE_TAG}"
     DOCKERFILE="${WORKSPACE}/.build_config/lakebase-neon/compute-node.Dockerfile"
-    BUILD_ARGS="--build-arg BASE_IMAGE_SHA=${BASE_IMAGE_SHA} --build-arg DEBIAN_VERSION=bookworm --build-arg PG_VERSION=v17"
+    BUILD_ARGS=("${BASE_ARGS[@]}" --build-arg "PG_VERSION=${PG_VERSION}")
     ;;
   storage)
-    TARGET_IMAGE="registry-cbu.huawei.com/lakebase/neondatabase/neon:${IMAGE_TAG}"
+    TARGET_IMAGE="${REGISTRY}/neon:${IMAGE_TAG}"
     DOCKERFILE="${WORKSPACE}/.build_config/lakebase-neon/neon-storage.Dockerfile"
-    BUILD_ARGS="--build-arg BASE_IMAGE_SHA=${BASE_IMAGE_SHA} --build-arg DEBIAN_VERSION=bookworm"
+    BUILD_ARGS=("${BASE_ARGS[@]}")
+    [ -n "${BUILD_TOOLS_TAG:-}" ] && BUILD_ARGS+=(--build-arg "BUILD_TOOLS_TAG=${BUILD_TOOLS_TAG}")
     ;;
   build_tool)
-    TARGET_IMAGE="registry-cbu.huawei.com/lakebase/neondatabase/build-tools:${IMAGE_TAG}"
+    TARGET_IMAGE="${REGISTRY}/build-tools:${IMAGE_TAG}"
     DOCKERFILE="${WORKSPACE}/.build_config/lakebase-neon/build-tools.Dockerfile"
-    BUILD_ARGS="--build-arg BASE_IMAGE_SHA=${BASE_IMAGE_SHA} --build-arg DEBIAN_VERSION=bookworm"
+    BUILD_ARGS=("${BASE_ARGS[@]}")
     ;;
   *)
-    echo "WARNING: Unknown IMAGE_TYPE '${IMAGE_TYPE}', defaulting to compute"
-    TARGET_IMAGE="registry-cbu.huawei.com/lakebase/neondatabase/compute-node-v17:${IMAGE_TAG}"
+    echo "[build] WARNING: Unknown IMAGE_TYPE '${IMAGE_TYPE}', defaulting to compute" >&2
+    TARGET_IMAGE="${REGISTRY}/compute-node-${PG_VERSION}:${IMAGE_TAG}"
     DOCKERFILE="${WORKSPACE}/.build_config/lakebase-neon/compute-node.Dockerfile"
-    BUILD_ARGS="--build-arg BASE_IMAGE_SHA=${BASE_IMAGE_SHA} --build-arg DEBIAN_VERSION=bookworm --build-arg PG_VERSION=v17"
+    BUILD_ARGS=("${BASE_ARGS[@]}" --build-arg "PG_VERSION=${PG_VERSION}")
     ;;
 esac
 
-echo "Building image type: ${IMAGE_TYPE}"
-echo "Target image: ${TARGET_IMAGE}"
-echo "Dockerfile: ${DOCKERFILE}"
+# ---- BuildKit (cache mounts, parallel multi-stage, TARGETARCH auto-inject) --
+export DOCKER_BUILDKIT="${DOCKER_BUILDKIT:-1}"
 
-docker build ${BUILD_ARGS} --progress=plain -f "${DOCKERFILE}" -t "${TARGET_IMAGE}" .
+# ---- optional registry-backed build cache ---------------------------------
+CACHE_ARGS=()
+[ -n "${CACHE_FROM:-}" ] && CACHE_ARGS+=(--cache-from "type=registry,ref=${CACHE_FROM}")
+[ -n "${CACHE_TO:-}" ]   && CACHE_ARGS+=(--cache-to   "type=registry,ref=${CACHE_TO},mode=max")
+
+# ---- optional extra build-args (space-separated "KEY=VAL KEY=VAL") --------
+EXTRA_ARGS=()
+if [ -n "${EXTRA_BUILD_ARGS:-}" ]; then
+  for a in ${EXTRA_BUILD_ARGS}; do EXTRA_ARGS+=(--build-arg "${a}"); done
+fi
+
+echo "[build] IMAGE_TYPE  = ${IMAGE_TYPE}"
+echo "[build] target image= ${TARGET_IMAGE}"
+echo "[build] dockerfile  = ${DOCKERFILE}"
+echo "[build] buildkit    = ${DOCKER_BUILDKIT}"
+[ ${#CACHE_ARGS[@]} -gt 0 ] && echo "[build] cache-from/to = ${CACHE_FROM:-} / ${CACHE_TO:-}"
+
+set -x
+docker build \
+  "${BUILD_ARGS[@]}" \
+  "${EXTRA_ARGS[@]}" \
+  "${CACHE_ARGS[@]}" \
+  --progress=plain \
+  -f "${DOCKERFILE}" \
+  -t "${TARGET_IMAGE}" \
+  "${WORKSPACE}"
