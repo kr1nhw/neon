@@ -142,7 +142,8 @@ SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 # - clang-devel: re-added for HCE (pgrx bindgen needs libclang.so); LIBCLANG_PATH set below.
 # - jsonnet: dropped for now; re-add if a later extension compile reports it missing.
 # pkgconfig verified present. libstdc++ headers come from gcc-c++ (no separate -dev).
-RUN yum makecache && \
+RUN --mount=type=cache,target=/var/cache/yum \
+    yum makecache && \
     yum install -y --allowerasing --nobest \
     cmake git autoconf automake libtool gcc gcc-c++ make bison flex readline-devel \
     zlib-devel libxml2-devel libcurl-devel libuuid-devel wget ca-certificates pkgconfig openssl-devel \
@@ -295,7 +296,8 @@ FROM pg-build AS postgis-build-deps
 # HCE/openEuler lack gdal/CGAL/OpenSceneGraph (GIS/scientific libs not packaged),
 # so postgis is built WITHOUT raster (gdal) and WITHOUT SFCGAL/3D (CGAL).
 # Core 2D postgis needs geos/proj/json-c (installed via openEuler repos).
-RUN yum makecache --enablerepo=oe-everything --enablerepo=oe-epol && \
+RUN --mount=type=cache,target=/var/cache/yum \
+    yum makecache --enablerepo=oe-everything --enablerepo=oe-epol && \
     yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol \
     geos geos-devel proj proj-devel json-c json-c-devel boost-devel protobuf-c-devel protobuf-c-compiler libxslt \
     && yum clean all && rm -rf /var/cache/yum
@@ -413,7 +415,8 @@ ARG PG_VERSION
 WORKDIR /ext-src/plv8-src
 # ninja is pip-installed in build-deps (inherited here); ncurses-devel/binutils/
 # clang to be verified in EulerOS 2.0SP9.
-RUN yum makecache && \
+RUN --mount=type=cache,target=/var/cache/yum \
+    yum makecache && \
     yum install -y --allowerasing --nobest python3-devel ncurses-devel binutils clang \
     && yum clean all && rm -rf /var/cache/yum
 COPY --from=plv8-src /ext-src/ /ext-src/
@@ -924,7 +927,8 @@ RUN case "${PG_VERSION:?}" in \
 FROM pg-build AS rdkit-build
 # TODO(euler): verify eigen3-devel / boost-devel in EulerOS 2.0SP9 (Debian used
 # versioned libboost-1.74 sub-packages; EulerOS boost-devel covers them all).
-RUN yum makecache --enablerepo=oe-everything --enablerepo=oe-epol && \
+RUN --mount=type=cache,target=/var/cache/yum \
+    yum makecache --enablerepo=oe-everything --enablerepo=oe-epol && \
     yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol boost-devel eigen3-devel \
     && yum clean all && rm -rf /var/cache/yum
 
@@ -1116,7 +1120,9 @@ COPY --from=build-deps-with-cargo /home/nonroot /home/nonroot
 FROM pg-build-with-cargo AS rust-extensions-build
 ARG PG_VERSION
 
-RUN case "${PG_VERSION:?}" in \
+RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
+    --mount=type=cache,target=/home/nonroot/.cargo/git,uid=1000 \
+    case "${PG_VERSION:?}" in \
         'v17') \
             echo 'v17 is not supported yet by pgrx. Quit' && exit 0;; \
     esac && \
@@ -1138,7 +1144,9 @@ USER root
 FROM pg-build-with-cargo AS rust-extensions-build-pgrx12
 ARG PG_VERSION
 
-RUN cargo install --locked --version 0.12.9 cargo-pgrx && \
+RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
+    --mount=type=cache,target=/home/nonroot/.cargo/git,uid=1000 \
+    cargo install --locked --version 0.12.9 cargo-pgrx && \
     /bin/bash -c 'cargo pgrx init --pg${PG_VERSION:1}=/usr/local/pgsql/bin/pg_config'
 
 USER root
@@ -1155,7 +1163,9 @@ USER root
 FROM pg-build-with-cargo AS rust-extensions-build-pgrx14
 ARG PG_VERSION
 
-RUN cargo install --locked --version 0.14.1 cargo-pgrx && \
+RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
+    --mount=type=cache,target=/home/nonroot/.cargo/git,uid=1000 \
+    cargo install --locked --version 0.14.1 cargo-pgrx && \
     /bin/bash -c 'cargo pgrx init --pg${PG_VERSION:1}=/usr/local/pgsql/bin/pg_config'
 
 USER root
@@ -1215,7 +1225,8 @@ COPY code/mp11 /tmp/mp11
 COPY code/dlpack /tmp/dlpack
 COPY code/FP16 /tmp/FP16
 
-RUN yum makecache && yum install -y --allowerasing --nobest zip && \
+RUN --mount=type=cache,target=/var/cache/yum \
+    yum makecache && yum install -y --allowerasing --nobest zip && \
     MIRROR=/ext-src/onnxruntime-src/mirror/github.com && \
     mkdir -p $MIRROR/protocolbuffers/protobuf/archive/refs/tags \
              $MIRROR/google/re2/archive/refs/tags \
@@ -1240,7 +1251,8 @@ RUN yum makecache && yum install -y --allowerasing --nobest zip && \
 # cmake 3.26 or higher is required, so installing it using pip.
 # TODO(euler): python3 venv module may need python3-libs / python3-devel on EulerOS.
 WORKDIR /ext-src/onnxruntime-src
-RUN yum makecache && \
+RUN --mount=type=cache,target=/var/cache/yum \
+    yum makecache && \
     yum install -y --allowerasing --nobest python3 python3-pip python3-libs && \
     yum clean all && rm -rf /var/cache/yum && \
     python3 -m venv venv && \
@@ -1280,19 +1292,25 @@ RUN cd /ext-src/onnxruntime-src/build/Linux/Release/_deps/re2-src && \
     ls -la /ext-src/onnxruntime-src/build/Linux/Release/_deps/re2-build/libre2.a
 
 WORKDIR /ext-src/pgrag-src
-RUN cd exts/rag && \
+RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
+    --mount=type=cache,target=/home/nonroot/.cargo/git,uid=1000 \
+    cd exts/rag && \
     sed -i 's/pgrx = "0.14.1"/pgrx = { version = "0.14.1", features = [ "unsafe-postgres" ] }/g' Cargo.toml && \
     cargo pgrx install --release && \
     echo "trusted = true" >> /usr/local/pgsql/share/extension/rag.control
 
-RUN cd exts/rag_bge_small_en_v15 && \
+RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
+    --mount=type=cache,target=/home/nonroot/.cargo/git,uid=1000 \
+    cd exts/rag_bge_small_en_v15 && \
     sed -i 's/pgrx = "0.14.1"/pgrx = { version = "0.14.1", features = [ "unsafe-postgres" ] }/g' Cargo.toml && \
     ORT_LIB_LOCATION=/ext-src/onnxruntime-src/build/Linux \
         REMOTE_ONNX_URL=http://pg-ext-s3-gateway.pg-ext-s3-gateway.svc.cluster.local/pgrag-data/bge_small_en_v15.onnx \
         cargo pgrx install --release --features remote_onnx && \
     echo "trusted = true" >> /usr/local/pgsql/share/extension/rag_bge_small_en_v15.control
 
-RUN cd exts/rag_jina_reranker_v1_tiny_en && \
+RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
+    --mount=type=cache,target=/home/nonroot/.cargo/git,uid=1000 \
+    cd exts/rag_jina_reranker_v1_tiny_en && \
     sed -i 's/pgrx = "0.14.1"/pgrx = { version = "0.14.1", features = [ "unsafe-postgres" ] }/g' Cargo.toml && \
     ORT_LIB_LOCATION=/ext-src/onnxruntime-src/build/Linux \
         REMOTE_ONNX_URL=http://pg-ext-s3-gateway.pg-ext-s3-gateway.svc.cluster.local/pgrag-data/jina_reranker_v1_tiny_en.onnx \
@@ -1312,13 +1330,17 @@ RUN cd exts/rag_jina_reranker_v1_tiny_en && \
 #########################################################################################
 FROM pg-build-with-cargo AS pgvectorscale-build
 ARG PG_VERSION
-RUN cargo install --locked --version 0.16.1 cargo-pgrx && \
+RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
+    --mount=type=cache,target=/home/nonroot/.cargo/git,uid=1000 \
+    cargo install --locked --version 0.16.1 cargo-pgrx && \
     /bin/bash -c 'cargo pgrx init --pg${PG_VERSION:1}=/usr/local/pgsql/bin/pg_config'
 
 USER root
 WORKDIR /ext-src
 COPY code/pgvectorscale ./pgvectorscale-src
-RUN cd pgvectorscale-src/pgvectorscale && \
+RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
+    --mount=type=cache,target=/home/nonroot/.cargo/git,uid=1000 \
+    cd pgvectorscale-src/pgvectorscale && \
     sed -i 's/pgrx = "=0.16.1"/pgrx = { version = "=0.16.1", features = ["unsafe-postgres"] }/g' Cargo.toml && \
     cargo pgrx install --release --no-default-features --features "pg${PG_VERSION#v} neon" && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/vectorscale.control
@@ -1340,7 +1362,9 @@ COPY code/pg_jsonschema ./pg_jsonschema-src
 FROM rust-extensions-build-pgrx12 AS pg_jsonschema-build
 COPY --from=pg_jsonschema-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_jsonschema-src
-RUN \
+RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
+    --mount=type=cache,target=/home/nonroot/.cargo/git,uid=1000 \
+    \
     # see commit 252b3685a27a0f4c31a0f91e983c6314838e89e8
     # `unsafe-postgres` feature allows to build pgx extensions
     # against postgres forks that decided to change their ABI name (like us).
@@ -1374,7 +1398,9 @@ RUN cd pg_graphql-src && \
 FROM rust-extensions-build-pgrx12 AS pg_graphql-build
 COPY --from=pg_graphql-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_graphql-src
-RUN cargo pgrx install --release && \
+RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
+    --mount=type=cache,target=/home/nonroot/.cargo/git,uid=1000 \
+    cargo pgrx install --release && \
     # it's needed to enable extension because it uses untrusted C language
     sed -i 's/superuser = false/superuser = true/g' /usr/local/pgsql/share/extension/pg_graphql.control && \
     echo "trusted = true" >> /usr/local/pgsql/share/extension/pg_graphql.control
@@ -1402,7 +1428,9 @@ RUN cd pg_tiktoken-src && \
 FROM rust-extensions-build-pgrx12 AS pg_tiktoken-build
 COPY --from=pg_tiktoken-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_tiktoken-src
-RUN cargo pgrx install --release && \
+RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
+    --mount=type=cache,target=/home/nonroot/.cargo/git,uid=1000 \
+    cargo pgrx install --release && \
     echo "trusted = true" >> /usr/local/pgsql/share/extension/pg_tiktoken.control
 
 #################################################################################### #####
@@ -1431,7 +1459,9 @@ RUN case "${PG_VERSION:?}" in \
 FROM rust-extensions-build AS pgx_ulid-build
 COPY --from=pgx_ulid-src /ext-src/ /ext-src/
 WORKDIR /ext-src/
-RUN if [ -d pgx_ulid-src ]; then \
+RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
+    --mount=type=cache,target=/home/nonroot/.cargo/git,uid=1000 \
+    if [ -d pgx_ulid-src ]; then \
         cd pgx_ulid-src && \
         cargo pgrx install --release && \
         echo 'trusted = true' >> /usr/local/pgsql/share/extension/ulid.control; \
@@ -1463,7 +1493,9 @@ FROM rust-extensions-build-pgrx12 AS pgx_ulid-pgrx12-build
 ARG PG_VERSION
 WORKDIR /ext-src
 COPY --from=pgx_ulid-pgrx12-src /ext-src/ /ext-src/
-RUN if [ -d pgx_ulid-src ]; then \
+RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
+    --mount=type=cache,target=/home/nonroot/.cargo/git,uid=1000 \
+    if [ -d pgx_ulid-src ]; then \
         cd pgx_ulid-src && \
         cargo pgrx install --release && \
         echo 'trusted = true' >> /usr/local/pgsql/share/extension/pgx_ulid.control; \
@@ -1494,7 +1526,9 @@ RUN cd pg_session_jwt-src && \
 FROM rust-extensions-build-pgrx12 AS pg_session_jwt-build
 COPY --from=pg_session_jwt-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_session_jwt-src
-RUN cargo pgrx install --release
+RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
+    --mount=type=cache,target=/home/nonroot/.cargo/git,uid=1000 \
+    cargo pgrx install --release
 
 #########################################################################################
 #
@@ -1851,7 +1885,10 @@ COPY --chown=nonroot . .
 COPY --chown=nonroot /code /opt/neon-git-deps/
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 
-RUN mkdir -p /home/nonroot/.cargo && \
+RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
+    --mount=type=cache,target=/home/nonroot/.cargo/git,uid=1000 \
+    --mount=type=cache,target=/home/nonroot/target,uid=1000 \
+    mkdir -p /home/nonroot/.cargo && \
     echo -e "[source.crates-io]\nreplace-with = 'mirror'\n\n[source.mirror]\nregistry = \"sparse+http://mirrors.tools.huawei.com/cargo/\"\n\n[net]\ngit-fetch-with-cli = true\n\n[http]\nssl-check = false" > /home/nonroot/.cargo/config.toml && \
     git config --global url."file:///opt/neon-git-deps/rust-postgres".insteadOf "https://github.com/neondatabase/rust-postgres.git" && \
     git config --global url."file:///opt/neon-git-deps/azure-sdk-for-rust".insteadOf "https://github.com/neondatabase/azure-sdk-for-rust.git" && \
@@ -1879,7 +1916,8 @@ RUN mkdir -p /home/nonroot/.cargo && \
 
 COPY .build_config/lakebase-neon/hce.repo /etc/yum.repos.d/hce.repo
 
-RUN set -e \
+RUN --mount=type=cache,target=/var/cache/yum \
+    set -e \
     && yum makecache \
     && yum install -y --allowerasing --nobest \
         gcc gcc-c++ make \
@@ -1981,7 +2019,8 @@ ARG DEBIAN_VERSION=bookworm
 # This is required for the PostGIS test. proj-devel from openEuler repos;
 # gdal-devel dropped (HCE/openEuler lack it; postgis built --without-raster so
 # raster tests are off and gdal is not needed).
-RUN yum makecache --enablerepo=oe-everything --enablerepo=oe-epol \
+RUN --mount=type=cache,target=/var/cache/yum \
+    yum makecache --enablerepo=oe-everything --enablerepo=oe-epol \
     && yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol proj-devel time \
     && yum clean all && rm -rf /var/cache/yum
 
@@ -2035,7 +2074,8 @@ RUN echo /usr/local/pgsql/lib > /etc/ld.so.conf.d/00-neon.conf && /sbin/ldconfig
 # TODO(euler): libtap-parser-sourcehandler-pgtap-perl is a Debian perl module name;
 # on EulerOS it may need `cpan TAP::Parser::SourceHandler::pgTAP` or a different rpm.
 # parallel/jq may need EPEL or different names on EulerOS 2.0SP9.
-RUN yum makecache --enablerepo=oe-everything --enablerepo=oe-epol \
+RUN --mount=type=cache,target=/var/cache/yum \
+    yum makecache --enablerepo=oe-everything --enablerepo=oe-epol \
     && yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol jq \
     && (yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol parallel || echo "WARN: parallel not packaged; run-tests may run serially") \
     && yum clean all && rm -f /ext-src/*.tar.gz /ext-src/*.patch /var/cache/yum
@@ -2071,7 +2111,8 @@ COPY .build_config/lakebase-neon/hce.repo /etc/yum.repos.d/hce.repo
 # `boost` main instead), SFCGAL, libuuid (ossp-uuid extension needs the ossp
 # variant which EulerOS may not package), libprotobuf-c, rsyslog-gnutls,
 # procps-ng, locale data (glibc-langpack-en).
-RUN yum makecache --enablerepo=oe-everything --enablerepo=oe-epol && \
+RUN --mount=type=cache,target=/var/cache/yum \
+    yum makecache --enablerepo=oe-everything --enablerepo=oe-epol && \
     yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol \
         ca-certificates \
         gdb \
