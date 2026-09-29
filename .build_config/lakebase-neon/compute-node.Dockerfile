@@ -1292,8 +1292,10 @@ RUN cd /ext-src/onnxruntime-src/build/Linux/Release/_deps/re2-src && \
     ls -la /ext-src/onnxruntime-src/build/Linux/Release/_deps/re2-build/libre2.a
 
 WORKDIR /ext-src/pgrag-src
+ENV CARGO_TARGET_DIR=/opt/pgrx-target-0.14
 RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
     --mount=type=cache,target=/home/nonroot/.cargo/git,uid=1000 \
+    --mount=type=cache,target=/opt/pgrx-target-0.14,uid=1000 \
     cd exts/rag && \
     sed -i 's/pgrx = "0.14.1"/pgrx = { version = "0.14.1", features = [ "unsafe-postgres" ] }/g' Cargo.toml && \
     cargo pgrx install --release && \
@@ -1301,6 +1303,7 @@ RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
 
 RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
     --mount=type=cache,target=/home/nonroot/.cargo/git,uid=1000 \
+    --mount=type=cache,target=/opt/pgrx-target-0.14,uid=1000 \
     cd exts/rag_bge_small_en_v15 && \
     sed -i 's/pgrx = "0.14.1"/pgrx = { version = "0.14.1", features = [ "unsafe-postgres" ] }/g' Cargo.toml && \
     ORT_LIB_LOCATION=/ext-src/onnxruntime-src/build/Linux \
@@ -1310,6 +1313,7 @@ RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
 
 RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
     --mount=type=cache,target=/home/nonroot/.cargo/git,uid=1000 \
+    --mount=type=cache,target=/opt/pgrx-target-0.14,uid=1000 \
     cd exts/rag_jina_reranker_v1_tiny_en && \
     sed -i 's/pgrx = "0.14.1"/pgrx = { version = "0.14.1", features = [ "unsafe-postgres" ] }/g' Cargo.toml && \
     ORT_LIB_LOCATION=/ext-src/onnxruntime-src/build/Linux \
@@ -1338,8 +1342,10 @@ RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
 USER root
 WORKDIR /ext-src
 COPY code/pgvectorscale ./pgvectorscale-src
+ENV CARGO_TARGET_DIR=/opt/pgrx-target-0.16
 RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
     --mount=type=cache,target=/home/nonroot/.cargo/git,uid=1000 \
+    --mount=type=cache,target=/opt/pgrx-target-0.16,uid=1000 \
     cd pgvectorscale-src/pgvectorscale && \
     sed -i 's/pgrx = "=0.16.1"/pgrx = { version = "=0.16.1", features = ["unsafe-postgres"] }/g' Cargo.toml && \
     cargo pgrx install --release --no-default-features --features "pg${PG_VERSION#v} neon" && \
@@ -1362,8 +1368,10 @@ COPY code/pg_jsonschema ./pg_jsonschema-src
 FROM rust-extensions-build-pgrx12 AS pg_jsonschema-build
 COPY --from=pg_jsonschema-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_jsonschema-src
+ENV CARGO_TARGET_DIR=/opt/pgrx-target-0.12
 RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
     --mount=type=cache,target=/home/nonroot/.cargo/git,uid=1000 \
+    --mount=type=cache,target=/opt/pgrx-target-0.12,uid=1000 \
     \
     # see commit 252b3685a27a0f4c31a0f91e983c6314838e89e8
     # `unsafe-postgres` feature allows to build pgx extensions
@@ -1398,8 +1406,10 @@ RUN cd pg_graphql-src && \
 FROM rust-extensions-build-pgrx12 AS pg_graphql-build
 COPY --from=pg_graphql-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_graphql-src
+ENV CARGO_TARGET_DIR=/opt/pgrx-target-0.12
 RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
     --mount=type=cache,target=/home/nonroot/.cargo/git,uid=1000 \
+    --mount=type=cache,target=/opt/pgrx-target-0.12,uid=1000 \
     cargo pgrx install --release && \
     # it's needed to enable extension because it uses untrusted C language
     sed -i 's/superuser = false/superuser = true/g' /usr/local/pgsql/share/extension/pg_graphql.control && \
@@ -1428,8 +1438,10 @@ RUN cd pg_tiktoken-src && \
 FROM rust-extensions-build-pgrx12 AS pg_tiktoken-build
 COPY --from=pg_tiktoken-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_tiktoken-src
+ENV CARGO_TARGET_DIR=/opt/pgrx-target-0.12
 RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
     --mount=type=cache,target=/home/nonroot/.cargo/git,uid=1000 \
+    --mount=type=cache,target=/opt/pgrx-target-0.12,uid=1000 \
     cargo pgrx install --release && \
     echo "trusted = true" >> /usr/local/pgsql/share/extension/pg_tiktoken.control
 
@@ -1459,8 +1471,10 @@ RUN case "${PG_VERSION:?}" in \
 FROM rust-extensions-build AS pgx_ulid-build
 COPY --from=pgx_ulid-src /ext-src/ /ext-src/
 WORKDIR /ext-src/
+ENV CARGO_TARGET_DIR=/opt/pgrx-target-0.11
 RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
     --mount=type=cache,target=/home/nonroot/.cargo/git,uid=1000 \
+    --mount=type=cache,target=/opt/pgrx-target-0.11,uid=1000 \
     if [ -d pgx_ulid-src ]; then \
         cd pgx_ulid-src && \
         cargo pgrx install --release && \
@@ -1493,8 +1507,10 @@ FROM rust-extensions-build-pgrx12 AS pgx_ulid-pgrx12-build
 ARG PG_VERSION
 WORKDIR /ext-src
 COPY --from=pgx_ulid-pgrx12-src /ext-src/ /ext-src/
+ENV CARGO_TARGET_DIR=/opt/pgrx-target-0.12
 RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
     --mount=type=cache,target=/home/nonroot/.cargo/git,uid=1000 \
+    --mount=type=cache,target=/opt/pgrx-target-0.12,uid=1000 \
     if [ -d pgx_ulid-src ]; then \
         cd pgx_ulid-src && \
         cargo pgrx install --release && \
@@ -1526,8 +1542,10 @@ RUN cd pg_session_jwt-src && \
 FROM rust-extensions-build-pgrx12 AS pg_session_jwt-build
 COPY --from=pg_session_jwt-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_session_jwt-src
+ENV CARGO_TARGET_DIR=/opt/pgrx-target-0.12
 RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
     --mount=type=cache,target=/home/nonroot/.cargo/git,uid=1000 \
+    --mount=type=cache,target=/opt/pgrx-target-0.12,uid=1000 \
     cargo pgrx install --release
 
 #########################################################################################
