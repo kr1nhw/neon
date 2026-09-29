@@ -1999,8 +1999,22 @@ impl ComputeNode {
 
         let max_concurrent_connections = self.max_service_connections(compute_state, &spec);
 
-        // Merge-apply spec & changes to PostgreSQL state.
-        self.apply_spec_sql(spec.clone(), conf.clone(), max_concurrent_connections)?;
+        // 方案D：检查 spec ddl_hash 是否与 PG 中上次 apply 的 hash 匹配。
+        // 匹配说明 basebackup 快照已包含上次 apply 的全部 DDL，可跳过 apply_spec_sql（省 ~109ms）。
+        // 不匹配或表不存在则走正常 apply_spec_sql 流程。
+        if self.check_and_skip_apply_spec_sql(&spec, &conf)? {
+            info!("spec ddl_hash matches neon.last_applied_spec, skipping apply_spec_sql");
+        } else {
+            // Merge-apply spec & changes to PostgreSQL state.
+            self.apply_spec_sql(spec.clone(), conf.clone(), max_concurrent_connections)?;
+
+            // 方案D：apply 成功后记录 ddl_hash，供下次 claim 比对
+            if let Some(ref ddl_hash) = spec.ddl_hash {
+                if let Err(e) = self.record_applied_spec_hash(&conf, ddl_hash) {
+                    warn!("failed to record ddl_hash in neon.last_applied_spec: {}", e);
+                }
+            }
+        }
 
         if let Some(local_proxy) = &spec.clone().local_proxy_config {
             let mut local_proxy = local_proxy.clone();
@@ -2038,6 +2052,100 @@ impl ComputeNode {
         });
 
         Ok::<(), anyhow::Error>(())
+    }
+
+    /// 方案D：检查 spec ddl_hash 是否与 PG 中 neon.last_applied_spec 表的记录匹配。
+    /// 匹配则返回 true（跳过 apply_spec_sql），不匹配或表不存在则返回 false。
+    /// 任何 PG 错误都 fallback 到 false（执行 apply_spec_sql），保证安全性。
+    fn check_and_skip_apply_spec_sql(
+        &self,
+        spec: &ComputeSpec,
+        conf: &tokio_postgres::Config,
+    ) -> Result<bool> {
+        let ddl_hash = match &spec.ddl_hash {
+            Some(h) => h,
+            None => return Ok(false), // 旧 LakeBase 不传 ddl_hash，走正常流程
+        };
+
+        let rt = tokio::runtime::Handle::current();
+        rt.block_on(async {
+            let (client, connection) = match conf.connect(NoTls).await {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!("ddl_hash check: failed to connect to PG: {}, falling back to apply_spec_sql", e);
+                    return Ok(false);
+                }
+            };
+            tokio::spawn(async move {
+                if let Err(e) = connection.await {
+                    eprintln!("ddl_hash check: connection error: {e}");
+                }
+            });
+
+            // Check if neon.last_applied_spec table exists and has matching hash
+            let result = client
+                .simple_query(&format!(
+                    "SELECT 1 FROM neon.last_applied_spec WHERE spec_hash = '{}'",
+                    ddl_hash.replace('\'', "''")
+                ))
+                .await;
+
+            match result {
+                Ok(msgs) => {
+                    // If any Row messages were returned, the hash matches
+                    let found = msgs
+                        .iter()
+                        .any(|m| matches!(m, postgres::SimpleQueryMessage::Row(_)));
+                    Ok(found)
+                }
+                Err(e) => {
+                    // 表不存在或其他错误 → 执行 apply_spec_sql（安全 fallback）
+                    debug!("ddl_hash check: query failed: {}, falling back to apply_spec_sql", e);
+                    Ok(false)
+                }
+            }
+        })
+    }
+
+    /// 方案D：apply_spec_sql 成功后，记录 ddl_hash 到 neon.last_applied_spec 表。
+    /// 表不存在时自动创建。失败仅告警，不影响启动流程。
+    fn record_applied_spec_hash(
+        &self,
+        conf: &tokio_postgres::Config,
+        ddl_hash: &str,
+    ) -> Result<()> {
+        let rt = tokio::runtime::Handle::current();
+        rt.block_on(async {
+            let (client, connection) = conf.connect(NoTls).await?;
+            tokio::spawn(async move {
+                if let Err(e) = connection.await {
+                    eprintln!("record ddl_hash: connection error: {e}");
+                }
+            });
+
+            // Create table if not exists (idempotent)
+            client
+                .simple_query(
+                    "CREATE TABLE IF NOT EXISTS neon.last_applied_spec (\
+                     spec_hash TEXT PRIMARY KEY,\
+                     applied_at TIMESTAMPTZ DEFAULT now()\
+                     )",
+                )
+                .await
+                .context("failed to create neon.last_applied_spec table")?;
+
+            // Insert hash (ON CONFLICT handles re-apply with same hash)
+            client
+                .simple_query(&format!(
+                    "INSERT INTO neon.last_applied_spec (spec_hash) VALUES ('{}')\
+                     ON CONFLICT (spec_hash) DO UPDATE SET applied_at = now()",
+                    ddl_hash.replace('\'', "''")
+                ))
+                .await
+                .context("failed to insert ddl_hash into neon.last_applied_spec")?;
+
+            Ok(())
+        })
     }
 
     // Signal to the configurator to refresh the configuration by pulling a new spec from the HCC.
