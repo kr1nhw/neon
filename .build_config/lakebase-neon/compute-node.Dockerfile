@@ -148,7 +148,7 @@ RUN --mount=type=cache,target=/var/cache/yum \
     cmake git autoconf automake libtool gcc gcc-c++ make bison flex readline-devel \
     zlib-devel libxml2-devel libcurl-devel libuuid-devel wget ca-certificates pkgconfig openssl-devel \
     libicu-devel libxslt-devel lz4-devel libzstd-devel zstd curl unzip python3-pip patch diffutils clang-devel \
-    && yum clean all && rm -rf /var/cache/yum \
+    && true \
     # HCE ships pip 21.3.1 (new enough for PEP517/manylinux); no upgrade needed.
     # Upgrading the rpm-installed pip fails: "Cannot uninstall pip, RECORD file not found".
     && python3 -m pip install --index-url https://mirrors.tools.huawei.com/pypi/simple/ --trusted-host mirrors.tools.huawei.com ninja \
@@ -300,7 +300,7 @@ RUN --mount=type=cache,target=/var/cache/yum \
     yum makecache --enablerepo=oe-everything --enablerepo=oe-epol && \
     yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol \
     geos geos-devel proj proj-devel json-c json-c-devel boost-devel protobuf-c-devel protobuf-c-compiler libxslt \
-    && yum clean all && rm -rf /var/cache/yum
+    && true
 
 FROM postgis-build-deps AS postgis-build
 COPY --from=postgis-src /ext-src/ /ext-src/
@@ -418,7 +418,7 @@ WORKDIR /ext-src/plv8-src
 RUN --mount=type=cache,target=/var/cache/yum \
     yum makecache && \
     yum install -y --allowerasing --nobest python3-devel ncurses-devel binutils clang \
-    && yum clean all && rm -rf /var/cache/yum
+    && true
 COPY --from=plv8-src /ext-src/ /ext-src/
 RUN make DOCKER=1 -j $(getconf _NPROCESSORS_ONLN) v8
 
@@ -930,7 +930,7 @@ FROM pg-build AS rdkit-build
 RUN --mount=type=cache,target=/var/cache/yum \
     yum makecache --enablerepo=oe-everything --enablerepo=oe-epol && \
     yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol boost-devel eigen3-devel \
-    && yum clean all && rm -rf /var/cache/yum
+    && true
 
 COPY --from=rdkit-src /ext-src/ /ext-src/
 COPY 3rd/Catch2-3.4.0.tar.gz /ext-src/
@@ -1254,7 +1254,7 @@ WORKDIR /ext-src/onnxruntime-src
 RUN --mount=type=cache,target=/var/cache/yum \
     yum makecache && \
     yum install -y --allowerasing --nobest python3 python3-pip python3-libs && \
-    yum clean all && rm -rf /var/cache/yum && \
+    true && \
     python3 -m venv venv && \
     . venv/bin/activate && \
     python3 -m pip install --index-url https://mirrors.tools.huawei.com/pypi/simple/ --trusted-host mirrors.tools.huawei.com cmake==3.30.5
@@ -1948,7 +1948,7 @@ RUN --mount=type=cache,target=/var/cache/yum \
         pkgconfig \
         libcurl-devel \
         openssl-devel \
-    && yum clean all && rm -rf /var/cache/yum
+    && true
 
 # Use `dist_man_MANS=` to skip manpage generation (which requires python3/pandoc)
 ENV PGBOUNCER_TAG=pgbouncer_1_24_1
@@ -2040,7 +2040,7 @@ ARG DEBIAN_VERSION=bookworm
 RUN --mount=type=cache,target=/var/cache/yum \
     yum makecache --enablerepo=oe-everything --enablerepo=oe-epol \
     && yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol proj-devel time \
-    && yum clean all && rm -rf /var/cache/yum
+    && true
 
 COPY docker-compose/ext-src/ /ext-src/
 
@@ -2096,7 +2096,7 @@ RUN --mount=type=cache,target=/var/cache/yum \
     yum makecache --enablerepo=oe-everything --enablerepo=oe-epol \
     && yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol jq \
     && (yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol parallel || echo "WARN: parallel not packaged; run-tests may run serially") \
-    && yum clean all && rm -f /ext-src/*.tar.gz /ext-src/*.patch /var/cache/yum
+    && rm -f /ext-src/*.tar.gz /ext-src/*.patch
 ENV PATH=/usr/local/pgsql/bin:$PATH
 ENV PGHOST=compute1
 ENV PGPORT=55433
@@ -2153,9 +2153,8 @@ RUN --mount=type=cache,target=/var/cache/yum \
         screen \
         tcpdump \
         libicu proj \
-    && yum clean all \
     && rm -f /etc/yum.repos.d/hce.repo \
-    && rm -rf /var/cache/yum /tmp/* /var/tmp/* \
+    && rm -rf /tmp/* /var/tmp/* \
     && (localedef -i en_US -c -f UTF-8 en_US.UTF-8 || true)
 
 # Add user postgres
