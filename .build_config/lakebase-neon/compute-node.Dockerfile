@@ -2096,6 +2096,7 @@ RUN yum makecache --enablerepo=oe-everything --enablerepo=oe-epol && \
 
 # Add user postgres
 RUN mkdir -p /var/db && useradd -m -d /var/db/postgres postgres && \
+    printf 'minlen=0\nminclass=0\nretry=1\ndictcheck=0\nenforce=0\n' > /etc/security/pwquality.conf && \
     echo "postgres:test_console_pass" | chpasswd && \
     mkdir /var/db/postgres/compute && mkdir /var/db/postgres/specs && \
     mkdir /var/db/postgres/pgbouncer && \
