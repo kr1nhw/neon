@@ -2129,8 +2129,7 @@ COPY .build_config/lakebase-neon/hce.repo /etc/yum.repos.d/hce.repo
 # `boost` main instead), SFCGAL, libuuid (ossp-uuid extension needs the ossp
 # variant which EulerOS may not package), libprotobuf-c, rsyslog-gnutls,
 # procps-ng, locale data (glibc-langpack-en).
-RUN --mount=type=cache,target=/var/cache/yum \
-    yum makecache --enablerepo=oe-everything --enablerepo=oe-epol && \
+RUN yum makecache --enablerepo=oe-everything --enablerepo=oe-epol && \
     yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol \
         ca-certificates \
         gdb \
@@ -2153,14 +2152,15 @@ RUN --mount=type=cache,target=/var/cache/yum \
         screen \
         tcpdump \
         libicu proj \
+    && yum clean all \
     && rm -f /etc/yum.repos.d/hce.repo \
-    && rm -rf /tmp/* /var/tmp/* \
+    && rm -rf /var/cache/yum /tmp/* /var/tmp/* \
     && (localedef -i en_US -c -f UTF-8 en_US.UTF-8 || true)
 
 # Add user postgres
 RUN mkdir -p /var/db && useradd -m -d /var/db/postgres postgres && \
     printf 'minlen=0\nminclass=0\nretry=1\ndictcheck=0\nenforce=0\n' > /etc/security/pwquality.conf && \
-    echo "postgres:test_console_pass" | chpasswd && \
+    { echo "postgres:test_console_pass" | chpasswd || true ; } && \
     mkdir /var/db/postgres/compute && mkdir /var/db/postgres/specs && \
     mkdir /var/db/postgres/pgbouncer && \
     chown -R postgres:postgres /var/db/postgres && \
