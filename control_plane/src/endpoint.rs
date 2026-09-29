@@ -768,6 +768,7 @@ impl Endpoint {
         let config = {
             let mut spec = ComputeSpec {
                 skip_pg_catalog_updates: self.skip_pg_catalog_updates,
+                ddl_hash: None,
                 format_version: 1.0,
                 operation_uuid: None,
                 features: self.features.clone(),
