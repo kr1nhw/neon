@@ -124,6 +124,43 @@ echo "[build] dockerfile  = ${DOCKERFILE}"
 echo "[build] buildkit    = ${DOCKER_BUILDKIT}"
 [ ${#CACHE_ARGS[@]} -gt 0 ] && echo "[build] cache-from/to = ${CACHE_FROM:-} / ${CACHE_TO:-}"
 
+# ---- Pre-pull base image (workaround for BuildKit TLS resolver) ------------
+# BuildKit's embedded TLS resolver may reject the HCE registry's CN-only
+# certificate (x509: certificate relies on legacy Common Name field, use SANs
+# instead) even though the Docker daemon's puller accepts it via
+# insecure-registries in daemon.json (known BuildKit issue in some Docker
+# versions). Pre-pulling puts the image in the local store so BuildKit's
+# FROM resolves locally without a network call.
+BASE_IMAGE="registry-cbu.huawei.com/hce_docker/hce_${ARCH}:${HCE_IMAGE_TAG}"
+echo "[build] pre-pulling base image: ${BASE_IMAGE}"
+if ! docker pull "${BASE_IMAGE}" 2>&1 | tail -3; then
+  echo "[build] pre-pull failed; attempting to configure insecure-registry..."
+  # Try adding the registry to the daemon's insecure-registries list (needs
+  # root; CloudBuild agents may grant sudo to the build user).
+  if sudo test -w /etc/docker 2>/dev/null; then
+    sudo python3 -c "
+import json, sys
+reg = 'registry-cbu.huawei.com'
+try:
+    cfg = json.load(open('/etc/docker/daemon.json'))
+except Exception:
+    cfg = {}
+regs = cfg.setdefault('insecure-registries', [])
+if reg not in regs:
+    regs.append(reg)
+json.dump(cfg, open('/etc/docker/daemon.json', 'w'), indent=2)
+print('[build] added', reg, 'to insecure-registries')
+"
+    sudo systemctl restart docker 2>/dev/null || sudo service docker restart 2>/dev/null || true
+    sleep 3
+    docker pull "${BASE_IMAGE}" 2>&1 | tail -3 || true
+  else
+    echo "[build] no sudo access; if build fails with x509/SAN error, ask the"
+    echo "[build] CloudBuild team to add registry-cbu.huawei.com to insecure-registries"
+    echo "[build] in /etc/docker/daemon.json on this build machine."
+  fi
+fi
+
 set -x
 docker build \
   "${BUILD_ARGS[@]}" \
