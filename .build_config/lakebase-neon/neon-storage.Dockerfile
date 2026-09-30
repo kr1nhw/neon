@@ -121,9 +121,9 @@ ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 # 3. Build cargo dependencies. Note that this step doesn't depend on anything else than
 # `recipe.json`, so the layer can be reused as long as none of the dependencies change.
 COPY --from=plan     /home/nonroot/recipe.json                              recipe.json
-RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
-    --mount=type=cache,target=/home/nonroot/.cargo/git,uid=1000 \
-    --mount=type=cache,target=/home/nonroot/target,uid=1000 \
+RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,mode=0777 \
+    --mount=type=cache,target=/home/nonroot/.cargo/git,mode=0777 \
+    --mount=type=cache,target=/home/nonroot/target,mode=0777 \
     RUSTFLAGS="-Clinker=clang -Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,--no-rosegment -Cforce-frame-pointers=yes ${ADDITIONAL_RUSTFLAGS}" cargo chef cook --release --recipe-path recipe.json
 
 # Perform the main build. We reuse the Postgres build artifacts from the intermediate 'pg-build'
@@ -137,9 +137,9 @@ RUN mkdir -p /home/nonroot/.cargo && \
     echo -e "[source.crates-io]\nreplace-with = 'mirror'\n\n[source.mirror]\nregistry = \"sparse+http://mirrors.tools.huawei.com/cargo/\"\n\n[net]\ngit-fetch-with-cli = true\n\n[http]\nssl-check = false" > /home/nonroot/.cargo/config.toml
 
 
-RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,uid=1000 \
-    --mount=type=cache,target=/home/nonroot/.cargo/git,uid=1000 \
-    --mount=type=cache,target=/home/nonroot/target,uid=1000 \
+RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,mode=0777 \
+    --mount=type=cache,target=/home/nonroot/.cargo/git,mode=0777 \
+    --mount=type=cache,target=/home/nonroot/target,mode=0777 \
     RUSTFLAGS="-Clinker=clang -Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,--no-rosegment -Cforce-frame-pointers=yes ${ADDITIONAL_RUSTFLAGS}" cargo auditable build \
       --features $CARGO_FEATURES \
       --bin pg_sni_router  \
