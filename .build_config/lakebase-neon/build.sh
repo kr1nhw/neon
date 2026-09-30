@@ -107,6 +107,18 @@ esac
 # ---- BuildKit (cache mounts, parallel multi-stage, TARGETARCH auto-inject) --
 export DOCKER_BUILDKIT="${DOCKER_BUILDKIT:-1}"
 
+# Clean residual Docker state from previous failed builds (disk full → unexpected EOF)
+docker system prune -f 2>/dev/null || true
+
+# Create a BuildKit builder with limited parallelism to avoid daemon OOM
+# when processing 100+ stages + 3.28GB context simultaneously.
+BUILDKIT_BUILDER="neon-limited"
+docker buildx ls 2>/dev/null | grep -q "${BUILDKIT_BUILDER}" || \
+  docker buildx create --name "${BUILDKIT_BUILDER}" \
+    --driver docker-container \
+    --buildkitd-flags '--oci-worker-max-parallelism 4' 2>/dev/null || true
+docker buildx use "${BUILDKIT_BUILDER}" 2>/dev/null || true
+
 # ---- optional registry-backed build cache ---------------------------------
 CACHE_ARGS=()
 [ -n "${CACHE_FROM:-}" ] && CACHE_ARGS+=(--cache-from "type=registry,ref=${CACHE_FROM}")
@@ -162,11 +174,12 @@ print('[build] added', reg, 'to insecure-registries')
 fi
 
 set -x
-docker build \
+docker buildx build \
   "${BUILD_ARGS[@]}" \
   "${EXTRA_ARGS[@]}" \
   "${CACHE_ARGS[@]}" \
   --progress=plain \
+  --load \
   -f "${DOCKERFILE}" \
   -t "${TARGET_IMAGE}" \
   "${WORKSPACE}"
