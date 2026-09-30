@@ -1903,10 +1903,7 @@ COPY --chown=nonroot . .
 COPY --chown=nonroot /code /opt/neon-git-deps/
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 
-RUN --mount=type=cache,target=/home/nonroot/.cargo/registry,mode=0777 \
-    --mount=type=cache,target=/home/nonroot/.cargo/git,mode=0777 \
-    --mount=type=cache,target=/home/nonroot/target,mode=0777 \
-    mkdir -p /home/nonroot/.cargo && \
+RUN mkdir -p /home/nonroot/.cargo && \
     echo -e "[source.crates-io]\nreplace-with = 'mirror'\n\n[source.mirror]\nregistry = \"sparse+http://mirrors.tools.huawei.com/cargo/\"\n\n[net]\ngit-fetch-with-cli = true\n\n[http]\nssl-check = false" > /home/nonroot/.cargo/config.toml && \
     git config --global url."file:///opt/neon-git-deps/rust-postgres".insteadOf "https://github.com/neondatabase/rust-postgres.git" && \
     git config --global url."file:///opt/neon-git-deps/azure-sdk-for-rust".insteadOf "https://github.com/neondatabase/azure-sdk-for-rust.git" && \
