@@ -438,14 +438,14 @@ steps:
                 - hwcloud_artifact:
                     version: '1.0'
                     image:
-                      - registry-cbu.huawei.com/lakebase/neondatabase/compute-node-${PG_VERSION}:${VERSION}.${BUILD_ARCH}
+                      - registry-cbu.huawei.com/lakebase/neondatabase/compute-node-v17:${VERSION}
           - when:
               condition: empty(build_type) or (build_type != 'release' and build_type != 'RELEASE')
               steps:
                 - hwcloud_artifact:
                     version: '1.0'
                     image:
-                      - registry-cbu.huawei.com/lakebase/neondatabase/compute-node-${PG_VERSION}:${VERSION}.${CID_BUILD_TIME}.${BUILD_ARCH}
+                      - registry-cbu.huawei.com/lakebase/neondatabase/compute-node-v17:${VERSION}.${CID_BUILD_TIME}
     - when:
         condition: IMAGE_TYPE == 'storage'
         steps:
@@ -455,14 +455,14 @@ steps:
                 - hwcloud_artifact:
                     version: '1.0'
                     image:
-                      - registry-cbu.huawei.com/lakebase/neondatabase/neon:${VERSION}.${BUILD_ARCH}
+                      - registry-cbu.huawei.com/lakebase/neondatabase/neon:${VERSION}
           - when:
               condition: empty(build_type) or (build_type != 'release' and build_type != 'RELEASE')
               steps:
                 - hwcloud_artifact:
                     version: '1.0'
                     image:
-                      - registry-cbu.huawei.com/lakebase/neondatabase/neon:${VERSION}.${CID_BUILD_TIME}.${BUILD_ARCH}
+                      - registry-cbu.huawei.com/lakebase/neondatabase/neon:${VERSION}.${CID_BUILD_TIME}
     - when:
         condition: IMAGE_TYPE == 'build_tool'
         steps:
@@ -472,11 +472,11 @@ steps:
                 - hwcloud_artifact:
                     version: '1.0'
                     image:
-                      - registry-cbu.huawei.com/lakebase/neondatabase/build-tools:${VERSION}.${BUILD_ARCH}
+                      - registry-cbu.huawei.com/lakebase/neondatabase/build-tools:${VERSION}
           - when:
               condition: empty(build_type) or (build_type != 'release' and build_type != 'RELEASE')
               steps:
                 - hwcloud_artifact:
                     version: '1.0'
                     image:
-                      - registry-cbu.huawei.com/lakebase/neondatabase/build-tools:${VERSION}.${CID_BUILD_TIME}.${BUILD_ARCH}
+                      - registry-cbu.huawei.com/lakebase/neondatabase/build-tools:${VERSION}.${CID_BUILD_TIME}

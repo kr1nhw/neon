@@ -57,11 +57,11 @@ echo "[build] arch=${ARCH} (goarch=${GOARCH})"
 PG_VERSION="${PG_VERSION:-v17}"
 HCE_IMAGE_TAG="${HCE_IMAGE_TAG:-2.0.2607.1}"
 
-# ---- image tag: release => version+arch; otherwise version+timestamp+arch ---
+# ---- image tag: release => version; otherwise version+timestamp -------------
 if [ "${build_type:-}" = "release" ]; then
-  IMAGE_TAG="${VERSION}.${ARCH}"
+  IMAGE_TAG="${VERSION}"
 else
-  IMAGE_TAG="${VERSION}.${CID_BUILD_TIME}.${ARCH}"
+  IMAGE_TAG="${VERSION}.${CID_BUILD_TIME}"
 fi
 
 IMAGE_TYPE="${IMAGE_TYPE:-compute}"
