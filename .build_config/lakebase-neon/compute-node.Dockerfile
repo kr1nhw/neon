@@ -1081,6 +1081,8 @@ RUN make -j ${BUILD_JOBS} && \
 #
 #########################################################################################
 FROM build-deps AS build-deps-with-cargo
+ARG CARGO_JOBS=2
+ENV CARGO_BUILD_JOBS=${CARGO_JOBS}
 
 ENV HOME=/home/nonroot
 ENV PATH="/home/nonroot/.cargo/bin:$PATH"
@@ -1111,9 +1113,11 @@ RUN mkdir -p /home/nonroot/.cargo && \
 #########################################################################################
 FROM pg-build AS pg-build-with-cargo
 ARG PG_VERSION
+ARG CARGO_JOBS=2
 
 ENV HOME=/home/nonroot
 ENV PATH="/home/nonroot/.cargo/bin:$PATH"
+ENV CARGO_BUILD_JOBS=${CARGO_JOBS}
 # Set rustup mirrors for offline CI (env vars don't propagate via COPY --from)
 ENV RUSTUP_UPDATE_ROOT=http://rust.inhuawei.com/rustup-static/rustup
 ENV RUSTUP_DIST_SERVER=http://rust.inhuawei.com/rustup-static
@@ -1173,9 +1177,8 @@ FROM pg-build-with-cargo AS rust-extensions-build-pgrx14
 ARG PG_VERSION
 
 RUN \
-    echo "=== DIAG pgrx14: CARGO_BUILD_JOBS='${CARGO_BUILD_JOBS}' ===" && \
-    echo "=== DIAG pgrx14: rustc $(rustc --version 2>&1) ===" && \
-    RUST_BACKTRACE=full cargo install --locked --version 0.14.1 cargo-pgrx && \
+    echo "[pgrx14] CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}" && \
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" RUST_BACKTRACE=full cargo install --locked --version 0.14.1 cargo-pgrx && \
     /bin/bash -c 'cargo pgrx init --pg${PG_VERSION:1}=/usr/local/pgsql/bin/pg_config'
 
 USER root
@@ -1883,7 +1886,9 @@ FROM extensions-${EXTENSIONS} AS neon-pg-ext-build
 #########################################################################################
 FROM build-deps-with-cargo AS compute-tools
 ARG BUILD_TAG
+ARG CARGO_JOBS=2
 ENV BUILD_TAG=$BUILD_TAG
+ENV CARGO_BUILD_JOBS=${CARGO_JOBS}
 
 USER nonroot
 # Copy entire project to get Cargo.* files with proper dependencies for the whole project
@@ -1898,11 +1903,8 @@ RUN mkdir -p /home/nonroot/.cargo && \
     git config --global url."file:///opt/neon-git-deps/azure-sdk-for-rust".insteadOf "https://github.com/neondatabase/azure-sdk-for-rust.git" && \
     git config --global url."file:///opt/neon-git-deps/tokio-epoll-uring".insteadOf "https://github.com/neondatabase/tokio-epoll-uring.git" && \
     git config --global url."file:///opt/neon-git-deps/framed-websockets".insteadOf "https://github.com/neondatabase/framed-websockets" && \
-    echo "=== DIAG: CARGO_BUILD_JOBS='${CARGO_BUILD_JOBS}' ===" && \
-    echo "=== DIAG: rustc $(rustc --version 2>&1) ===" && \
-    echo "=== DIAG: cargo $(cargo --version 2>&1) ===" && \
-    echo "=== DIAG: starting cargo build ===" && \
-    RUST_BACKTRACE=full cargo build --profile release-line-debug-size-lto --bin compute_ctl --bin fast_import --bin local_proxy && \
+    echo "[compute-tools] CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}" && \
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" RUST_BACKTRACE=full cargo build --profile release-line-debug-size-lto --bin compute_ctl --bin fast_import --bin local_proxy && \
     mkdir target-bin && \
     cp target/release-line-debug-size-lto/compute_ctl \
        target/release-line-debug-size-lto/fast_import \
