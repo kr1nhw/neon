@@ -128,14 +128,18 @@ echo "[build] BUILD_JOBS = ${BUILD_JOBS} (C/C++), CARGO_JOBS = ${CARGO_JOBS} (Ru
 docker system prune -f 2>/dev/null || true
 
 # ---- optional registry-backed build cache ---------------------------------
-# Auto-configure cache refs if not explicitly set. This lets subsequent builds
-# (even on different machines) reuse layers from prior builds via registry cache.
-# Each IMAGE_TYPE gets its own cache namespace to avoid cross-contamination.
-CACHE_FROM="${CACHE_FROM:-${REGISTRY}/buildcache-${IMAGE_TYPE}:latest}"
-CACHE_TO="${CACHE_TO:-${REGISTRY}/buildcache-${IMAGE_TYPE}:latest}"
+# docker build (not buildx) does NOT support --cache-to. Use inline cache instead:
+#   --build-arg BUILDKIT_INLINE_CACHE=1  → embeds cache metadata in the image
+#   --cache-from <image>                  → imports cache from a previously built image
+# A stable-tagged cache image (buildcache-${IMAGE_TYPE}:latest) is pushed after
+# build; next build pulls it and uses --cache-from to reuse layers.
+CACHE_IMAGE="${REGISTRY}/buildcache-${IMAGE_TYPE}:latest"
+[ -n "${CACHE_FROM:-}" ] && CACHE_IMAGE="${CACHE_FROM}"
 CACHE_ARGS=()
-CACHE_ARGS+=(--cache-from "type=registry,ref=${CACHE_FROM}")
-CACHE_ARGS+=(--cache-to   "type=registry,ref=${CACHE_TO},mode=max")
+# Pull previous cache image (ignore failure on first build)
+docker pull "${CACHE_IMAGE}" 2>/dev/null && \
+  CACHE_ARGS+=(--cache-from "${CACHE_IMAGE}") || \
+  echo "[build] no cache image yet (first build); full rebuild"
 
 # ---- optional extra build-args (space-separated "KEY=VAL KEY=VAL") --------
 EXTRA_ARGS=()
@@ -147,7 +151,8 @@ echo "[build] IMAGE_TYPE  = ${IMAGE_TYPE}"
 echo "[build] target image= ${TARGET_IMAGE}"
 echo "[build] dockerfile  = ${DOCKERFILE}"
 echo "[build] buildkit    = ${DOCKER_BUILDKIT}"
-[ ${#CACHE_ARGS[@]} -gt 0 ] && echo "[build] cache-from/to = ${CACHE_FROM:-} / ${CACHE_TO:-}"
+[ ${#CACHE_ARGS[@]} -gt 0 ] && echo "[build] cache-from  = ${CACHE_IMAGE}" || echo "[build] cache        = none (first build)"
+echo "[build] cache-image = ${CACHE_IMAGE}"
 
 # ---- Pre-pull base image (workaround for BuildKit TLS resolver) ------------
 # BuildKit's embedded TLS resolver may reject the HCE registry's CN-only
@@ -187,11 +192,20 @@ print('[build] added', reg, 'to insecure-registries')
 fi
 
 set -x
+# BUILDKIT_INLINE_CACHE=1 embeds cache metadata in the image so the next build
+# can import it via --cache-from. The cache image (stable tag) is pushed after
+# build to make it available across machines.
 docker build \
+  --build-arg "BUILDKIT_INLINE_CACHE=1" \
   "${BUILD_ARGS[@]}" \
   "${EXTRA_ARGS[@]}" \
   "${CACHE_ARGS[@]}" \
   --progress=plain \
   -f "${DOCKERFILE}" \
   -t "${TARGET_IMAGE}" \
+  -t "${CACHE_IMAGE}" \
   "${WORKSPACE}"
+
+# Push cache image so next build (even on a different machine) can reuse layers.
+# Uses the same image content as TARGET_IMAGE but with a stable tag.
+docker push "${CACHE_IMAGE}" 2>&1 | tail -5 || echo "[build] WARNING: failed to push cache image ${CACHE_IMAGE}"
