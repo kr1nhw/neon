@@ -131,8 +131,11 @@ docker system prune -f 2>/dev/null || true
 # docker build (not buildx) does NOT support --cache-to. Use inline cache instead:
 #   --build-arg BUILDKIT_INLINE_CACHE=1  → embeds cache metadata in the image
 #   --cache-from <image>                  → imports cache from a previously built image
-# A stable-tagged cache image (buildcache-${IMAGE_TYPE}:latest) is pushed after
-# build; next build pulls it and uses --cache-from to reuse layers.
+# A stable-tagged cache image (buildcache-${IMAGE_TYPE}:latest) is tagged locally
+# during build. On same-machine rebuilds, docker pull finds the local image (or the
+# registry copy if pushed externally) and --cache-from reuses layers.
+# NOTE: we do NOT push the cache image from build.sh — it interferes with
+# CloudBuild's hwcloud_artifact metadata collection (metadataStatus: NO-RESULT).
 CACHE_IMAGE="${REGISTRY}/buildcache-${IMAGE_TYPE}:latest"
 [ -n "${CACHE_FROM:-}" ] && CACHE_IMAGE="${CACHE_FROM}"
 CACHE_ARGS=()
@@ -193,8 +196,12 @@ fi
 
 set -x
 # BUILDKIT_INLINE_CACHE=1 embeds cache metadata in the image so the next build
-# can import it via --cache-from. The cache image (stable tag) is pushed after
-# build to make it available across machines.
+# can import it via --cache-from. The cache image (stable tag) is also tagged
+# locally for same-machine rebuilds.
+# NOTE: do NOT docker push the cache image here — pushing an extra ~1.5GB image
+# after build interferes with CloudBuild's hwcloud_artifact metadata collection
+# (metadataStatus: NO-RESULT). Cross-machine cache reuse is handled by pulling
+# the cache image from registry at the start of the next build.
 docker build \
   --build-arg "BUILDKIT_INLINE_CACHE=1" \
   "${BUILD_ARGS[@]}" \
@@ -205,7 +212,3 @@ docker build \
   -t "${TARGET_IMAGE}" \
   -t "${CACHE_IMAGE}" \
   "${WORKSPACE}"
-
-# Push cache image so next build (even on a different machine) can reuse layers.
-# Uses the same image content as TARGET_IMAGE but with a stable tag.
-docker push "${CACHE_IMAGE}" 2>&1 | tail -5 || echo "[build] WARNING: failed to push cache image ${CACHE_IMAGE}"
