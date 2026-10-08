@@ -128,8 +128,8 @@ ARG DEBIAN_VERSION=bookworm
 #   Rust:  CARGO_JOBS  → cargo uses CARGO_BUILD_JOBS env (no -j flag needed)
 ARG BUILD_JOBS=2
 ARG CARGO_JOBS=2
-ENV BUILD_JOBS=${BUILD_JOBS}
-ENV CARGO_BUILD_JOBS=${CARGO_JOBS}
+ENV BUILD_JOBS=${BUILD_JOBS:-2}
+ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-2}
 
 # Internal HCE yum repo (see .build_config/lakebase-neon/hce.repo). sslverify=0
 # skips the https cert check for repo.huaweicloud.com. KEPT here (not removed)
@@ -192,6 +192,10 @@ RUN --mount=type=cache,target=/var/cache/yum \
 #########################################################################################
 FROM build-deps AS pg-build
 ARG PG_VERSION
+ARG BUILD_JOBS=2
+ARG CARGO_JOBS=2
+ENV BUILD_JOBS=${BUILD_JOBS:-2}
+ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-2}
 COPY vendor/postgres-${PG_VERSION:?} postgres
 COPY compute/patches/postgres_fdw.patch .
 COPY compute/patches/pg_stat_statements_pg14-16.patch .
@@ -956,6 +960,7 @@ RUN tar xzf /ext-src/Catch2-3.4.0.tar.gz -C /ext-src && \
     rm -f /ext-src/rdkit-src/External/CoordGen/*.tar.gz && \
     rm -f /ext-src/rdkit-src/External/AvalonTools/*.tar.gz && \
     rm -f /ext-src/rdkit-src/External/INCHI-API/*.zip && \
+    echo "[rdkit] BUILD_JOBS=${BUILD_JOBS:-2}" && \
     # openEuler boost-devel lacks BoostConfig.cmake; drop CONFIG mode so cmake
     # uses FindBoost.cmake (module) to find boost headers+libs.
     sed -i '/find_package(Boost/s/ CONFIG)/)/' CMakeLists.txt && \
@@ -1082,7 +1087,7 @@ RUN make -j ${BUILD_JOBS} && \
 #########################################################################################
 FROM build-deps AS build-deps-with-cargo
 ARG CARGO_JOBS=2
-ENV CARGO_BUILD_JOBS=${CARGO_JOBS}
+ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-2}
 
 ENV HOME=/home/nonroot
 ENV PATH="/home/nonroot/.cargo/bin:$PATH"
@@ -1117,7 +1122,7 @@ ARG CARGO_JOBS=2
 
 ENV HOME=/home/nonroot
 ENV PATH="/home/nonroot/.cargo/bin:$PATH"
-ENV CARGO_BUILD_JOBS=${CARGO_JOBS}
+ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-2}
 # Set rustup mirrors for offline CI (env vars don't propagate via COPY --from)
 ENV RUSTUP_UPDATE_ROOT=http://rust.inhuawei.com/rustup-static/rustup
 ENV RUSTUP_DIST_SERVER=http://rust.inhuawei.com/rustup-static
@@ -1656,8 +1661,9 @@ RUN wget --no-check-certificate https://cmc.cloudartifact.szv.dragon.tools.huawe
 FROM rust-extensions-build AS pg_mooncake-build
 COPY --from=pg_mooncake-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_mooncake-src
-RUN make release -j ${BUILD_JOBS} && \
-    make install -j ${BUILD_JOBS} && \
+RUN echo "[pg_mooncake] BUILD_JOBS=${BUILD_JOBS:-2} CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}" && \
+    make release -j ${BUILD_JOBS:-2} && \
+    make install -j ${BUILD_JOBS:-2} && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/pg_mooncake.control
 
 #########################################################################################
@@ -1888,7 +1894,7 @@ FROM build-deps-with-cargo AS compute-tools
 ARG BUILD_TAG
 ARG CARGO_JOBS=2
 ENV BUILD_TAG=$BUILD_TAG
-ENV CARGO_BUILD_JOBS=${CARGO_JOBS}
+ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-2}
 
 USER nonroot
 # Copy entire project to get Cargo.* files with proper dependencies for the whole project
@@ -1921,8 +1927,8 @@ FROM registry-cbu.huawei.com/hce_docker/hce_${HCE_ARCH}:${HCE_IMAGE_TAG} AS pgbo
 
 ARG BUILD_JOBS=2
 ARG CARGO_JOBS=2
-ENV BUILD_JOBS=${BUILD_JOBS}
-ENV CARGO_BUILD_JOBS=${CARGO_JOBS}
+ENV BUILD_JOBS=${BUILD_JOBS:-2}
+ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-2}
 
 ENV RUSTUP_UPDATE_ROOT=http://rust.inhuawei.com/rustup-static/rustup
 ENV RUSTUP_DIST_SERVER=http://rust.inhuawei.com/rustup-static
