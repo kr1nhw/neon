@@ -1140,7 +1140,7 @@ RUN \
         'v17') \
             echo 'v17 is not supported yet by pgrx. Quit' && exit 0;; \
     esac && \
-    cargo install --locked --version 0.11.3 cargo-pgrx && \
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo install --locked --version 0.11.3 cargo-pgrx && \
     /bin/bash -c 'cargo pgrx init --pg${PG_VERSION:1}=/usr/local/pgsql/bin/pg_config'
 
 USER root
@@ -1159,7 +1159,7 @@ FROM pg-build-with-cargo AS rust-extensions-build-pgrx12
 ARG PG_VERSION
 
 RUN \
-    cargo install --locked --version 0.12.9 cargo-pgrx && \
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo install --locked --version 0.12.9 cargo-pgrx && \
     /bin/bash -c 'cargo pgrx init --pg${PG_VERSION:1}=/usr/local/pgsql/bin/pg_config'
 
 USER root
@@ -1309,7 +1309,7 @@ ENV CARGO_TARGET_DIR=/opt/pgrx-target-0.14
 RUN \
     cd exts/rag && \
     sed -i 's/pgrx = "0.14.1"/pgrx = { version = "0.14.1", features = [ "unsafe-postgres" ] }/g' Cargo.toml && \
-    cargo pgrx install --release && \
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo pgrx install --release && \
     echo "trusted = true" >> /usr/local/pgsql/share/extension/rag.control
 
 RUN \
@@ -1317,7 +1317,7 @@ RUN \
     sed -i 's/pgrx = "0.14.1"/pgrx = { version = "0.14.1", features = [ "unsafe-postgres" ] }/g' Cargo.toml && \
     ORT_LIB_LOCATION=/ext-src/onnxruntime-src/build/Linux \
         REMOTE_ONNX_URL=http://pg-ext-s3-gateway.pg-ext-s3-gateway.svc.cluster.local/pgrag-data/bge_small_en_v15.onnx \
-        cargo pgrx install --release --features remote_onnx && \
+        CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo pgrx install --release --features remote_onnx && \
     echo "trusted = true" >> /usr/local/pgsql/share/extension/rag_bge_small_en_v15.control
 
 RUN \
@@ -1325,7 +1325,7 @@ RUN \
     sed -i 's/pgrx = "0.14.1"/pgrx = { version = "0.14.1", features = [ "unsafe-postgres" ] }/g' Cargo.toml && \
     ORT_LIB_LOCATION=/ext-src/onnxruntime-src/build/Linux \
         REMOTE_ONNX_URL=http://pg-ext-s3-gateway.pg-ext-s3-gateway.svc.cluster.local/pgrag-data/jina_reranker_v1_tiny_en.onnx \
-        cargo pgrx install --release --features remote_onnx && \
+        CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo pgrx install --release --features remote_onnx && \
     echo "trusted = true" >> /usr/local/pgsql/share/extension/rag_jina_reranker_v1_tiny_en.control
 
 #########################################################################################
@@ -1342,7 +1342,7 @@ RUN \
 FROM pg-build-with-cargo AS pgvectorscale-build
 ARG PG_VERSION
 RUN \
-    cargo install --locked --version 0.16.1 cargo-pgrx && \
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo install --locked --version 0.16.1 cargo-pgrx && \
     /bin/bash -c 'cargo pgrx init --pg${PG_VERSION:1}=/usr/local/pgsql/bin/pg_config'
 
 USER root
@@ -1352,7 +1352,7 @@ ENV CARGO_TARGET_DIR=/opt/pgrx-target-0.16
 RUN \
     cd pgvectorscale-src/pgvectorscale && \
     sed -i 's/pgrx = "=0.16.1"/pgrx = { version = "=0.16.1", features = ["unsafe-postgres"] }/g' Cargo.toml && \
-    cargo pgrx install --release --no-default-features --features "pg${PG_VERSION#v} neon" && \
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo pgrx install --release --no-default-features --features "pg${PG_VERSION#v} neon" && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/vectorscale.control
 
 
@@ -1382,7 +1382,7 @@ RUN \
     # pgx. As this feature is new few manual version bumps were required.
     sed -i 's/pgrx = "0.12.6"/pgrx = { version = "0.12.9", features = [ "unsafe-postgres" ] }/g' Cargo.toml && \
     sed -i 's/pgrx-tests = "0.12.6"/pgrx-tests = "0.12.9"/g' Cargo.toml && \
-    cargo pgrx install --release && \
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo pgrx install --release && \
     echo "trusted = true" >> /usr/local/pgsql/share/extension/pg_jsonschema.control
 
 #########################################################################################
@@ -1410,7 +1410,7 @@ COPY --from=pg_graphql-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_graphql-src
 ENV CARGO_TARGET_DIR=/opt/pgrx-target-0.12
 RUN \
-    cargo pgrx install --release && \
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo pgrx install --release && \
     # it's needed to enable extension because it uses untrusted C language
     sed -i 's/superuser = false/superuser = true/g' /usr/local/pgsql/share/extension/pg_graphql.control && \
     echo "trusted = true" >> /usr/local/pgsql/share/extension/pg_graphql.control
@@ -1440,7 +1440,7 @@ COPY --from=pg_tiktoken-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_tiktoken-src
 ENV CARGO_TARGET_DIR=/opt/pgrx-target-0.12
 RUN \
-    cargo pgrx install --release && \
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo pgrx install --release && \
     echo "trusted = true" >> /usr/local/pgsql/share/extension/pg_tiktoken.control
 
 #################################################################################### #####
@@ -1473,7 +1473,7 @@ ENV CARGO_TARGET_DIR=/opt/pgrx-target-0.11
 RUN \
     if [ -d pgx_ulid-src ]; then \
         cd pgx_ulid-src && \
-        cargo pgrx install --release && \
+        CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo pgrx install --release && \
         echo 'trusted = true' >> /usr/local/pgsql/share/extension/ulid.control; \
     fi
 
@@ -1507,7 +1507,7 @@ ENV CARGO_TARGET_DIR=/opt/pgrx-target-0.12
 RUN \
     if [ -d pgx_ulid-src ]; then \
         cd pgx_ulid-src && \
-        cargo pgrx install --release && \
+        CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo pgrx install --release && \
         echo 'trusted = true' >> /usr/local/pgsql/share/extension/pgx_ulid.control; \
     fi
 
@@ -1538,7 +1538,7 @@ COPY --from=pg_session_jwt-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_session_jwt-src
 ENV CARGO_TARGET_DIR=/opt/pgrx-target-0.12
 RUN \
-    cargo pgrx install --release
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo pgrx install --release
 
 #########################################################################################
 #
