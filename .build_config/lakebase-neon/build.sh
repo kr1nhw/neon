@@ -116,9 +116,10 @@ export DOCKER_BUILDKIT="${DOCKER_BUILDKIT:-1}"
 #
 # C/C++ (gcc/cmake) threads are light (~300 MB each), but plv8/v8 is heavier
 # (~1 GB). Rust (rustc) threads are heavy (~1 GB each).
-# Both default to 2: ~15 parallel stages × 2 = 30 threads ≈ 20 GB peak on 32G.
-# Tune up on larger machines once a stable baseline is established.
-BUILD_JOBS="${BUILD_JOBS:-2}"    # C/C++ (make -j, cmake --build -j)
+# BUILD_JOBS=4: ~8 compile stages × 4 = 32 C/C++ threads ≈ 10 GB
+# CARGO_JOBS=2: ~4 cargo stages × 2 = 8 Rust threads ≈ 8 GB
+# Total ≈ 18 GB on 32G — safe headroom.
+BUILD_JOBS="${BUILD_JOBS:-4}"    # C/C++ (make -j, cmake --build -j)
 CARGO_JOBS="${CARGO_JOBS:-2}"    # Rust (cargo build/pgrx, via CARGO_BUILD_JOBS)
 echo "[build] BUILD_JOBS = ${BUILD_JOBS} (C/C++), CARGO_JOBS = ${CARGO_JOBS} (Rust)"
 
@@ -127,9 +128,14 @@ echo "[build] BUILD_JOBS = ${BUILD_JOBS} (C/C++), CARGO_JOBS = ${CARGO_JOBS} (Ru
 docker system prune -f 2>/dev/null || true
 
 # ---- optional registry-backed build cache ---------------------------------
+# Auto-configure cache refs if not explicitly set. This lets subsequent builds
+# (even on different machines) reuse layers from prior builds via registry cache.
+# Each IMAGE_TYPE gets its own cache namespace to avoid cross-contamination.
+CACHE_FROM="${CACHE_FROM:-${REGISTRY}/buildcache-${IMAGE_TYPE}:latest}"
+CACHE_TO="${CACHE_TO:-${REGISTRY}/buildcache-${IMAGE_TYPE}:latest}"
 CACHE_ARGS=()
-[ -n "${CACHE_FROM:-}" ] && CACHE_ARGS+=(--cache-from "type=registry,ref=${CACHE_FROM}")
-[ -n "${CACHE_TO:-}" ]   && CACHE_ARGS+=(--cache-to   "type=registry,ref=${CACHE_TO},mode=max")
+CACHE_ARGS+=(--cache-from "type=registry,ref=${CACHE_FROM}")
+CACHE_ARGS+=(--cache-to   "type=registry,ref=${CACHE_TO},mode=max")
 
 # ---- optional extra build-args (space-separated "KEY=VAL KEY=VAL") --------
 EXTRA_ARGS=()

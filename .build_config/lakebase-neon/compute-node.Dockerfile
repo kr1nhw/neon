@@ -126,9 +126,9 @@ ARG DEBIAN_VERSION=bookworm
 # larger machines once a stable baseline is established.
 #   C/C++: BUILD_JOBS  → make -j, cmake --build -j
 #   Rust:  CARGO_JOBS  → cargo uses CARGO_BUILD_JOBS env (no -j flag needed)
-ARG BUILD_JOBS=2
+ARG BUILD_JOBS=4
 ARG CARGO_JOBS=2
-ENV BUILD_JOBS=${BUILD_JOBS:-2}
+ENV BUILD_JOBS=${BUILD_JOBS:-4}
 ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-2}
 
 # Internal HCE yum repo (see .build_config/lakebase-neon/hce.repo). sslverify=0
@@ -192,9 +192,9 @@ RUN --mount=type=cache,target=/var/cache/yum \
 #########################################################################################
 FROM build-deps AS pg-build
 ARG PG_VERSION
-ARG BUILD_JOBS=2
+ARG BUILD_JOBS=4
 ARG CARGO_JOBS=2
-ENV BUILD_JOBS=${BUILD_JOBS:-2}
+ENV BUILD_JOBS=${BUILD_JOBS:-4}
 ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-2}
 COPY vendor/postgres-${PG_VERSION:?} postgres
 COPY compute/patches/postgres_fdw.patch .
@@ -1925,9 +1925,9 @@ RUN mkdir -p /home/nonroot/.cargo && \
 
 FROM registry-cbu.huawei.com/hce_docker/hce_${HCE_ARCH}:${HCE_IMAGE_TAG} AS pgbouncer
 
-ARG BUILD_JOBS=2
+ARG BUILD_JOBS=4
 ARG CARGO_JOBS=2
-ENV BUILD_JOBS=${BUILD_JOBS:-2}
+ENV BUILD_JOBS=${BUILD_JOBS:-4}
 ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-2}
 
 ENV RUSTUP_UPDATE_ROOT=http://rust.inhuawei.com/rustup-static/rustup

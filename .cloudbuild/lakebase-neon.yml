@@ -33,14 +33,14 @@ parameters:
   - name: CACHE_FROM
     type: string
     default: ""
-    description: "构建缓存导入 ref (留空则不导入缓存), 如 registry-cbu.huawei.com/lakebase/neondatabase/buildcache-${IMAGE_TYPE}:latest"
+    description: "构建缓存导入 ref (留空则自动使用 buildcache-${IMAGE_TYPE}:latest)"
   - name: CACHE_TO
     type: string
     default: ""
-    description: "构建缓存导出 ref (留空则不导出缓存), 如 registry-cbu.huawei.com/lakebase/neondatabase/buildcache-${IMAGE_TYPE}:latest"
+    description: "构建缓存导出 ref (留空则自动使用 buildcache-${IMAGE_TYPE}:latest)"
   - name: BUILD_JOBS
     type: string
-    default: "2"
+    default: "4"
     description: "C/C++ 编译并行度 (make -j, cmake), 每个 BuildKit stage 独立生效"
   - name: CARGO_JOBS
     type: string
