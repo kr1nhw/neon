@@ -128,21 +128,18 @@ echo "[build] BUILD_JOBS = ${BUILD_JOBS} (C/C++), CARGO_JOBS = ${CARGO_JOBS} (Ru
 docker system prune -f 2>/dev/null || true
 
 # ---- optional registry-backed build cache ---------------------------------
-# docker build (not buildx) does NOT support --cache-to. Use inline cache instead:
-#   --build-arg BUILDKIT_INLINE_CACHE=1  → embeds cache metadata in the image
-#   --cache-from <image>                  → imports cache from a previously built image
-# A stable-tagged cache image (buildcache-${IMAGE_TYPE}:latest) is tagged locally
-# during build. On same-machine rebuilds, docker pull finds the local image (or the
-# registry copy if pushed externally) and --cache-from reuses layers.
-# NOTE: we do NOT push the cache image from build.sh — it interferes with
-# CloudBuild's hwcloud_artifact metadata collection (metadataStatus: NO-RESULT).
-CACHE_IMAGE="${REGISTRY}/buildcache-${IMAGE_TYPE}:latest"
-[ -n "${CACHE_FROM:-}" ] && CACHE_IMAGE="${CACHE_FROM}"
+# NOTE: CloudBuild uses pooled build machines — each build likely lands on a
+# different machine, so local Docker cache (tagged images) does NOT survive
+# across builds. Registry-backed cache would be ideal but docker build (not
+# buildx) does NOT support --cache-to, and manually pushing a cache image
+# caused metadataStatus: NO-RESULT in build #17. Therefore cache is disabled
+# by default; set CACHE_FROM to a registry image ref to opt in.
 CACHE_ARGS=()
-# Pull previous cache image (ignore failure on first build)
-docker pull "${CACHE_IMAGE}" 2>/dev/null && \
-  CACHE_ARGS+=(--cache-from "${CACHE_IMAGE}") || \
-  echo "[build] no cache image yet (first build); full rebuild"
+if [ -n "${CACHE_FROM:-}" ]; then
+  docker pull "${CACHE_FROM}" 2>/dev/null && \
+    CACHE_ARGS+=(--cache-from "${CACHE_FROM}") || \
+    echo "[build] CACHE_FROM pull failed; full rebuild"
+fi
 
 # ---- optional extra build-args (space-separated "KEY=VAL KEY=VAL") --------
 EXTRA_ARGS=()
@@ -154,8 +151,7 @@ echo "[build] IMAGE_TYPE  = ${IMAGE_TYPE}"
 echo "[build] target image= ${TARGET_IMAGE}"
 echo "[build] dockerfile  = ${DOCKERFILE}"
 echo "[build] buildkit    = ${DOCKER_BUILDKIT}"
-[ ${#CACHE_ARGS[@]} -gt 0 ] && echo "[build] cache-from  = ${CACHE_IMAGE}" || echo "[build] cache        = none (first build)"
-echo "[build] cache-image = ${CACHE_IMAGE}"
+[ ${#CACHE_ARGS[@]} -gt 0 ] && echo "[build] cache-from  = ${CACHE_FROM:-}" || echo "[build] cache        = disabled (pooled build machines)"
 
 # ---- Pre-pull base image (workaround for BuildKit TLS resolver) ------------
 # BuildKit's embedded TLS resolver may reject the HCE registry's CN-only
@@ -195,20 +191,11 @@ print('[build] added', reg, 'to insecure-registries')
 fi
 
 set -x
-# BUILDKIT_INLINE_CACHE=1 embeds cache metadata in the image so the next build
-# can import it via --cache-from. The cache image (stable tag) is also tagged
-# locally for same-machine rebuilds.
-# NOTE: do NOT docker push the cache image here — pushing an extra ~1.5GB image
-# after build interferes with CloudBuild's hwcloud_artifact metadata collection
-# (metadataStatus: NO-RESULT). Cross-machine cache reuse is handled by pulling
-# the cache image from registry at the start of the next build.
 docker build \
-  --build-arg "BUILDKIT_INLINE_CACHE=1" \
   "${BUILD_ARGS[@]}" \
   "${EXTRA_ARGS[@]}" \
   "${CACHE_ARGS[@]}" \
   --progress=plain \
   -f "${DOCKERFILE}" \
   -t "${TARGET_IMAGE}" \
-  -t "${CACHE_IMAGE}" \
   "${WORKSPACE}"

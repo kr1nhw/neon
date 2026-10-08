@@ -33,11 +33,7 @@ parameters:
   - name: CACHE_FROM
     type: string
     default: ""
-    description: "构建缓存导入 ref (留空则自动使用 buildcache-${IMAGE_TYPE}:latest)"
-  - name: CACHE_TO
-    type: string
-    default: ""
-    description: "构建缓存导出 ref (留空则自动使用 buildcache-${IMAGE_TYPE}:latest)"
+    description: "构建缓存导入 ref (留空=禁用缓存; 填入 registry 镜像 ref 则 docker pull + --cache-from)"
   - name: BUILD_JOBS
     type: string
     default: "4"
@@ -422,7 +418,7 @@ steps:
               version_repo_path: /3rd/awscli/awscli-exe-linux-x86_64.zip|/3rd/awscli/awscli-exe-linux-aarch64.zip
   BUILD:
     - build_execute:
-        command: ARCH=${BUILD_ARCH} PG_VERSION=${PG_VERSION} CACHE_FROM=${CACHE_FROM} CACHE_TO=${CACHE_TO} BUILD_JOBS=${BUILD_JOBS} CARGO_JOBS=${CARGO_JOBS} sh .build_config/lakebase-neon/build.sh
+        command: ARCH=${BUILD_ARCH} PG_VERSION=${PG_VERSION} CACHE_FROM=${CACHE_FROM} BUILD_JOBS=${BUILD_JOBS} CARGO_JOBS=${CARGO_JOBS} sh .build_config/lakebase-neon/build.sh
         check:
           auto: true
           mode: sync
