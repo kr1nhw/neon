@@ -40,11 +40,11 @@ parameters:
     description: "构建缓存导出 ref (留空则不导出缓存), 如 registry-cbu.huawei.com/lakebase/neondatabase/buildcache-${IMAGE_TYPE}:latest"
   - name: BUILD_JOBS
     type: string
-    default: "4"
+    default: "2"
     description: "C/C++ 编译并行度 (make -j, cmake), 每个 BuildKit stage 独立生效"
   - name: CARGO_JOBS
     type: string
-    default: "4"
+    default: "2"
     description: "Rust 编译并行度 (cargo build/pgrx, 通过 CARGO_BUILD_JOBS 环境变量)"
 
 steps:

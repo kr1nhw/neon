@@ -126,8 +126,8 @@ ARG DEBIAN_VERSION=bookworm
 # larger machines once a stable baseline is established.
 #   C/C++: BUILD_JOBS  → make -j, cmake --build -j
 #   Rust:  CARGO_JOBS  → cargo uses CARGO_BUILD_JOBS env (no -j flag needed)
-ARG BUILD_JOBS=4
-ARG CARGO_JOBS=4
+ARG BUILD_JOBS=2
+ARG CARGO_JOBS=2
 ENV BUILD_JOBS=${BUILD_JOBS}
 ENV CARGO_BUILD_JOBS=${CARGO_JOBS}
 
@@ -1911,8 +1911,8 @@ RUN mkdir -p /home/nonroot/.cargo && \
 
 FROM registry-cbu.huawei.com/hce_docker/hce_${HCE_ARCH}:${HCE_IMAGE_TAG} AS pgbouncer
 
-ARG BUILD_JOBS=4
-ARG CARGO_JOBS=4
+ARG BUILD_JOBS=2
+ARG CARGO_JOBS=2
 ENV BUILD_JOBS=${BUILD_JOBS}
 ENV CARGO_BUILD_JOBS=${CARGO_JOBS}
 
