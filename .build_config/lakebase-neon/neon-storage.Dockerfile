@@ -1,4 +1,4 @@
-﻿### Creates a storage Docker image with postgres, pageserver, safekeeper and proxy binaries.
+### Creates a storage Docker image with postgres, pageserver, safekeeper and proxy binaries.
 ### The image itself is mainly used as a container for the binaries and for starting e2e tests with custom parameters.
 ### By default, the binaries inside the image have some mock parameters and can start, but are not intended to be used
 ### inside this image in the real deployments.
@@ -51,6 +51,9 @@ ARG BASE_IMAGE_SHA=debian:${DEBIAN_FLAVOR}
 
 # 1. Build all postgres versions
 FROM registry-cbu.huawei.com/lakebase/neondatabase/build-tools:${BUILD_TOOLS_TAG} AS pg-build
+ARG BUILD_JOBS=4
+ENV BUILD_JOBS=${BUILD_JOBS}
+ENV CARGO_BUILD_JOBS=${BUILD_JOBS}
 WORKDIR /home/nonroot
 
 COPY --chown=nonroot vendor/postgres-v14 vendor/postgres-v14
@@ -63,7 +66,7 @@ COPY --chown=nonroot scripts/ninstall.sh scripts/ninstall.sh
 
 ENV BUILD_TYPE=release
 RUN set -e \
-    && make -j $(nproc) -s postgres
+    && make -j ${BUILD_JOBS} -s postgres
 
 # 2. Prepare cargo-chef recipe
 FROM registry-cbu.huawei.com/lakebase/neondatabase/build-tools:${BUILD_TOOLS_TAG} AS plan
@@ -103,7 +106,9 @@ ARG GIT_VERSION=local
 ARG BUILD_TAG
 ARG ADDITIONAL_RUSTFLAGS=""
 ARG IO_ALIGNMENT=512
+ARG BUILD_JOBS=4
 ENV CARGO_FEATURES="default"
+ENV CARGO_BUILD_JOBS=${BUILD_JOBS}
 
 RUN mkdir -p /home/nonroot/.cargo && \
     echo -e "[source.crates-io]\nreplace-with = 'mirror'\n\n[source.mirror]\nregistry = \"sparse+http://mirrors.tools.huawei.com/cargo/\"\n\n[net]\ngit-fetch-with-cli = true\n\n[http]\nssl-check = false" > /home/nonroot/.cargo/config.toml
@@ -149,7 +154,7 @@ RUN \
       --bin neon_local \
       --bin storage_scrubber \
       --release \
-    && make -j $(nproc) -s neon-pg-ext
+    && make -j ${BUILD_JOBS} -s neon-pg-ext
 
 # Assemble the final image
 # Base image: HCE 2.0 (registry-cbu.huawei.com/hce_docker/hce_${HCE_ARCH}:${HCE_IMAGE_TAG}),

@@ -76,6 +76,7 @@ BASE_ARGS=(
   --build-arg "TARGETARCH=${GOARCH}"
   --build-arg "BASE_IMAGE_SHA=${BASE_IMAGE_SHA:-}"
   --build-arg "DEBIAN_VERSION=bookworm"
+  --build-arg "BUILD_JOBS=${BUILD_JOBS}"
 )
 
 # ---- per-type target image, Dockerfile and extra build-args ----------------
@@ -106,6 +107,14 @@ esac
 
 # ---- BuildKit (cache mounts, parallel multi-stage, TARGETARCH auto-inject) --
 export DOCKER_BUILDKIT="${DOCKER_BUILDKIT:-1}"
+
+# Limit per-stage parallelism to avoid memory pressure on green pool nodes.
+# BuildKit runs 10+ stages in parallel; without a cap each stage tries to use
+# all cores (16), causing 160+ threads competing for 16 cores / 32G RAM. This
+# triggers OOM / health-check failures → node reclamation ("Agent was
+# disconnected"). Default 4: 10 stages × 4 jobs ≈ 40 threads on 16 cores.
+BUILD_JOBS="${BUILD_JOBS:-4}"
+echo "[build] BUILD_JOBS = ${BUILD_JOBS} (per-stage parallelism cap)"
 
 # Clean residual Docker state from previous failed builds.
 # Previous builds left 52.73GB of stale layers → disk full → "unexpected EOF".

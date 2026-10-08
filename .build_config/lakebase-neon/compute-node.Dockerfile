@@ -1,4 +1,4 @@
-﻿#
+#
 # This Dockerfile builds the compute image. It is built multiple times to produce
 # different images for each PostgreSQL major version.
 #
@@ -120,6 +120,13 @@ ARG EXTENSIONS=all
 FROM registry-cbu.huawei.com/hce_docker/hce_${HCE_ARCH}:${HCE_IMAGE_TAG} AS build-deps
 ARG DEBIAN_VERSION=bookworm
 
+# Per-stage parallelism cap. BuildKit runs 10+ stages in parallel; without this
+# cap each make/cargo uses all cores → 160+ threads on 16 cores → OOM → node
+# reclamation. BUILD_JOBS=4 means ~40 threads total, manageable on 16U32G.
+ARG BUILD_JOBS=4
+ENV BUILD_JOBS=${BUILD_JOBS}
+ENV CARGO_BUILD_JOBS=${BUILD_JOBS}
+
 # Internal HCE yum repo (see .build_config/lakebase-neon/hce.repo). sslverify=0
 # skips the https cert check for repo.huaweicloud.com. KEPT here (not removed)
 # because ~30 inheriting layers (FROM build-deps / FROM pg-build) reuse it for
@@ -168,7 +175,7 @@ RUN --mount=type=cache,target=/var/cache/yum \
     # cmc jsonnet-0.20.0.tar.gz is the SOURCE tree (CMakeLists.txt + test_suite),
     # not a prebuilt binary; build jsonnet + jsonnetfmt with cmake/ninja.
     && cmake -S /tmp/jsonnet-dir/jsonnet-0.20.0 -B /tmp/jsonnet-build -DCMAKE_BUILD_TYPE=Release -GNinja -DBUILD_TESTS=OFF \
-    && cmake --build /tmp/jsonnet-build -j $(getconf _NPROCESSORS_ONLN) --target jsonnet jsonnetfmt \
+    && cmake --build /tmp/jsonnet-build -j ${BUILD_JOBS} --target jsonnet jsonnetfmt \
     && install -m 0755 /tmp/jsonnet-build/jsonnet /usr/local/bin/jsonnet \
     && install -m 0755 /tmp/jsonnet-build/jsonnetfmt /usr/local/bin/jsonnetfmt \
     && rm -rf /tmp/jsonnet.tar.gz /tmp/jsonnet-dir /tmp/jsonnet-build
@@ -212,8 +219,8 @@ RUN cd postgres && \
         export CONFIGURE_CMD="${CONFIGURE_CMD} --with-zstd"; \
     fi && \
     eval $CONFIGURE_CMD && \
-    make MAKELEVEL=0 -j $(getconf _NPROCESSORS_ONLN) -s install && \
-    make MAKELEVEL=0 -j $(getconf _NPROCESSORS_ONLN) -s -C contrib/ install && \
+    make MAKELEVEL=0 -j ${BUILD_JOBS} -s install && \
+    make MAKELEVEL=0 -j ${BUILD_JOBS} -s -C contrib/ install && \
     # Enable some of contrib extensions
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/autoinc.control && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/dblink.control && \
@@ -309,12 +316,12 @@ COPY --from=postgis-src /ext-src/ /ext-src/
 WORKDIR /ext-src/postgis-src
 RUN ./autogen.sh && \
     ./configure --without-raster && \
-    make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+    make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install && \
     make staged-install && \
     cd extensions/postgis && \
     make clean && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+    make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/postgis.control && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/postgis_tiger_geocoder.control && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/postgis_topology.control && \
@@ -368,8 +375,8 @@ COPY --from=pgrouting-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pgrouting-src
 RUN mkdir build && cd build && \
     cmake -GNinja -DCMAKE_BUILD_TYPE=Release .. && \
-    ninja -j $(getconf _NPROCESSORS_ONLN) && \
-    ninja -j $(getconf _NPROCESSORS_ONLN) install && \
+    ninja -j ${BUILD_JOBS} && \
+    ninja -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/pgrouting.control
 
 #########################################################################################
@@ -420,7 +427,7 @@ RUN --mount=type=cache,target=/var/cache/yum \
     yum install -y --allowerasing --nobest python3-devel ncurses-devel binutils clang \
     && true
 COPY --from=plv8-src /ext-src/ /ext-src/
-RUN make DOCKER=1 -j $(getconf _NPROCESSORS_ONLN) v8
+RUN make DOCKER=1 -j ${BUILD_JOBS} v8
 
 # Step 2: Build the PostgreSQL-dependent parts
 COPY --from=pg-build /usr/local/pgsql /usr/local/pgsql
@@ -429,7 +436,7 @@ RUN \
     # generate and copy upgrade scripts
     make generate_upgrades && \
     cp upgrade/* /usr/local/pgsql/share/extension/ && \
-    make DOCKER=1 -j $(getconf _NPROCESSORS_ONLN) install && \
+    make DOCKER=1 -j ${BUILD_JOBS} install && \
     rm -rf /plv8-* && \
     find /usr/local/pgsql/ -name "plv8-*.so" | xargs strip && \
     # don't break computes with installed old version of plv8
@@ -477,7 +484,7 @@ WORKDIR /ext-src/h3-src
 RUN mkdir build && cd build && \
     cmake .. -GNinja -DBUILD_BENCHMARKS=0 -DCMAKE_BUILD_TYPE=Release \
         -DBUILD_FUZZERS=0 -DBUILD_FILTERS=0 -DBUILD_GENERATORS=0 -DBUILD_TESTING=0 \
-    && ninja -j $(getconf _NPROCESSORS_ONLN) && \
+    && ninja -j ${BUILD_JOBS} && \
     DESTDIR=/h3 ninja install && \
     cp -R /h3/usr / && \
     rm -rf build
@@ -486,8 +493,8 @@ WORKDIR /ext-src/h3-pg-src
 RUN mkdir -p build && cd build && \
     cmake .. -DFETCHCONTENT_SOURCE_DIR_H3=/ext-src/h3-src -DFETCHCONTENT_FULLY_DISCONNECTED=ON && \
     cd .. && \
-    make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+    make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/h3.control && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/h3_postgis.control
 
@@ -511,8 +518,8 @@ RUN mv postgresql-unit-7.9.tar.gz postgresql-unit.tar.gz && \
 FROM pg-build AS postgresql-unit-build
 COPY --from=postgresql-unit-src /ext-src/ /ext-src/
 WORKDIR /ext-src/postgresql-unit-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+RUN make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install && \
     # unit extension's "create extension" script relies on absolute install path to fill some reference tables.
     # We move the extension from '/usr/local/pgsql/' to '/usr/local/'  after it is build. So we need to adjust the path.
     # This one-liner removes pgsql/ part of the path.
@@ -545,8 +552,8 @@ RUN cd pgvector-src && \
 FROM pg-build AS pgvector-build
 COPY --from=pgvector-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pgvector-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) OPTFLAGS="" && \
-    make -j $(getconf _NPROCESSORS_ONLN) OPTFLAGS="" install && \
+RUN make -j ${BUILD_JOBS} OPTFLAGS="" && \
+    make -j ${BUILD_JOBS} OPTFLAGS="" install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/vector.control
 
 #########################################################################################
@@ -563,7 +570,7 @@ COPY /code/pg_textsearch ./pg_textsearch-src
 FROM pg-build AS pg_textsearch-build
 COPY --from=pg_textsearch-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_textsearch-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) install && \
+RUN make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/pg_textsearch.control
 
 #########################################################################################
@@ -583,7 +590,7 @@ COPY /code/pgjwt ./pgjwt-src
 FROM pg-build AS pgjwt-build
 COPY --from=pgjwt-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pgjwt-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) install && \
+RUN make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/pgjwt.control
 
 #########################################################################################
@@ -603,8 +610,8 @@ COPY /code/hypopg ./hypopg-src
 FROM pg-build AS hypopg-build
 COPY --from=hypopg-src /ext-src/ /ext-src/
 WORKDIR /ext-src/hypopg-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+RUN make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/hypopg.control
 
 #########################################################################################
@@ -654,8 +661,8 @@ COPY /code/pg_hashids ./pg_hashids-src
 FROM pg-build AS pg_hashids-build
 COPY --from=pg_hashids-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_hashids-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) USE_PGXS=1 && \
-    make -j $(getconf _NPROCESSORS_ONLN) install USE_PGXS=1 && \
+RUN make -j ${BUILD_JOBS} USE_PGXS=1 && \
+    make -j ${BUILD_JOBS} install USE_PGXS=1 && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/pg_hashids.control
 
 #########################################################################################
@@ -682,8 +689,8 @@ RUN mv rum-cb1edffc57736cd2a4455f8d0feab0d69928da25.tar.gz rum.tar.gz && \
 FROM pg-build AS rum-build
 COPY --from=rum-src /ext-src/ /ext-src/
 WORKDIR /ext-src/rum-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) USE_PGXS=1 && \
-    make -j $(getconf _NPROCESSORS_ONLN) install USE_PGXS=1 && \
+RUN make -j ${BUILD_JOBS} USE_PGXS=1 && \
+    make -j ${BUILD_JOBS} install USE_PGXS=1 && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/rum.control
 
 #########################################################################################
@@ -703,8 +710,8 @@ COPY code/pgtap ./pgtap-src
 FROM pg-build AS pgtap-build
 COPY --from=pgtap-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pgtap-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+RUN make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/pgtap.control
 
 #########################################################################################
@@ -724,8 +731,8 @@ COPY code/ip4r ./ip4r-src
 FROM pg-build AS ip4r-build
 COPY --from=ip4r-src /ext-src/ /ext-src/
 WORKDIR /ext-src/ip4r-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+RUN make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/ip4r.control
 
 #########################################################################################
@@ -745,8 +752,8 @@ COPY code/prefix ./prefix-src
 FROM pg-build AS prefix-build
 COPY --from=prefix-src /ext-src/ /ext-src/
 WORKDIR /ext-src/prefix-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+RUN make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/prefix.control
 
 #########################################################################################
@@ -766,8 +773,8 @@ COPY code/postgresql-hll ./hll-src
 FROM pg-build AS hll-build
 COPY --from=hll-src /ext-src/ /ext-src/
 WORKDIR /ext-src/hll-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+RUN make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/hll.control
 
 #########################################################################################
@@ -787,8 +794,8 @@ COPY code/plpgsql_check ./plpgsql_check-src
 FROM pg-build AS plpgsql_check-build
 COPY --from=plpgsql_check-src /ext-src/ /ext-src/
 WORKDIR /ext-src/plpgsql_check-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) USE_PGXS=1 && \
-    make -j $(getconf _NPROCESSORS_ONLN) install USE_PGXS=1 && \
+RUN make -j ${BUILD_JOBS} USE_PGXS=1 && \
+    make -j ${BUILD_JOBS} install USE_PGXS=1 && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/plpgsql_check.control
 
 #########################################################################################
@@ -822,8 +829,8 @@ COPY --from=timescaledb-src /ext-src/ /ext-src/
 WORKDIR /ext-src/timescaledb-src
 RUN ./bootstrap -DSEND_TELEMETRY_DEFAULT:BOOL=OFF -DUSE_TELEMETRY:BOOL=OFF -DAPACHE_ONLY:BOOL=ON -DCMAKE_BUILD_TYPE=Release && \
     cd build && \
-    make -j $(getconf _NPROCESSORS_ONLN) && \
-    make install -j $(getconf _NPROCESSORS_ONLN) && \
+    make -j ${BUILD_JOBS} && \
+    make install -j ${BUILD_JOBS} && \
     echo "trusted = true" >> /usr/local/pgsql/share/extension/timescaledb.control
 
 #########################################################################################
@@ -863,8 +870,8 @@ RUN case "${PG_VERSION:?}" in \
 FROM pg-build AS pg_hint_plan-build
 COPY --from=pg_hint_plan-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_hint_plan-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make install -j $(getconf _NPROCESSORS_ONLN) && \
+RUN make -j ${BUILD_JOBS} && \
+    make install -j ${BUILD_JOBS} && \
     echo "trusted = true" >> /usr/local/pgsql/share/extension/pg_hint_plan.control
 
 
@@ -888,8 +895,8 @@ RUN patch -p2 < /ext-src/pg_cron.patch
 FROM pg-build AS pg_cron-build
 COPY --from=pg_cron-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_cron-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+RUN make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/pg_cron.control
 
 #########################################################################################
@@ -981,8 +988,8 @@ RUN tar xzf /ext-src/Catch2-3.4.0.tar.gz -C /ext-src && \
         -D FETCHCONTENT_FULLY_DISCONNECTED=ON \
         -GNinja \
         . && \
-    ninja -j $(getconf _NPROCESSORS_ONLN) && \
-    ninja -j $(getconf _NPROCESSORS_ONLN) install && \
+    ninja -j ${BUILD_JOBS} && \
+    ninja -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/rdkit.control
 
 #########################################################################################
@@ -1002,8 +1009,8 @@ COPY code/pg_uuidv7 ./pg_uuidv7-src
 FROM pg-build AS pg_uuidv7-build
 COPY --from=pg_uuidv7-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_uuidv7-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+RUN make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/pg_uuidv7.control
 
 #########################################################################################
@@ -1023,8 +1030,8 @@ COPY code/pg_roaringbitmap ./pg_roaringbitmap-src
 FROM pg-build AS pg_roaringbitmap-build
 COPY --from=pg_roaringbitmap-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_roaringbitmap-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+RUN make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/roaringbitmap.control
 
 #########################################################################################
@@ -1060,8 +1067,8 @@ RUN case "${PG_VERSION:?}" in \
 FROM pg-build AS pg_semver-build
 COPY --from=pg_semver-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_semver-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+RUN make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/semver.control
 
 #########################################################################################
@@ -1550,8 +1557,8 @@ ARG PG_VERSION
 COPY --from=pg_anon-src /ext-src/ /ext-src/
 WORKDIR /ext-src
 RUN cd pg_anon-src && \
-    make -j $(getconf _NPROCESSORS_ONLN) extension PG_CONFIG=/usr/local/pgsql/bin/pg_config PGVER=pg$(echo "$PG_VERSION" | sed 's/^v//') && \
-    make -j $(getconf _NPROCESSORS_ONLN) install PG_CONFIG=/usr/local/pgsql/bin/pg_config PGVER=pg$(echo "$PG_VERSION" | sed 's/^v//') && \
+    make -j ${BUILD_JOBS} extension PG_CONFIG=/usr/local/pgsql/bin/pg_config PGVER=pg$(echo "$PG_VERSION" | sed 's/^v//') && \
+    make -j ${BUILD_JOBS} install PG_CONFIG=/usr/local/pgsql/bin/pg_config PGVER=pg$(echo "$PG_VERSION" | sed 's/^v//') && \
     chmod -R a+r ../pg_anon-src && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/anon.control;
 
@@ -1575,8 +1582,8 @@ COPY code/wal2json wal2json-src
 FROM pg-build AS wal2json-build
 COPY --from=wal2json-src /ext-src/ /ext-src/
 WORKDIR /ext-src/wal2json-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install
+RUN make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install
 
 #########################################################################################
 #
@@ -1595,8 +1602,8 @@ COPY code/pg_ivm pg_ivm-src
 FROM pg-build AS pg_ivm-build
 COPY --from=pg_ivm-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_ivm-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+RUN make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/pg_ivm.control
 
 #########################################################################################
@@ -1616,8 +1623,8 @@ COPY code/pg_partman pg_partman-src
 FROM pg-build AS pg_partman-build
 COPY --from=pg_partman-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_partman-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+RUN make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/pg_partman.control
 
 #########################################################################################
@@ -1640,8 +1647,8 @@ RUN wget --no-check-certificate https://cmc.cloudartifact.szv.dragon.tools.huawe
 FROM rust-extensions-build AS pg_mooncake-build
 COPY --from=pg_mooncake-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_mooncake-src
-RUN make release -j $(getconf _NPROCESSORS_ONLN) && \
-    make install -j $(getconf _NPROCESSORS_ONLN) && \
+RUN make release -j ${BUILD_JOBS} && \
+    make install -j ${BUILD_JOBS} && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/pg_mooncake.control
 
 #########################################################################################
@@ -1666,7 +1673,7 @@ FROM pg-build AS pg_duckdb-build
 ARG PG_VERSION
 COPY --from=pg_duckdb-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_duckdb-src
-RUN make install -j $(getconf _NPROCESSORS_ONLN) && \
+RUN make install -j ${BUILD_JOBS} && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/pg_duckdb.control
 
 #########################################################################################
@@ -1684,8 +1691,8 @@ COPY code/pg_repack pg_repack-src
 FROM rust-extensions-build AS pg_repack-build
 COPY --from=pg_repack-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_repack-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install
+RUN make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install
 
 
 #########################################################################################
@@ -1726,7 +1733,7 @@ RUN case "${PG_VERSION}" in \
 FROM pg-build AS pgaudit-build
 COPY --from=pgaudit-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pgaudit-src
-RUN make install USE_PGXS=1 -j $(getconf _NPROCESSORS_ONLN)
+RUN make install USE_PGXS=1 -j ${BUILD_JOBS}
 
 #########################################################################################
 #
@@ -1751,7 +1758,7 @@ RUN case "${PG_VERSION}" in \
 FROM pg-build AS pgauditlogtofile-build
 COPY --from=pgauditlogtofile-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pgauditlogtofile-src
-RUN make install USE_PGXS=1 -j $(getconf _NPROCESSORS_ONLN)
+RUN make install USE_PGXS=1 -j ${BUILD_JOBS}
 
 #########################################################################################
 #
@@ -1776,7 +1783,7 @@ ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 RUN mkdir -p /home/nonroot/.cargo && \
     echo -e "[source.crates-io]\nreplace-with = 'mirror'\n\n[source.mirror]\nregistry = \"sparse+http://mirrors.tools.huawei.com/cargo/\"\n\n[net]\ngit-fetch-with-cli = true\n\n[http]\nssl-check = false" > /home/nonroot/.cargo/config.toml
 
-RUN make -j $(getconf _NPROCESSORS_ONLN) -C pgxn -s install-compute \
+RUN make -j ${BUILD_JOBS} -C pgxn -s install-compute \
       BUILD_TYPE=release CARGO_BUILD_FLAGS="--release" NEON_CARGO_ARTIFACT_TARGET_DIR="$(pwd)/target/release"
 
 #########################################################################################
@@ -1900,6 +1907,9 @@ RUN mkdir -p /home/nonroot/.cargo && \
 
 FROM registry-cbu.huawei.com/hce_docker/hce_${HCE_ARCH}:${HCE_IMAGE_TAG} AS pgbouncer
 
+ARG BUILD_JOBS=4
+ENV BUILD_JOBS=${BUILD_JOBS}
+
 ENV RUSTUP_UPDATE_ROOT=http://rust.inhuawei.com/rustup-static/rustup
 ENV RUSTUP_DIST_SERVER=http://rust.inhuawei.com/rustup-static
 RUN mkdir -p /home/nonroot/.cargo && \
@@ -1930,7 +1940,7 @@ RUN set -e \
     && cd pgbouncer \
     && ./autogen.sh \
     && ./configure --prefix=/usr/local/pgbouncer \
-    && make -j $(nproc) dist_man_MANS= \
+    && make -j ${BUILD_JOBS} dist_man_MANS= \
     && make install dist_man_MANS=
 
 #########################################################################################
