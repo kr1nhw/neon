@@ -1173,7 +1173,9 @@ FROM pg-build-with-cargo AS rust-extensions-build-pgrx14
 ARG PG_VERSION
 
 RUN \
-    cargo install --locked --version 0.14.1 cargo-pgrx && \
+    echo "=== DIAG pgrx14: CARGO_BUILD_JOBS='${CARGO_BUILD_JOBS}' ===" && \
+    echo "=== DIAG pgrx14: rustc $(rustc --version 2>&1) ===" && \
+    RUST_BACKTRACE=full cargo install --locked --version 0.14.1 cargo-pgrx && \
     /bin/bash -c 'cargo pgrx init --pg${PG_VERSION:1}=/usr/local/pgsql/bin/pg_config'
 
 USER root
@@ -1896,7 +1898,11 @@ RUN mkdir -p /home/nonroot/.cargo && \
     git config --global url."file:///opt/neon-git-deps/azure-sdk-for-rust".insteadOf "https://github.com/neondatabase/azure-sdk-for-rust.git" && \
     git config --global url."file:///opt/neon-git-deps/tokio-epoll-uring".insteadOf "https://github.com/neondatabase/tokio-epoll-uring.git" && \
     git config --global url."file:///opt/neon-git-deps/framed-websockets".insteadOf "https://github.com/neondatabase/framed-websockets" && \
-    cargo build --profile release-line-debug-size-lto --bin compute_ctl --bin fast_import --bin local_proxy && \
+    echo "=== DIAG: CARGO_BUILD_JOBS='${CARGO_BUILD_JOBS}' ===" && \
+    echo "=== DIAG: rustc $(rustc --version 2>&1) ===" && \
+    echo "=== DIAG: cargo $(cargo --version 2>&1) ===" && \
+    echo "=== DIAG: starting cargo build ===" && \
+    RUST_BACKTRACE=full cargo build --profile release-line-debug-size-lto --bin compute_ctl --bin fast_import --bin local_proxy && \
     mkdir target-bin && \
     cp target/release-line-debug-size-lto/compute_ctl \
        target/release-line-debug-size-lto/fast_import \
