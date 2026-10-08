@@ -429,8 +429,12 @@ steps:
           dangerouscmd:
             command: set proxy,git clone,bin/scp,bin/curl,bin/wget,bin/ssh,bin/mount,bin/rsync
   POST_BUILD:
+    # compute-node: PG_VERSION drives image name (compute-node-v17 / compute-node-v18)
+    # hwcloud_artifact only expands built-in vars (VERSION, CID_BUILD_TIME), not
+    # user-defined pipeline parameters (PG_VERSION). So we use `when:` conditions
+    # (which DO read pipeline parameters) to select the correct hardcoded image name.
     - when:
-        condition: IMAGE_TYPE == 'compute'
+        condition: IMAGE_TYPE == 'compute' and PG_VERSION == 'v17'
         steps:
           - when:
               condition: not empty(build_type) and (build_type == 'release' or build_type == 'RELEASE')
@@ -446,6 +450,23 @@ steps:
                     version: '1.0'
                     image:
                       - registry-cbu.huawei.com/lakebase/neondatabase/compute-node-v17:${VERSION}.${CID_BUILD_TIME}
+    - when:
+        condition: IMAGE_TYPE == 'compute' and PG_VERSION == 'v18'
+        steps:
+          - when:
+              condition: not empty(build_type) and (build_type == 'release' or build_type == 'RELEASE')
+              steps:
+                - hwcloud_artifact:
+                    version: '1.0'
+                    image:
+                      - registry-cbu.huawei.com/lakebase/neondatabase/compute-node-v18:${VERSION}
+          - when:
+              condition: empty(build_type) or (build_type != 'release' and build_type != 'RELEASE')
+              steps:
+                - hwcloud_artifact:
+                    version: '1.0'
+                    image:
+                      - registry-cbu.huawei.com/lakebase/neondatabase/compute-node-v18:${VERSION}.${CID_BUILD_TIME}
     - when:
         condition: IMAGE_TYPE == 'storage'
         steps:
