@@ -51,9 +51,10 @@ ARG BASE_IMAGE_SHA=debian:${DEBIAN_FLAVOR}
 
 # 1. Build all postgres versions
 FROM registry-cbu.huawei.com/lakebase/neondatabase/build-tools:${BUILD_TOOLS_TAG} AS pg-build
-ARG BUILD_JOBS=4
+ARG BUILD_JOBS=8
+ARG CARGO_JOBS=4
 ENV BUILD_JOBS=${BUILD_JOBS}
-ENV CARGO_BUILD_JOBS=${BUILD_JOBS}
+ENV CARGO_BUILD_JOBS=${CARGO_JOBS}
 WORKDIR /home/nonroot
 
 COPY --chown=nonroot vendor/postgres-v14 vendor/postgres-v14
@@ -106,9 +107,10 @@ ARG GIT_VERSION=local
 ARG BUILD_TAG
 ARG ADDITIONAL_RUSTFLAGS=""
 ARG IO_ALIGNMENT=512
-ARG BUILD_JOBS=4
+ARG BUILD_JOBS=8
+ARG CARGO_JOBS=4
 ENV CARGO_FEATURES="default"
-ENV CARGO_BUILD_JOBS=${BUILD_JOBS}
+ENV CARGO_BUILD_JOBS=${CARGO_JOBS}
 
 RUN mkdir -p /home/nonroot/.cargo && \
     echo -e "[source.crates-io]\nreplace-with = 'mirror'\n\n[source.mirror]\nregistry = \"sparse+http://mirrors.tools.huawei.com/cargo/\"\n\n[net]\ngit-fetch-with-cli = true\n\n[http]\nssl-check = false" > /home/nonroot/.cargo/config.toml

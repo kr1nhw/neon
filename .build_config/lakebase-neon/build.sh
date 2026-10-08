@@ -77,6 +77,7 @@ BASE_ARGS=(
   --build-arg "BASE_IMAGE_SHA=${BASE_IMAGE_SHA:-}"
   --build-arg "DEBIAN_VERSION=bookworm"
   --build-arg "BUILD_JOBS=${BUILD_JOBS}"
+  --build-arg "CARGO_JOBS=${CARGO_JOBS}"
 )
 
 # ---- per-type target image, Dockerfile and extra build-args ----------------
@@ -108,13 +109,18 @@ esac
 # ---- BuildKit (cache mounts, parallel multi-stage, TARGETARCH auto-inject) --
 export DOCKER_BUILDKIT="${DOCKER_BUILDKIT:-1}"
 
-# Limit per-stage parallelism to avoid memory pressure on green pool nodes.
-# BuildKit runs 10+ stages in parallel; without a cap each stage tries to use
-# all cores (16), causing 160+ threads competing for 16 cores / 32G RAM. This
-# triggers OOM / health-check failures → node reclamation ("Agent was
-# disconnected"). Default 4: 10 stages × 4 jobs ≈ 40 threads on 16 cores.
-BUILD_JOBS="${BUILD_JOBS:-4}"
-echo "[build] BUILD_JOBS = ${BUILD_JOBS} (per-stage parallelism cap)"
+# ---- Per-stage parallelism caps (differentiated C/C++ vs Rust) ------------
+# BuildKit runs 10+ stages in parallel. Without caps each make/cargo uses all
+# 16 cores → 160+ threads competing for 16 cores / 32G RAM → OOM → node
+# reclamation ("Agent was disconnected").
+#
+# C/C++ (gcc/cmake) threads are light (~300 MB each): allow 8 per stage.
+# Rust (rustc) threads are heavy  (~1 GB  each): allow 4 per stage.
+# Worst case: 6 C++ stages × 8 + 6 Rust stages × 4 = 72 threads ≈ 34 GB
+# — tight on 32G but C++ threads are smaller in practice, so ~28 GB typical.
+BUILD_JOBS="${BUILD_JOBS:-8}"    # C/C++ (make -j, cmake --build -j)
+CARGO_JOBS="${CARGO_JOBS:-4}"    # Rust (cargo build/pgrx, via CARGO_BUILD_JOBS)
+echo "[build] BUILD_JOBS = ${BUILD_JOBS} (C/C++), CARGO_JOBS = ${CARGO_JOBS} (Rust)"
 
 # Clean residual Docker state from previous failed builds.
 # Previous builds left 52.73GB of stale layers → disk full → "unexpected EOF".

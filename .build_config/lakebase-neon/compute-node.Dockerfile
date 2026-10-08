@@ -120,12 +120,15 @@ ARG EXTENSIONS=all
 FROM registry-cbu.huawei.com/hce_docker/hce_${HCE_ARCH}:${HCE_IMAGE_TAG} AS build-deps
 ARG DEBIAN_VERSION=bookworm
 
-# Per-stage parallelism cap. BuildKit runs 10+ stages in parallel; without this
-# cap each make/cargo uses all cores → 160+ threads on 16 cores → OOM → node
-# reclamation. BUILD_JOBS=4 means ~40 threads total, manageable on 16U32G.
-ARG BUILD_JOBS=4
+# Per-stage parallelism caps (differentiated C/C++ vs Rust).
+# BuildKit runs 10+ stages in parallel. C/C++ (gcc) threads are light (~300 MB),
+# Rust (rustc) threads are heavy (~1 GB). Separate caps keep peak memory < 32 GB.
+#   C/C++: BUILD_JOBS=8  → make -j8, cmake --build -j8
+#   Rust:  CARGO_JOBS=4  → cargo uses CARGO_BUILD_JOBS env (no -j flag needed)
+ARG BUILD_JOBS=8
+ARG CARGO_JOBS=4
 ENV BUILD_JOBS=${BUILD_JOBS}
-ENV CARGO_BUILD_JOBS=${BUILD_JOBS}
+ENV CARGO_BUILD_JOBS=${CARGO_JOBS}
 
 # Internal HCE yum repo (see .build_config/lakebase-neon/hce.repo). sslverify=0
 # skips the https cert check for repo.huaweicloud.com. KEPT here (not removed)
@@ -1907,8 +1910,10 @@ RUN mkdir -p /home/nonroot/.cargo && \
 
 FROM registry-cbu.huawei.com/hce_docker/hce_${HCE_ARCH}:${HCE_IMAGE_TAG} AS pgbouncer
 
-ARG BUILD_JOBS=4
+ARG BUILD_JOBS=8
+ARG CARGO_JOBS=4
 ENV BUILD_JOBS=${BUILD_JOBS}
+ENV CARGO_BUILD_JOBS=${CARGO_JOBS}
 
 ENV RUSTUP_UPDATE_ROOT=http://rust.inhuawei.com/rustup-static/rustup
 ENV RUSTUP_DIST_SERVER=http://rust.inhuawei.com/rustup-static

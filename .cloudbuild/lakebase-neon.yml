@@ -38,6 +38,14 @@ parameters:
     type: string
     default: ""
     description: "构建缓存导出 ref (留空则不导出缓存), 如 registry-cbu.huawei.com/lakebase/neondatabase/buildcache-${IMAGE_TYPE}:latest"
+  - name: BUILD_JOBS
+    type: string
+    default: "8"
+    description: "C/C++ 编译并行度 (make -j, cmake), 每个 BuildKit stage 独立生效"
+  - name: CARGO_JOBS
+    type: string
+    default: "4"
+    description: "Rust 编译并行度 (cargo build/pgrx, 通过 CARGO_BUILD_JOBS 环境变量)"
 
 steps:
   PRE_BUILD:
@@ -414,7 +422,7 @@ steps:
               version_repo_path: /3rd/awscli/awscli-exe-linux-x86_64.zip|/3rd/awscli/awscli-exe-linux-aarch64.zip
   BUILD:
     - build_execute:
-        command: ARCH=${BUILD_ARCH} PG_VERSION=${PG_VERSION} CACHE_FROM=${CACHE_FROM} CACHE_TO=${CACHE_TO} sh .build_config/lakebase-neon/build.sh
+        command: ARCH=${BUILD_ARCH} PG_VERSION=${PG_VERSION} CACHE_FROM=${CACHE_FROM} CACHE_TO=${CACHE_TO} BUILD_JOBS=${BUILD_JOBS} CARGO_JOBS=${CARGO_JOBS} sh .build_config/lakebase-neon/build.sh
         check:
           auto: true
           mode: sync
