@@ -121,11 +121,12 @@ FROM registry-cbu.huawei.com/hce_docker/hce_${HCE_ARCH}:${HCE_IMAGE_TAG} AS buil
 ARG DEBIAN_VERSION=bookworm
 
 # Per-stage parallelism caps (differentiated C/C++ vs Rust).
-# BuildKit runs 10+ stages in parallel. C/C++ (gcc) threads are light (~300 MB),
-# Rust (rustc) threads are heavy (~1 GB). Separate caps keep peak memory < 32 GB.
-#   C/C++: BUILD_JOBS=8  → make -j8, cmake --build -j8
-#   Rust:  CARGO_JOBS=4  → cargo uses CARGO_BUILD_JOBS env (no -j flag needed)
-ARG BUILD_JOBS=8
+# BuildKit runs 10+ stages in parallel. Both default to 4 to stay safely within
+# 32G: 10 stages × 4 jobs ≈ 40 threads ≈ 28 GB peak. Tune BUILD_JOBS up on
+# larger machines once a stable baseline is established.
+#   C/C++: BUILD_JOBS  → make -j, cmake --build -j
+#   Rust:  CARGO_JOBS  → cargo uses CARGO_BUILD_JOBS env (no -j flag needed)
+ARG BUILD_JOBS=4
 ARG CARGO_JOBS=4
 ENV BUILD_JOBS=${BUILD_JOBS}
 ENV CARGO_BUILD_JOBS=${CARGO_JOBS}
@@ -1910,7 +1911,7 @@ RUN mkdir -p /home/nonroot/.cargo && \
 
 FROM registry-cbu.huawei.com/hce_docker/hce_${HCE_ARCH}:${HCE_IMAGE_TAG} AS pgbouncer
 
-ARG BUILD_JOBS=8
+ARG BUILD_JOBS=4
 ARG CARGO_JOBS=4
 ENV BUILD_JOBS=${BUILD_JOBS}
 ENV CARGO_BUILD_JOBS=${CARGO_JOBS}

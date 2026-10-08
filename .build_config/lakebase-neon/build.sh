@@ -114,11 +114,11 @@ export DOCKER_BUILDKIT="${DOCKER_BUILDKIT:-1}"
 # 16 cores → 160+ threads competing for 16 cores / 32G RAM → OOM → node
 # reclamation ("Agent was disconnected").
 #
-# C/C++ (gcc/cmake) threads are light (~300 MB each): allow 8 per stage.
-# Rust (rustc) threads are heavy  (~1 GB  each): allow 4 per stage.
-# Worst case: 6 C++ stages × 8 + 6 Rust stages × 4 = 72 threads ≈ 34 GB
-# — tight on 32G but C++ threads are smaller in practice, so ~28 GB typical.
-BUILD_JOBS="${BUILD_JOBS:-8}"    # C/C++ (make -j, cmake --build -j)
+# C/C++ (gcc/cmake) threads are light (~300 MB each), but plv8/v8 is heavier
+# (~1 GB). Rust (rustc) threads are heavy (~1 GB each).
+# Both default to 4: 10 stages × 4 = 40 threads ≈ 28 GB peak on 32G machines.
+# Tune up (C/C++=6/8) on larger machines once a stable baseline is established.
+BUILD_JOBS="${BUILD_JOBS:-4}"    # C/C++ (make -j, cmake --build -j)
 CARGO_JOBS="${CARGO_JOBS:-4}"    # Rust (cargo build/pgrx, via CARGO_BUILD_JOBS)
 echo "[build] BUILD_JOBS = ${BUILD_JOBS} (C/C++), CARGO_JOBS = ${CARGO_JOBS} (Rust)"
 
