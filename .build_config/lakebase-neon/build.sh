@@ -167,9 +167,6 @@ PRE_PULL_IMAGES=()
 PRE_PULL_IMAGES+=("registry-cbu.huawei.com/hce_docker/hce_${ARCH}:${HCE_IMAGE_TAG}")
 if [ "${IMAGE_TYPE}" = "storage" ] && [ -n "${BUILD_TOOLS_TAG:-}" ]; then
   PRE_PULL_IMAGES+=("registry-cbu.huawei.com/lakebase/neondatabase/build-tools:${BUILD_TOOLS_TAG}")
-  # List available build-tools tags for upgrade awareness
-  echo "[build] available build-tools tags:"
-  curl -k -s "https://registry-cbu.huawei.com/v2/lakebase/neondatabase/build-tools/tags/list" 2>/dev/null | head -5 || echo "[build] (failed to query registry)"
 fi
 
 NEED_INSECURE=0
