@@ -36,11 +36,11 @@ parameters:
     description: "构建缓存导入 ref (留空=禁用缓存; 填入 registry 镜像 ref 则 docker pull + --cache-from)"
   - name: BUILD_JOBS
     type: string
-    default: "6"
+    default: "8"
     description: "C/C++ 编译并行度 (make -j, cmake), 每个 BuildKit stage 独立生效"
   - name: CARGO_JOBS
     type: string
-    default: "3"
+    default: "4"
     description: "Rust 编译并行度 (cargo build/pgrx, 通过 CARGO_BUILD_JOBS 环境变量)"
 
 steps:
