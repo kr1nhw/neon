@@ -8,6 +8,8 @@ env:
     pool: cloudbuild-docker-public-cloud-gz-green-service-x86-32u128g
   cache: #workspace容器缓存配置
     - type: workspace
+    - type: binary
+      name: docker
 
 parameters:
   - name: version
