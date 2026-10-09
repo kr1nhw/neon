@@ -153,19 +153,32 @@ echo "[build] dockerfile  = ${DOCKERFILE}"
 echo "[build] buildkit    = ${DOCKER_BUILDKIT}"
 [ ${#CACHE_ARGS[@]} -gt 0 ] && echo "[build] cache-from  = ${CACHE_FROM:-}" || echo "[build] cache        = disabled (pooled build machines)"
 
-# ---- Pre-pull base image (workaround for BuildKit TLS resolver) ------------
+# ---- Pre-pull base images (workaround for BuildKit TLS resolver) -----------
 # BuildKit's embedded TLS resolver may reject the HCE registry's CN-only
 # certificate (x509: certificate relies on legacy Common Name field, use SANs
 # instead) even though the Docker daemon's puller accepts it via
 # insecure-registries in daemon.json (known BuildKit issue in some Docker
 # versions). Pre-pulling puts the image in the local store so BuildKit's
 # FROM resolves locally without a network call.
-BASE_IMAGE="registry-cbu.huawei.com/hce_docker/hce_${ARCH}:${HCE_IMAGE_TAG}"
-echo "[build] pre-pulling base image: ${BASE_IMAGE}"
-if ! docker pull "${BASE_IMAGE}" 2>&1 | tail -3; then
-  echo "[build] pre-pull failed; attempting to configure insecure-registry..."
-  # Try adding the registry to the daemon's insecure-registries list (needs
-  # root; CloudBuild agents may grant sudo to the build user).
+#
+# Collect ALL base images this Dockerfile uses (HCE + build-tools for storage).
+PRE_PULL_IMAGES=()
+PRE_PULL_IMAGES+=("registry-cbu.huawei.com/hce_docker/hce_${ARCH}:${HCE_IMAGE_TAG}")
+if [ "${IMAGE_TYPE}" = "storage" ] && [ -n "${BUILD_TOOLS_TAG:-}" ]; then
+  PRE_PULL_IMAGES+=("registry-cbu.huawei.com/lakebase/neondatabase/build-tools:${BUILD_TOOLS_TAG}")
+fi
+
+NEED_INSECURE=0
+for img in "${PRE_PULL_IMAGES[@]}"; do
+  echo "[build] pre-pulling: ${img}"
+  if ! docker pull "${img}" 2>&1 | tail -3; then
+    echo "[build] pre-pull failed for ${img}"
+    NEED_INSECURE=1
+  fi
+done
+
+if [ "${NEED_INSECURE}" = "1" ]; then
+  echo "[build] attempting to configure insecure-registry..."
   if sudo test -w /etc/docker 2>/dev/null; then
     sudo python3 -c "
 import json, sys
@@ -182,7 +195,9 @@ print('[build] added', reg, 'to insecure-registries')
 "
     sudo systemctl restart docker 2>/dev/null || sudo service docker restart 2>/dev/null || true
     sleep 3
-    docker pull "${BASE_IMAGE}" 2>&1 | tail -3 || true
+    for img in "${PRE_PULL_IMAGES[@]}"; do
+      docker pull "${img}" 2>&1 | tail -3 || true
+    done
   else
     echo "[build] no sudo access; if build fails with x509/SAN error, ask the"
     echo "[build] CloudBuild team to add registry-cbu.huawei.com to insecure-registries"
