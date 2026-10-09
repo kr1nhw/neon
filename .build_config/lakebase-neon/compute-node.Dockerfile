@@ -324,25 +324,14 @@ COPY --from=postgis-src /ext-src/ /ext-src/
 WORKDIR /ext-src/postgis-src
 RUN ./autogen.sh && \
     ./configure --without-raster && \
-    # --without-raster in postgis 3.5.0 doesn't fully exclude raster from
-    # 'make all'. The top-level GNUmakefile still lists raster as a build
-    # target, and raster/Makefile (line 71) has a rule to build
-    # ../raster/rt_pg/rtpostgis_upgrade.sql via cpp preprocessing of multiple
-    # SQL inputs. With make -j4, this causes a race condition where one job
-    # reads rtpostgis_upgrade.sql.in before another finishes writing it,
-    # causing intermittent exit code 2 failures.
-    #
-    # Fix: comprehensively neutralize ALL raster build paths:
-    # 1. Remove 'raster' from top-level GNUmakefile all/install targets
-    # 2. Stub every raster-related Makefile with no-op targets
-    sed -i '/^all:/s/\braster\b//g; /^install:/s/\braster\b//g; /^install-all:/s/\braster\b//g' GNUmakefile && \
-    for d in raster raster/rt_pg raster/loader raster/scripts \
-             extensions/postgis_raster; do \
-        if [ -d "$d" ]; then \
-            printf 'all:\ninstall:\nstaged-install:\nclean:\n' > "$d/Makefile"; \
-        fi; \
-    done && \
-    make -j ${BUILD_JOBS} && \
+    # postgis 3.5.0's --without-raster doesn't remove raster references from
+    # utils/Makefile (line 71), which calls 'make -C ../raster/rt_pg rtpostgis_upgrade.sql'.
+    # With make -j4, the cpp preprocessing of rtpostgis_upgrade.sql.in has a race
+    # condition (one job reads before another finishes writing). Using -j1 for
+    # the build step eliminates the race. Postgis is ~2min at j4, ~3min at j1,
+    # negligible impact on the overall 38min build. Install steps are file copies,
+    # safe to parallelize.
+    make -j1 && \
     make -j ${BUILD_JOBS} install && \
     make staged-install && \
     cd extensions/postgis && \
