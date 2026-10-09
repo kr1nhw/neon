@@ -116,11 +116,11 @@ export DOCKER_BUILDKIT="${DOCKER_BUILDKIT:-1}"
 #
 # C/C++ (gcc/cmake) threads are light (~300 MB each), but plv8/v8 is heavier
 # (~1 GB). Rust (rustc) threads are heavy (~1 GB each).
-# BUILD_JOBS=4: ~8 compile stages × 4 = 32 C/C++ threads ≈ 10 GB
-# CARGO_JOBS=2: ~4 cargo stages × 2 = 8 Rust threads ≈ 8 GB
-# Total ≈ 18 GB on 32G — safe headroom.
-BUILD_JOBS="${BUILD_JOBS:-4}"    # C/C++ (make -j, cmake --build -j)
-CARGO_JOBS="${CARGO_JOBS:-2}"    # Rust (cargo build/pgrx, via CARGO_BUILD_JOBS)
+# BUILD_JOBS=6: ~8 compile stages × 6 = 48 C/C++ threads ≈ 15 GB
+# CARGO_JOBS=3: ~4 cargo stages × 3 = 12 Rust threads ≈ 12 GB
+# Total ≈ 27 GB on 32G — tight but safe (not all stages peak simultaneously).
+BUILD_JOBS="${BUILD_JOBS:-6}"    # C/C++ (make -j, cmake --build -j)
+CARGO_JOBS="${CARGO_JOBS:-3}"    # Rust (cargo build/pgrx, via CARGO_BUILD_JOBS)
 echo "[build] BUILD_JOBS = ${BUILD_JOBS} (C/C++), CARGO_JOBS = ${CARGO_JOBS} (Rust)"
 
 # Clean residual Docker state from previous failed builds.

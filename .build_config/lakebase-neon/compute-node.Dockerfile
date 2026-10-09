@@ -121,15 +121,15 @@ FROM registry-cbu.huawei.com/hce_docker/hce_${HCE_ARCH}:${HCE_IMAGE_TAG} AS buil
 ARG DEBIAN_VERSION=bookworm
 
 # Per-stage parallelism caps (differentiated C/C++ vs Rust).
-# BuildKit runs 10+ stages in parallel. Both default to 4 to stay safely within
-# 32G: 10 stages × 4 jobs ≈ 40 threads ≈ 28 GB peak. Tune BUILD_JOBS up on
-# larger machines once a stable baseline is established.
+# BuildKit runs 10+ stages in parallel. BUILD_JOBS=6 / CARGO_JOBS=3 tuned for
+# 16U32G: ~8 C/C++ stages × 6 ≈ 48 threads (~15 GB) + ~4 Rust stages × 3 ≈ 12
+# threads (~12 GB) ≈ 27 GB peak (not all stages peak simultaneously).
 #   C/C++: BUILD_JOBS  → make -j, cmake --build -j
 #   Rust:  CARGO_JOBS  → cargo uses CARGO_BUILD_JOBS env (no -j flag needed)
-ARG BUILD_JOBS=4
-ARG CARGO_JOBS=2
-ENV BUILD_JOBS=${BUILD_JOBS:-4}
-ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-2}
+ARG BUILD_JOBS=6
+ARG CARGO_JOBS=3
+ENV BUILD_JOBS=${BUILD_JOBS:-6}
+ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-3}
 
 # Internal HCE yum repo (see .build_config/lakebase-neon/hce.repo). sslverify=0
 # skips the https cert check for repo.huaweicloud.com. KEPT here (not removed)
@@ -192,10 +192,10 @@ RUN --mount=type=cache,target=/var/cache/yum \
 #########################################################################################
 FROM build-deps AS pg-build
 ARG PG_VERSION
-ARG BUILD_JOBS=4
-ARG CARGO_JOBS=2
-ENV BUILD_JOBS=${BUILD_JOBS:-4}
-ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-2}
+ARG BUILD_JOBS=6
+ARG CARGO_JOBS=3
+ENV BUILD_JOBS=${BUILD_JOBS:-6}
+ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-3}
 COPY vendor/postgres-${PG_VERSION:?} postgres
 COPY compute/patches/postgres_fdw.patch .
 COPY compute/patches/pg_stat_statements_pg14-16.patch .
@@ -1093,8 +1093,8 @@ RUN make -j ${BUILD_JOBS} && \
 #
 #########################################################################################
 FROM build-deps AS build-deps-with-cargo
-ARG CARGO_JOBS=2
-ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-2}
+ARG CARGO_JOBS=3
+ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-3}
 
 ENV HOME=/home/nonroot
 ENV PATH="/home/nonroot/.cargo/bin:$PATH"
@@ -1125,11 +1125,11 @@ RUN mkdir -p /home/nonroot/.cargo && \
 #########################################################################################
 FROM pg-build AS pg-build-with-cargo
 ARG PG_VERSION
-ARG CARGO_JOBS=2
+ARG CARGO_JOBS=3
 
 ENV HOME=/home/nonroot
 ENV PATH="/home/nonroot/.cargo/bin:$PATH"
-ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-2}
+ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-3}
 # Set rustup mirrors for offline CI (env vars don't propagate via COPY --from)
 ENV RUSTUP_UPDATE_ROOT=http://rust.inhuawei.com/rustup-static/rustup
 ENV RUSTUP_DIST_SERVER=http://rust.inhuawei.com/rustup-static
@@ -1899,9 +1899,9 @@ FROM extensions-${EXTENSIONS} AS neon-pg-ext-build
 #########################################################################################
 FROM build-deps-with-cargo AS compute-tools
 ARG BUILD_TAG
-ARG CARGO_JOBS=2
+ARG CARGO_JOBS=3
 ENV BUILD_TAG=$BUILD_TAG
-ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-2}
+ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-3}
 
 USER nonroot
 # Copy entire project to get Cargo.* files with proper dependencies for the whole project
@@ -1932,10 +1932,10 @@ RUN mkdir -p /home/nonroot/.cargo && \
 
 FROM registry-cbu.huawei.com/hce_docker/hce_${HCE_ARCH}:${HCE_IMAGE_TAG} AS pgbouncer
 
-ARG BUILD_JOBS=4
-ARG CARGO_JOBS=2
-ENV BUILD_JOBS=${BUILD_JOBS:-4}
-ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-2}
+ARG BUILD_JOBS=6
+ARG CARGO_JOBS=3
+ENV BUILD_JOBS=${BUILD_JOBS:-6}
+ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-3}
 
 ENV RUSTUP_UPDATE_ROOT=http://rust.inhuawei.com/rustup-static/rustup
 ENV RUSTUP_DIST_SERVER=http://rust.inhuawei.com/rustup-static
