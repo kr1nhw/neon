@@ -425,12 +425,13 @@ steps:
           dangerouscmd:
             command: set proxy,git clone,bin/scp,bin/curl,bin/wget,bin/ssh,bin/mount,bin/rsync
   POST_BUILD:
-    # compute-node: PG_VERSION drives image name (compute-node-v17 / compute-node-v18)
-    # hwcloud_artifact only expands built-in vars (VERSION, CID_BUILD_TIME), not
-    # user-defined pipeline parameters (PG_VERSION). So we use `when:` conditions
-    # (which DO read pipeline parameters) to select the correct hardcoded image name.
+    # NOTE: when: conditions only reliably read IMAGE_TYPE (original pipeline param).
+    # PG_VERSION is a new param that CloudBuild when: context may not receive,
+    # causing conditions to fail and POST_BUILD to be silently skipped
+    # (metadataStatus: NO-RESULT). Keep IMAGE_TYPE-only conditions as original.
+    # Multi-version image name is handled by build.sh setting the tag, not here.
     - when:
-        condition: IMAGE_TYPE == 'compute' and PG_VERSION == 'v17'
+        condition: IMAGE_TYPE == 'compute'
         steps:
           - when:
               condition: not empty(build_type) and (build_type == 'release' or build_type == 'RELEASE')
@@ -446,23 +447,6 @@ steps:
                     version: '1.0'
                     image:
                       - registry-cbu.huawei.com/lakebase/neondatabase/compute-node-v17:${VERSION}.${CID_BUILD_TIME}
-    - when:
-        condition: IMAGE_TYPE == 'compute' and PG_VERSION == 'v18'
-        steps:
-          - when:
-              condition: not empty(build_type) and (build_type == 'release' or build_type == 'RELEASE')
-              steps:
-                - hwcloud_artifact:
-                    version: '1.0'
-                    image:
-                      - registry-cbu.huawei.com/lakebase/neondatabase/compute-node-v18:${VERSION}
-          - when:
-              condition: empty(build_type) or (build_type != 'release' and build_type != 'RELEASE')
-              steps:
-                - hwcloud_artifact:
-                    version: '1.0'
-                    image:
-                      - registry-cbu.huawei.com/lakebase/neondatabase/compute-node-v18:${VERSION}.${CID_BUILD_TIME}
     - when:
         condition: IMAGE_TYPE == 'storage'
         steps:
