@@ -126,6 +126,14 @@ BUILD_JOBS="${BUILD_JOBS:-8}"    # C/C++ (make -j, cmake --build -j)
 CARGO_JOBS="${CARGO_JOBS:-4}"    # Rust (cargo build/pgrx, via CARGO_BUILD_JOBS)
 echo "[build] BUILD_JOBS = ${BUILD_JOBS} (C/C++), CARGO_JOBS = ${CARGO_JOBS} (Rust)"
 
+# ---- diagnostic: check Docker daemon config (insecure-registry?) -----------
+echo "[build] --- docker daemon.json ---"
+cat /etc/docker/daemon.json 2>/dev/null || echo "[build] (no daemon.json found)"
+echo "[build] --- docker info (insecure registries) ---"
+docker info 2>/dev/null | grep -A5 -i "insecure" || echo "[build] (no insecure-registry configured)"
+echo "[build] --- docker version ---"
+docker version 2>/dev/null | head -10
+
 # Clean residual Docker state from previous failed builds.
 # Previous builds left 52.73GB of stale layers → disk full → "unexpected EOF".
 docker system prune -f 2>/dev/null || true
