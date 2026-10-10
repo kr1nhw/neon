@@ -1,14 +1,14 @@
 version: '2.0'
 
-# 父流水线：按 build_env 参数（x86|arm）选择对应架构的子流水线。
-# build_env 在触发流水线时手动指定（与 LakeBase-admin 的 retag 流水线一致）。
+# 父流水线：按 BUILD_ENV 参数（x86|arm）选择对应架构的子流水线。
+# BUILD_ENV 在触发流水线时手动指定（与 LakeBase-admin 的 retag 流水线一致）。
 # 每个子流水线 (lakebase-neon-x86.yml / lakebase-neon-arm.yml) 有独立的构建池、
 # 构建镜像和 POST_BUILD 镜像 tag 后缀 (.x86_64 / .aarch64)。
 #
 # 参数通过 CloudBuild 流水线参数传入，子流水线通过 ${param} 引用。
 
 parameters:
-  - name: build_env
+  - name: BUILD_ENV
     type: string
     default: "x86"
     description: "目标架构: x86|arm (触发流水线时指定, 决定使用 x86 或 arm 构建池)"
@@ -42,12 +42,12 @@ parameters:
     description: "Rust 编译并行度 (cargo build/pgrx, 通过 CARGO_BUILD_JOBS 环境变量)"
 
 buildflows:
-  # build_env 在触发流水线时手动指定: x86 走 x86 构建池, arm 走 arm 构建池
-  - condition: build_env == 'x86'
+  # BUILD_ENV 在触发流水线时手动指定: x86 走 x86 构建池, arm 走 arm 构建池
+  - condition: BUILD_ENV == 'x86'
     jobs:
       - job: lakebase-neon-x86
         build_ref: .cloudbuild/lakebase-neon-x86.yml
-  - condition: build_env == 'arm'
+  - condition: BUILD_ENV == 'arm'
     jobs:
       - job: lakebase-neon-arm
         build_ref: .cloudbuild/lakebase-neon-arm.yml
