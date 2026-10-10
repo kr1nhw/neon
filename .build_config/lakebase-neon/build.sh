@@ -143,7 +143,7 @@ cat /etc/docker/daemon.json 2>/dev/null || echo "[build] (no daemon.json found)"
 echo "[build] --- docker info (insecure registries) ---"
 docker info 2>/dev/null | grep -A5 -i "insecure" || echo "[build] (no insecure-registry configured)"
 echo "[build] --- docker version ---"
-docker version 2>/dev/null | head -10
+docker version 2>/dev/null | head -10 || true
 
 # Clean residual Docker state from previous failed builds.
 # Previous builds left 52.73GB of stale layers → disk full → "unexpected EOF".
