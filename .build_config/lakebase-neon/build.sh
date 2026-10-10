@@ -87,12 +87,29 @@ fi
 IMAGE_TYPE="${IMAGE_TYPE:-compute}"
 REGISTRY="registry-cbu.huawei.com/lakebase/neondatabase"
 
+# ---- BuildKit vs legacy builder --------------------------------------------
+# compute-node.Dockerfile uses --mount=type=cache for yum (9 directives) →
+#   requires BuildKit. HCE resolves locally with BuildKit (no x509).
+# storage / build_tool Dockerfiles have no --mount directives → use legacy
+#   builder (DOCKER_BUILDKIT=0), which respects Docker daemon's
+#   insecure-registries config → no x509/SAN issue with CN-only certs.
+case "${IMAGE_TYPE}" in
+  compute) export DOCKER_BUILDKIT="${DOCKER_BUILDKIT:-1}" ;;
+  *)       export DOCKER_BUILDKIT="${DOCKER_BUILDKIT:-0}" ;;
+esac
+
+# HCE image ref: local tag for BuildKit (local resolution), full ref for legacy
+if [ "${DOCKER_BUILDKIT}" = "1" ]; then
+  HCE_REF="${LOCAL_HCE_TAG}"
+else
+  HCE_REF="${HCE_BASE_IMAGE}"
+fi
+
 # ---- common base-image build-args (multi-arch) -----------------------------
-# HCE_BASE_IMAGE uses the local tag (retagged after pre-pull) so BuildKit
-# resolves from local store. TARGETARCH (GOARCH) drives the exporters stage's
-# per-arch sha256 selection.
+# HCE_BASE_IMAGE uses HCE_REF (local tag for BuildKit, full ref for legacy).
+# TARGETARCH (GOARCH) drives the exporters stage's per-arch sha256 selection.
 BASE_ARGS=(
-  --build-arg "HCE_BASE_IMAGE=${LOCAL_HCE_TAG}"
+  --build-arg "HCE_BASE_IMAGE=${HCE_REF}"
   --build-arg "TARGETARCH=${GOARCH}"
   --build-arg "BASE_IMAGE_SHA=${BASE_IMAGE_SHA:-}"
   --build-arg "DEBIAN_VERSION=bookworm"
@@ -111,7 +128,8 @@ case "${IMAGE_TYPE}" in
     TARGET_IMAGE="${REGISTRY}/neon:${IMAGE_TAG}"
     DOCKERFILE="${WORKSPACE}/.build_config/lakebase-neon/neon-storage.Dockerfile"
     BUILD_ARGS=("${BASE_ARGS[@]}")
-    BUILD_ARGS+=(--build-arg "BUILD_TOOLS_IMAGE=${LOCAL_BT_TAG}")
+    # Legacy builder: use full registry ref (respects insecure-registries)
+    BUILD_ARGS+=(--build-arg "BUILD_TOOLS_IMAGE=registry-cbu.huawei.com/lakebase/neondatabase/build-tools:${BUILD_TOOLS_TAG}")
     ;;
   build_tool)
     TARGET_IMAGE="${REGISTRY}/build-tools:${IMAGE_TAG}"
@@ -125,9 +143,6 @@ case "${IMAGE_TYPE}" in
     BUILD_ARGS=("${BASE_ARGS[@]}" --build-arg "PG_VERSION=${PG_VERSION}")
     ;;
 esac
-
-# ---- BuildKit (cache mounts, parallel multi-stage, TARGETARCH auto-inject) --
-export DOCKER_BUILDKIT="${DOCKER_BUILDKIT:-1}"
 
 # ---- Per-stage parallelism caps (differentiated C/C++ vs Rust) ------------
 # BuildKit runs 10+ stages in parallel. Without caps each make/cargo uses all
@@ -234,12 +249,12 @@ print('[build] added', reg, 'to insecure-registries')
   fi
 fi
 
-# Retag pre-pulled images to local names so BuildKit resolves them from the
-# local store (no registry metadata lookup → avoids x509/SAN error).
-echo "[build] retagging to local tags for BuildKit local resolution..."
-docker tag "${HCE_BASE_IMAGE}" "${LOCAL_HCE_TAG}" 2>/dev/null && echo "[build] tagged ${LOCAL_HCE_TAG}" || echo "[build] WARN: failed to tag ${LOCAL_HCE_TAG}"
-if [ "${IMAGE_TYPE}" = "storage" ]; then
-  docker tag "registry-cbu.huawei.com/lakebase/neondatabase/build-tools:${BUILD_TOOLS_TAG}" "${LOCAL_BT_TAG}" 2>/dev/null && echo "[build] tagged ${LOCAL_BT_TAG}" || echo "[build] WARN: failed to tag ${LOCAL_BT_TAG}"
+# Retag pre-pulled HCE to local tag (only needed for BuildKit, which doesn't
+# respect Docker daemon's insecure-registries for metadata resolution).
+# Legacy builder (DOCKER_BUILDKIT=0) respects insecure-registries natively.
+if [ "${DOCKER_BUILDKIT}" = "1" ]; then
+  echo "[build] retagging HCE to local tag for BuildKit local resolution..."
+  docker tag "${HCE_BASE_IMAGE}" "${LOCAL_HCE_TAG}" 2>/dev/null && echo "[build] tagged ${LOCAL_HCE_TAG}" || echo "[build] WARN: failed to tag ${LOCAL_HCE_TAG}"
 fi
 
 set -x
