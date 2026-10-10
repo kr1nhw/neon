@@ -27,6 +27,8 @@ params:
     value: "8"
   - name: CARGO_JOBS
     value: "4"
+  - name: BUILD_TOOLS_TAG
+    value: ""
 
 buildflows:
   # BUILD_ENV 在触发流水线时手动指定: x86 走 x86 构建池, arm 走 arm 构建池
