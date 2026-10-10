@@ -25,8 +25,7 @@
 #                                                              default: pinned)
 #
 # Opt-in build-speed enhancements (no effect when unset):
-#   DOCKER_BUILDKIT   force BuildKit on/off, defaults to 1 (cache mounts, parallel
-#                     multi-stage build, TARGETARCH auto-injection)
+#   DOCKER_BUILDKIT   force BuildKit on/off (auto: compute=1, storage/build_tool=0)
 #   CACHE_FROM        image ref for --cache-from (registry-backed build cache)
 #   CACHE_TO          image ref for --cache-to   (exported with mode=max)
 #   EXTRA_BUILD_ARGS  extra "--build-arg KEY=VAL" pairs, space-separated
@@ -89,7 +88,8 @@ REGISTRY="registry-cbu.huawei.com/lakebase/neondatabase"
 
 # ---- BuildKit vs legacy builder --------------------------------------------
 # compute-node.Dockerfile uses --mount=type=cache for yum (9 directives) →
-#   requires BuildKit. HCE resolves locally with BuildKit (no x509).
+#   requires BuildKit. HCE resolves locally after pre-pull on x86; ARM needs
+#   the local-tag retag workaround (BuildKit TLS resolver ignores insecure-regs).
 # storage / build_tool Dockerfiles have no --mount directives → use legacy
 #   builder (DOCKER_BUILDKIT=0), which respects Docker daemon's
 #   insecure-registries config → no x509/SAN issue with CN-only certs.
@@ -98,8 +98,12 @@ case "${IMAGE_TYPE}" in
   *)       export DOCKER_BUILDKIT="${DOCKER_BUILDKIT:-0}" ;;
 esac
 
-# HCE image ref: local tag for BuildKit (local resolution), full ref for legacy
-if [ "${DOCKER_BUILDKIT}" = "1" ]; then
+# HCE image ref for BuildKit: on ARM, use local tag (BuildKit's TLS resolver
+# doesn't respect insecure-registries → x509 on CN-only certs). On x86, use the
+# full registry ref directly (x86 BuildKit resolves it locally after pre-pull;
+# the local-tag workaround was only needed for ARM). Legacy builder always uses
+# the full registry ref (it respects insecure-registries natively).
+if [ "${DOCKER_BUILDKIT}" = "1" ] && [ "${ARCH}" = "aarch64" ]; then
   HCE_REF="${LOCAL_HCE_TAG}"
 else
   HCE_REF="${HCE_BASE_IMAGE}"
@@ -249,11 +253,12 @@ print('[build] added', reg, 'to insecure-registries')
   fi
 fi
 
-# Retag pre-pulled HCE to local tag (only needed for BuildKit, which doesn't
-# respect Docker daemon's insecure-registries for metadata resolution).
-# Legacy builder (DOCKER_BUILDKIT=0) respects insecure-registries natively.
-if [ "${DOCKER_BUILDKIT}" = "1" ]; then
-  echo "[build] retagging HCE to local tag for BuildKit local resolution..."
+# Retag pre-pulled HCE to local tag (ARM + BuildKit only). ARM BuildKit's TLS
+# resolver doesn't respect insecure-registries → needs local tag for local
+# resolution. x86 BuildKit and legacy builder resolve the full registry ref
+# fine (x86: fresh pull resolves locally; legacy: respects insecure-registries).
+if [ "${DOCKER_BUILDKIT}" = "1" ] && [ "${ARCH}" = "aarch64" ]; then
+  echo "[build] retagging HCE to local tag for ARM BuildKit local resolution..."
   docker tag "${HCE_BASE_IMAGE}" "${LOCAL_HCE_TAG}" 2>/dev/null && echo "[build] tagged ${LOCAL_HCE_TAG}" || echo "[build] WARN: failed to tag ${LOCAL_HCE_TAG}"
 fi
 
