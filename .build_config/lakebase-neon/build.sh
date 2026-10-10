@@ -70,6 +70,12 @@ case "${ARCH}" in
 esac
 echo "[build] HCE_BASE_IMAGE = ${HCE_BASE_IMAGE}"
 
+# Local tags: after pre-pulling, images are retagged to these local names so
+# BuildKit resolves them from the local store (no registry metadata lookup →
+# no x509/SAN error on CN-only certs, a known BuildKit bug in Docker 18.09).
+LOCAL_HCE_TAG="lakebase-hce:${ARCH}"
+LOCAL_BT_TAG="lakebase-bt:${BUILD_TOOLS_TAG}"
+
 # ---- image tag: release => version+arch; otherwise version+timestamp+arch ---
 # Arch suffix ensures x86 and ARM images have distinct tags in the registry.
 if [ "${build_type:-}" = "release" ]; then
@@ -82,10 +88,11 @@ IMAGE_TYPE="${IMAGE_TYPE:-compute}"
 REGISTRY="registry-cbu.huawei.com/lakebase/neondatabase"
 
 # ---- common base-image build-args (multi-arch) -----------------------------
-# HCE_BASE_IMAGE is the full image ref (arch-specific). TARGETARCH (GOARCH)
-# drives the exporters stage's per-arch sha256 selection.
+# HCE_BASE_IMAGE uses the local tag (retagged after pre-pull) so BuildKit
+# resolves from local store. TARGETARCH (GOARCH) drives the exporters stage's
+# per-arch sha256 selection.
 BASE_ARGS=(
-  --build-arg "HCE_BASE_IMAGE=${HCE_BASE_IMAGE}"
+  --build-arg "HCE_BASE_IMAGE=${LOCAL_HCE_TAG}"
   --build-arg "TARGETARCH=${GOARCH}"
   --build-arg "BASE_IMAGE_SHA=${BASE_IMAGE_SHA:-}"
   --build-arg "DEBIAN_VERSION=bookworm"
@@ -104,7 +111,7 @@ case "${IMAGE_TYPE}" in
     TARGET_IMAGE="${REGISTRY}/neon:${IMAGE_TAG}"
     DOCKERFILE="${WORKSPACE}/.build_config/lakebase-neon/neon-storage.Dockerfile"
     BUILD_ARGS=("${BASE_ARGS[@]}")
-    [ -n "${BUILD_TOOLS_TAG:-}" ] && BUILD_ARGS+=(--build-arg "BUILD_TOOLS_TAG=${BUILD_TOOLS_TAG}")
+    BUILD_ARGS+=(--build-arg "BUILD_TOOLS_IMAGE=${LOCAL_BT_TAG}")
     ;;
   build_tool)
     TARGET_IMAGE="${REGISTRY}/build-tools:${IMAGE_TAG}"
@@ -225,6 +232,14 @@ print('[build] added', reg, 'to insecure-registries')
     echo "[build] CloudBuild team to add registry-cbu.huawei.com to insecure-registries"
     echo "[build] in /etc/docker/daemon.json on this build machine."
   fi
+fi
+
+# Retag pre-pulled images to local names so BuildKit resolves them from the
+# local store (no registry metadata lookup → avoids x509/SAN error).
+echo "[build] retagging to local tags for BuildKit local resolution..."
+docker tag "${HCE_BASE_IMAGE}" "${LOCAL_HCE_TAG}" 2>/dev/null && echo "[build] tagged ${LOCAL_HCE_TAG}" || echo "[build] WARN: failed to tag ${LOCAL_HCE_TAG}"
+if [ "${IMAGE_TYPE}" = "storage" ]; then
+  docker tag "registry-cbu.huawei.com/lakebase/neondatabase/build-tools:${BUILD_TOOLS_TAG}" "${LOCAL_BT_TAG}" 2>/dev/null && echo "[build] tagged ${LOCAL_BT_TAG}" || echo "[build] WARN: failed to tag ${LOCAL_BT_TAG}"
 fi
 
 set -x

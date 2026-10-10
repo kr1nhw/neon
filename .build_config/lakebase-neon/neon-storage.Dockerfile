@@ -10,6 +10,9 @@ ARG DEBIAN_FLAVOR=${DEBIAN_VERSION}-slim
 # build-tools image tag (was hardcoded 1.0.1.20260819155750 in 3 stages). build.sh
 # passes BUILD_TOOLS_TAG; default keeps the previously-pinned tag.
 ARG BUILD_TOOLS_TAG=1.0.1.20260819155750
+# BUILD_TOOLS_IMAGE: full image ref for the build-tools base (3 stages use it).
+# build.sh retags the pre-pulled image to a local name to avoid BuildKit x509.
+ARG BUILD_TOOLS_IMAGE=registry-cbu.huawei.com/lakebase/neondatabase/build-tools:${BUILD_TOOLS_TAG}
 # Multi-arch: HCE_BASE_IMAGE is the full image ref (arch-specific), passed by
 # build.sh for the final runtime stage.
 ARG HCE_BASE_IMAGE=registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1
@@ -49,7 +52,7 @@ ARG BASE_IMAGE_SHA=debian:${DEBIAN_FLAVOR}
 # - Use cargo chef to build all rust dependencies
 
 # 1. Build all postgres versions
-FROM registry-cbu.huawei.com/lakebase/neondatabase/build-tools:${BUILD_TOOLS_TAG} AS pg-build
+FROM ${BUILD_TOOLS_IMAGE} AS pg-build
 ARG BUILD_JOBS=8
 ARG CARGO_JOBS=4
 ENV BUILD_JOBS=${BUILD_JOBS:-8}
@@ -69,7 +72,7 @@ RUN set -e \
     && make -j ${BUILD_JOBS} -s postgres
 
 # 2. Prepare cargo-chef recipe
-FROM registry-cbu.huawei.com/lakebase/neondatabase/build-tools:${BUILD_TOOLS_TAG} AS plan
+FROM ${BUILD_TOOLS_IMAGE} AS plan
 WORKDIR /home/nonroot
 
 COPY --chown=nonroot . .
@@ -100,7 +103,7 @@ ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 RUN cargo chef prepare --recipe-path recipe.json
 
 # Main build image
-FROM registry-cbu.huawei.com/lakebase/neondatabase/build-tools:${BUILD_TOOLS_TAG} AS build
+FROM ${BUILD_TOOLS_IMAGE} AS build
 WORKDIR /home/nonroot
 ARG GIT_VERSION=local
 ARG BUILD_TAG
