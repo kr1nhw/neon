@@ -19,7 +19,8 @@
 #                                                              compute only)
 #   ARCH             x86_64 | aarch64                          (default: uname -m)
 #   BASE_IMAGE_SHA   base image digest (forwarded to the Dockerfile)
-#   HCE_IMAGE_TAG    HCE base image tag                        (default: 2.0.2607.1)
+#   HCE_BASE_IMAGE   full HCE base image ref, arch-specific (build.sh auto-selects
+#                    per ARCH; override only for testing)
 #   BUILD_TOOLS_TAG  build-tools image tag                    (storage only;
 #                                                              default: pinned)
 #
@@ -55,8 +56,19 @@ echo "[build] arch=${ARCH} (goarch=${GOARCH})"
 
 # ---- PG version (compute only; v14..v17 now, v18 when introduced) -----------
 PG_VERSION="${PG_VERSION:-v17}"
-HCE_IMAGE_TAG="${HCE_IMAGE_TAG:-2.0.2607.1}"
 BUILD_TOOLS_TAG="${BUILD_TOOLS_TAG:-1.0.1.20260819155750}"
+
+# ---- HCE base image (arch-specific full image ref) -------------------------
+# x86 and ARM use different registry paths / naming conventions:
+#   x86_64:  registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1
+#   aarch64: registry-cbu.huawei.com/fuxi-build-env/30-scaffold/hce2:nobuildbox.52390909.aarch64
+case "${ARCH}" in
+  x86_64)
+    HCE_BASE_IMAGE="${HCE_BASE_IMAGE:-registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1}" ;;
+  aarch64)
+    HCE_BASE_IMAGE="${HCE_BASE_IMAGE:-registry-cbu.huawei.com/fuxi-build-env/30-scaffold/hce2:nobuildbox.52390909.aarch64}" ;;
+esac
+echo "[build] HCE_BASE_IMAGE = ${HCE_BASE_IMAGE}"
 
 # ---- image tag: release => version+arch; otherwise version+timestamp+arch ---
 # Arch suffix ensures x86 and ARM images have distinct tags in the registry.
@@ -70,11 +82,10 @@ IMAGE_TYPE="${IMAGE_TYPE:-compute}"
 REGISTRY="registry-cbu.huawei.com/lakebase/neondatabase"
 
 # ---- common base-image build-args (multi-arch) -----------------------------
-# HCE base images are named hce_x86_64 / hce_aarch64; TARGETARCH (GOARCH) drives
-# the exporters stage's per-arch sha256 selection.
+# HCE_BASE_IMAGE is the full image ref (arch-specific). TARGETARCH (GOARCH)
+# drives the exporters stage's per-arch sha256 selection.
 BASE_ARGS=(
-  --build-arg "HCE_ARCH=${ARCH}"
-  --build-arg "HCE_IMAGE_TAG=${HCE_IMAGE_TAG}"
+  --build-arg "HCE_BASE_IMAGE=${HCE_BASE_IMAGE}"
   --build-arg "TARGETARCH=${GOARCH}"
   --build-arg "BASE_IMAGE_SHA=${BASE_IMAGE_SHA:-}"
   --build-arg "DEBIAN_VERSION=bookworm"
@@ -174,7 +185,7 @@ echo "[build] buildkit    = ${DOCKER_BUILDKIT}"
 #
 # Collect ALL base images this Dockerfile uses (HCE + build-tools for storage).
 PRE_PULL_IMAGES=()
-PRE_PULL_IMAGES+=("registry-cbu.huawei.com/hce_docker/hce_${ARCH}:${HCE_IMAGE_TAG}")
+PRE_PULL_IMAGES+=("${HCE_BASE_IMAGE}")
 if [ "${IMAGE_TYPE}" = "storage" ] && [ -n "${BUILD_TOOLS_TAG:-}" ]; then
   PRE_PULL_IMAGES+=("registry-cbu.huawei.com/lakebase/neondatabase/build-tools:${BUILD_TOOLS_TAG}")
 fi

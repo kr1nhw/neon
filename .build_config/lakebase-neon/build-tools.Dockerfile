@@ -30,12 +30,11 @@
 ARG RUSTUP_DIST_SERVER=https://internal-rust
 ARG RUSTUP_UPDATE_ROOT=https://internal-rust/rustup
 ARG CARGO_REGISTRY_URL=sparse+https://internal-rust/crates/
-# Multi-arch: HCE base images are tagged hce_x86_64 / hce_aarch64. build.sh passes
-# HCE_ARCH (x86_64|aarch64) + HCE_IMAGE_TAG. Default keeps the previous x86 build.
-ARG HCE_ARCH=x86_64
-ARG HCE_IMAGE_TAG=2.0.2607.1
+# Multi-arch: HCE_BASE_IMAGE is the full image ref (arch-specific), passed by
+# build.sh. Default keeps the previous x86 build.
+ARG HCE_BASE_IMAGE=registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1
 
-FROM registry-cbu.huawei.com/hce_docker/hce_${HCE_ARCH}:${HCE_IMAGE_TAG} AS build_tools
+FROM ${HCE_BASE_IMAGE} AS build_tools
 
 ARG RUSTUP_DIST_SERVER
 ARG RUSTUP_UPDATE_ROOT

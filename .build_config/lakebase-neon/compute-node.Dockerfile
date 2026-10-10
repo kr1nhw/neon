@@ -83,11 +83,10 @@ ARG PG_VERSION
 ARG BUILD_TAG
 ARG DEBIAN_VERSION=bookworm
 ARG DEBIAN_FLAVOR=${DEBIAN_VERSION}-slim
-# Multi-arch: HCE base images are tagged hce_x86_64 / hce_aarch64. build.sh passes
-# HCE_ARCH (x86_64|aarch64) + HCE_IMAGE_TAG; TARGETARCH (amd64|arm64) drives the
-# exporters stage's per-arch sha256 selection. Defaults keep the previous x86 build.
-ARG HCE_ARCH=x86_64
-ARG HCE_IMAGE_TAG=2.0.2607.1
+# Multi-arch: HCE_BASE_IMAGE is the full image ref (arch-specific), passed by
+# build.sh; TARGETARCH (amd64|arm64) drives the exporters stage's per-arch
+# sha256 selection. Default keeps the previous x86 build.
+ARG HCE_BASE_IMAGE=registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1
 
 # Here are the INDEX DIGESTS for the images we use.
 # You can get them following next steps for now:
@@ -117,7 +116,7 @@ ARG EXTENSIONS=all
 # Layer "build-deps"
 #
 #########################################################################################
-FROM registry-cbu.huawei.com/hce_docker/hce_${HCE_ARCH}:${HCE_IMAGE_TAG} AS build-deps
+FROM ${HCE_BASE_IMAGE} AS build-deps
 ARG DEBIAN_VERSION=bookworm
 
 # Per-stage parallelism caps (differentiated C/C++ vs Rust).
@@ -1930,7 +1929,7 @@ RUN mkdir -p /home/nonroot/.cargo && \
 #
 #########################################################################################
 
-FROM registry-cbu.huawei.com/hce_docker/hce_${HCE_ARCH}:${HCE_IMAGE_TAG} AS pgbouncer
+FROM ${HCE_BASE_IMAGE} AS pgbouncer
 
 ARG BUILD_JOBS=8
 ARG CARGO_JOBS=4
@@ -2120,7 +2119,7 @@ ENV PG_VERSION=${PG_VERSION:?}
 # Put it all together into the final image
 #
 #########################################################################################
-FROM registry-cbu.huawei.com/hce_docker/hce_${HCE_ARCH}:${HCE_IMAGE_TAG}
+FROM ${HCE_BASE_IMAGE}
 ARG DEBIAN_VERSION=bookworm
 
 ENV RUSTUP_UPDATE_ROOT=http://rust.inhuawei.com/rustup-static/rustup

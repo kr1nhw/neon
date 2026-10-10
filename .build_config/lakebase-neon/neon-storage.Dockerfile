@@ -10,10 +10,9 @@ ARG DEBIAN_FLAVOR=${DEBIAN_VERSION}-slim
 # build-tools image tag (was hardcoded 1.0.1.20260819155750 in 3 stages). build.sh
 # passes BUILD_TOOLS_TAG; default keeps the previously-pinned tag.
 ARG BUILD_TOOLS_TAG=1.0.1.20260819155750
-# Multi-arch: HCE base images are tagged hce_x86_64 / hce_aarch64. build.sh passes
-# HCE_ARCH (x86_64|aarch64) + HCE_IMAGE_TAG for the final runtime stage.
-ARG HCE_ARCH=x86_64
-ARG HCE_IMAGE_TAG=2.0.2607.1
+# Multi-arch: HCE_BASE_IMAGE is the full image ref (arch-specific), passed by
+# build.sh for the final runtime stage.
+ARG HCE_BASE_IMAGE=registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1
 
 # Internal apt mirror for the runtime stage (same mirror the build-tools base
 # image uses). The final stage is a fresh debian slim with no public-internet
@@ -159,14 +158,13 @@ RUN \
     && make -j ${BUILD_JOBS} -s neon-pg-ext
 
 # Assemble the final image
-# Base image: HCE 2.0 (registry-cbu.huawei.com/hce_docker/hce_${HCE_ARCH}:${HCE_IMAGE_TAG}),
+# Base image: HCE 2.0 (HCE_BASE_IMAGE, arch-specific full ref passed by build.sh),
 # replacing the externally-imported debian:bookworm-slim (non-compliant), the
-# same base used by compute-node.Dockerfile. registry-cbu/hce_docker is pullable
+# same base used by compute-node.Dockerfile. registry-cbu is pullable
 # by the build daemon, so no re-tag/push is needed. HCE is RPM-based: COPY an
 # internal HCE yum repo (.build_config/lakebase-neon/hce.repo), install runtime
 # libs with yum, then drop the repo. Package names follow the *-devel convention.
-# HCE_ARCH (x86_64|aarch64) selects the matching arch image.
-FROM registry-cbu.huawei.com/hce_docker/hce_${HCE_ARCH}:${HCE_IMAGE_TAG}
+FROM ${HCE_BASE_IMAGE}
 ARG DEBIAN_VERSION
 WORKDIR /data
 
