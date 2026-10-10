@@ -7,39 +7,26 @@ version: '2.0'
 #
 # 参数通过 CloudBuild 流水线参数传入，子流水线通过 ${param} 引用。
 
-parameters:
+env:
+  label: Fuxi-Build-x86-euler2.10-vpc-nat
+
+params:
   - name: BUILD_ENV
-    type: string
-    default: "x86"
-    description: "目标架构: x86|arm (触发流水线时指定, 决定使用 x86 或 arm 构建池)"
+    value: x86
   - name: version
-    type: string
-    default: ""
-    description: "基础版本号"
+    value: ""
   - name: build_type
-    type: string
-    default: ""
-    description: "构建类型: 空/snapshot=版本号+时间戳, release=仅版本号"
+    value: ""
   - name: IMAGE_TYPE
-    type: string
-    default: "compute"
-    description: "构建镜像类型: compute|storage|build_tool"
+    value: compute
   - name: PG_VERSION
-    type: string
-    default: "v17"
-    description: "PostgreSQL 大版本: v14|v15|v16|v17 (后续 v18), 仅 compute 生效"
+    value: v17
   - name: CACHE_FROM
-    type: string
-    default: ""
-    description: "构建缓存导入 ref (留空=禁用缓存; 填入 registry 镜像 ref 则 docker pull + --cache-from)"
+    value: ""
   - name: BUILD_JOBS
-    type: string
-    default: "8"
-    description: "C/C++ 编译并行度 (make -j, cmake), 每个 BuildKit stage 独立生效"
+    value: "8"
   - name: CARGO_JOBS
-    type: string
-    default: "4"
-    description: "Rust 编译并行度 (cargo build/pgrx, 通过 CARGO_BUILD_JOBS 环境变量)"
+    value: "4"
 
 buildflows:
   # BUILD_ENV 在触发流水线时手动指定: x86 走 x86 构建池, arm 走 arm 构建池
