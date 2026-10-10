@@ -58,11 +58,12 @@ PG_VERSION="${PG_VERSION:-v17}"
 HCE_IMAGE_TAG="${HCE_IMAGE_TAG:-2.0.2607.1}"
 BUILD_TOOLS_TAG="${BUILD_TOOLS_TAG:-1.0.1.20260819155750}"
 
-# ---- image tag: release => version; otherwise version+timestamp -------------
+# ---- image tag: release => version+arch; otherwise version+timestamp+arch ---
+# Arch suffix ensures x86 and ARM images have distinct tags in the registry.
 if [ "${build_type:-}" = "release" ]; then
-  IMAGE_TAG="${VERSION}"
+  IMAGE_TAG="${VERSION}.${ARCH}"
 else
-  IMAGE_TAG="${VERSION}.${CID_BUILD_TIME}"
+  IMAGE_TAG="${VERSION}.${CID_BUILD_TIME}.${ARCH}"
 fi
 
 IMAGE_TYPE="${IMAGE_TYPE:-compute}"
