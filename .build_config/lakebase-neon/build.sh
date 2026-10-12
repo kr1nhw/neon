@@ -55,7 +55,16 @@ echo "[build] arch=${ARCH} (goarch=${GOARCH})"
 
 # ---- PG version (compute only; v14..v17 now, v18 when introduced) -----------
 PG_VERSION="${PG_VERSION:-v17}"
-BUILD_TOOLS_TAG="${BUILD_TOOLS_TAG:-1.0.1.20260928094153}"
+
+# ---- build-tools tag (arch-specific default; override via BUILD_TOOLS_TAG) ----
+# storage build uses build-tools as its base image (3 FROM stages). The tag must
+# match the arch of the build host. When BUILD_TOOLS_TAG is not explicitly set,
+# default to the latest known-good build-tools tag per arch (update after
+# rebuilding build-tools).
+case "${ARCH}" in
+  x86_64)  BUILD_TOOLS_TAG="${BUILD_TOOLS_TAG:-1.0.0.SNAPSHOT.20261012170938.x86_64}" ;;
+  aarch64) BUILD_TOOLS_TAG="${BUILD_TOOLS_TAG:-1.0.0.SNAPSHOT.20261012173238.aarch64}" ;;
+esac
 
 # ---- HCE base image (arch-specific full image ref) -------------------------
 # x86 and ARM use different registry paths / naming conventions:

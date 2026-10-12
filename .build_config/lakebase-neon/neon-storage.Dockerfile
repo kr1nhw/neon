@@ -7,9 +7,9 @@ ARG IMAGE=build-tools
 ARG TAG=pinned
 ARG DEBIAN_VERSION=bookworm
 ARG DEBIAN_FLAVOR=${DEBIAN_VERSION}-slim
-# build-tools image tag (was hardcoded 1.0.1.20260819155750 in 3 stages). build.sh
-# passes BUILD_TOOLS_TAG; default keeps the previously-pinned tag.
-ARG BUILD_TOOLS_TAG=1.0.1.20260819155750
+# build-tools image tag. build.sh passes BUILD_TOOLS_TAG (arch-specific default
+# if not explicitly set); this ARG default is a fallback for manual builds only.
+ARG BUILD_TOOLS_TAG=1.0.0.SNAPSHOT.20261012170938.x86_64
 # BUILD_TOOLS_IMAGE: full image ref for the build-tools base (3 stages use it).
 # build.sh retags the pre-pulled image to a local name to avoid BuildKit x509.
 ARG BUILD_TOOLS_IMAGE=registry-cbu.huawei.com/lakebase/neondatabase/build-tools:${BUILD_TOOLS_TAG}
