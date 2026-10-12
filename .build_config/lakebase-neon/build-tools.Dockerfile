@@ -53,9 +53,10 @@ RUN useradd -ms /bin/bash nonroot -b /home
 # Package names map Debian *-dev -> HCE/openEuler *-devel; build-essential ->
 # gcc/gcc-c++/make; netcat-openbsd -> nmap-ncat; openssh-client -> openssh-clients;
 # clang -> clang-devel (pulls the clang binary + libclang.so for any bindgen).
-# xxhash-devel/parallel/lld are not in HCE's slim base/updates; lld is installed
-# from the openEuler everything repo (ABI-compatible with HCE 2.0). xxhash-devel
-# and parallel are not needed for the storage build → dropped.
+# xxhash-devel/parallel/lld are not in HCE's slim base/updates; lld is tried
+# from the openEuler everything repo, and if not found, falls back to rust-lld
+# (bundled in rustup's llvm-tools component, symlinked as ld.lld below).
+# xxhash-devel and parallel are not needed for the storage build → dropped.
 # --allowerasing/--nobest tolerate version/availability quirks (same as compute-node).
 RUN yum makecache && \
     yum install -y --allowerasing --nobest \
@@ -105,10 +106,7 @@ RUN yum makecache && \
         clang-devel \
         llvm \
     && (yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol lld \
-        || yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol llvm-lld \
-        || yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol lld-devel \
-        || (echo "--- yum provides */ld.lld ---" && yum provides '*/ld.lld' 2>/dev/null || true) \
-        || echo "WARN: lld not found in any repo; storage Rust build needs -fuse-ld=lld") \
+        || echo "WARN: lld not in HCE/oe repos; will use rust-lld from llvm-tools instead") \
     && yum clean all && rm -rf /var/cache/yum /tmp/* /var/tmp/* && \
     # Ensure unversioned clang/lld symlinks exist (no-op if the packages already
     # provide them; strips a -<ver> suffix like /usr/bin/clang-14 -> /usr/bin/clang).
@@ -178,6 +176,12 @@ RUN curl -sSfO http://rust.inhuawei.com/rustup-static/rustup-init.sh && \
     rustup component add llvm-tools rustfmt clippy && \
     cargo install cargo-auditable --locked --version "${CARGO_AUDITABLE_VERSION}" && \
     cargo install cargo-chef --locked --version "${CARGO_CHEF_VERSION}" && \
+    # If system lld is unavailable (HCE has no lld package), create ld.lld symlink
+    # from rust-lld (bundled in llvm-tools). storage RUSTFLAGS use -fuse-ld=lld,
+    # which makes clang look for ld.lld in PATH.
+    command -v ld.lld >/dev/null 2>&1 || \
+        ln -sf "$(find "$RUSTUP_HOME" -name rust-lld | head -1)" \
+        /home/nonroot/.cargo/bin/ld.lld && \
     rm -rf /home/nonroot/.cargo/registry /home/nonroot/.cargo/git
 
 # Sanity: show what we got
@@ -185,6 +189,6 @@ RUN whoami && \
     cargo --version --verbose && \
     rustc --version --verbose && \
     clang --version && \
-    (ld.lld --version 2>/dev/null || echo "WARN: ld.lld not found; storage build will need it for -fuse-ld=lld") && \
+    ld.lld --version && \
     protoc --version && \
     ls /usr/local/icu/lib/libicuuc.a
