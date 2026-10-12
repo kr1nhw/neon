@@ -297,3 +297,21 @@ docker build \
   -f "${DOCKERFILE}" \
   -t "${TARGET_IMAGE}" \
   "${WORKSPACE}"
+
+# Tag a fixed cache tag locally so POST_BUILD's hwcloud_artifact can push it.
+# The cache tag (e.g. neon:cache.x86_64) is listed in the yml's POST_BUILD
+# alongside the timestamped tag; hwcloud_artifact checks local existence via
+# `docker images -q` before pushing, so the tag must exist locally.
+# build_tool has no cache tag (single-stage, no cache benefit).
+case "${IMAGE_TYPE}" in
+  compute)
+    CACHE_TAG="${REGISTRY}/compute-node-${PG_VERSION}:cache.${ARCH}" ;;
+  storage)
+    CACHE_TAG="${REGISTRY}/neon:cache.${ARCH}" ;;
+  *)
+    CACHE_TAG="" ;;
+esac
+if [ -n "${CACHE_TAG}" ]; then
+  docker tag "${TARGET_IMAGE}" "${CACHE_TAG}"
+  echo "[build] tagged cache: ${CACHE_TAG}"
+fi
