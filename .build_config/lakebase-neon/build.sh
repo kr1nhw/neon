@@ -26,7 +26,9 @@
 #
 # Opt-in build-speed enhancements (no effect when unset):
 #   DOCKER_BUILDKIT   force BuildKit on/off (auto: compute=1, storage/build_tool=0)
-#   CACHE_FROM        image ref for --cache-from (registry-backed build cache)
+#   CACHE_FROM        image ref for --cache-from (auto-derived if unset; the
+#                     previous build's image in the registry is used as cache
+#                     source; set to "none" to force a full rebuild)
 #   CACHE_TO          image ref for --cache-to   (exported with mode=max)
 #   EXTRA_BUILD_ARGS  extra "--build-arg KEY=VAL" pairs, space-separated
 #
@@ -175,18 +177,43 @@ docker version 2>/dev/null | head -10 || true
 # Previous builds left 52.73GB of stale layers → disk full → "unexpected EOF".
 docker system prune -f 2>/dev/null || true
 
-# ---- optional registry-backed build cache ---------------------------------
-# NOTE: CloudBuild uses pooled build machines — each build likely lands on a
-# different machine, so local Docker cache (tagged images) does NOT survive
-# across builds. Registry-backed cache would be ideal but docker build (not
-# buildx) does NOT support --cache-to, and manually pushing a cache image
-# caused metadataStatus: NO-RESULT in build #17. Therefore cache is disabled
-# by default; set CACHE_FROM to a registry image ref to opt in.
+# ---- registry-backed build cache (previous image as cache source) ----------
+# CloudBuild uses pooled build machines — each build lands on a different
+# machine, so local Docker cache does NOT survive across builds. The solution:
+# use the PREVIOUS build's image (already in the registry) as --cache-from.
+# BuildKit compares layer-by-layer history; unchanged layers (pg-build,
+# cargo-chef-cook, V8/onnxruntime) are reused, only neon source is rebuilt.
+#
+# Cache is OPT-IN: set CACHE_FROM=<image-ref> to use it, or leave empty for a
+# full rebuild. If not set, we auto-derive a stable tag pointing to the last
+# pushed image for this IMAGE_TYPE+ARCH. Set CACHE_FROM=none to disable.
+if [ -z "${CACHE_FROM+x}" ] && [ "${DOCKER_BUILDKIT}" = "1" ]; then
+  case "${IMAGE_TYPE}" in
+    compute)
+      CACHE_FROM="${REGISTRY}/compute-node-${PG_VERSION}:${VERSION}.${ARCH}" ;;
+    storage)
+      CACHE_FROM="${REGISTRY}/neon:${VERSION}.${ARCH}" ;;
+    build_tool)
+      CACHE_FROM="${REGISTRY}/build-tools:${VERSION}.${ARCH}" ;;
+  esac
+  echo "[build] CACHE_FROM auto-derived: ${CACHE_FROM}"
+fi
+
 CACHE_ARGS=()
-if [ -n "${CACHE_FROM:-}" ]; then
-  docker pull "${CACHE_FROM}" 2>/dev/null && \
-    CACHE_ARGS+=(--cache-from "${CACHE_FROM}") || \
-    echo "[build] CACHE_FROM pull failed; full rebuild"
+if [ "${DOCKER_BUILDKIT}" = "1" ] && [ -n "${CACHE_FROM:-}" ] && [ "${CACHE_FROM}" != "none" ]; then
+  echo "[build] pulling cache source: ${CACHE_FROM}"
+  if docker pull "${CACHE_FROM}" 2>/dev/null; then
+    CACHE_ARGS+=(--cache-from "${CACHE_FROM}")
+    echo "[build] cache source pulled, will reuse matching layers"
+  else
+    echo "[build] cache source not found (first build?), full rebuild"
+  fi
+fi
+
+# BUILDKIT_INLINE_CACHE=1 embeds cache metadata in the output image, so the
+# NEXT build can use THIS image as --cache-from (even with plain `docker build`).
+if [ "${DOCKER_BUILDKIT}" = "1" ]; then
+  EXTRA_ARGS+=(--build-arg "BUILDKIT_INLINE_CACHE=1")
 fi
 
 # ---- optional extra build-args (space-separated "KEY=VAL KEY=VAL") --------
@@ -199,7 +226,7 @@ echo "[build] IMAGE_TYPE  = ${IMAGE_TYPE}"
 echo "[build] target image= ${TARGET_IMAGE}"
 echo "[build] dockerfile  = ${DOCKERFILE}"
 echo "[build] buildkit    = ${DOCKER_BUILDKIT}"
-[ ${#CACHE_ARGS[@]} -gt 0 ] && echo "[build] cache-from  = ${CACHE_FROM:-}" || echo "[build] cache        = disabled (pooled build machines)"
+[ ${#CACHE_ARGS[@]} -gt 0 ] && echo "[build] cache-from  = ${CACHE_FROM:-}" || echo "[build] cache        = disabled (legacy builder or first build)"
 
 # ---- Pre-pull base images (workaround for BuildKit TLS resolver) -----------
 # BuildKit's embedded TLS resolver may reject the HCE registry's CN-only
