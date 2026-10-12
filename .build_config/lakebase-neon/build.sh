@@ -193,10 +193,9 @@ if [ -z "${CACHE_FROM+x}" ] && [ "${DOCKER_BUILDKIT}" = "1" ]; then
       CACHE_FROM="${REGISTRY}/compute-node-${PG_VERSION}:cache.${ARCH}" ;;
     storage)
       CACHE_FROM="${REGISTRY}/neon:cache.${ARCH}" ;;
-    build_tool)
-      CACHE_FROM="${REGISTRY}/build-tools:cache.${ARCH}" ;;
+    # build_tool: single-stage, rarely changes → no cache benefit
   esac
-  echo "[build] CACHE_FROM auto-derived: ${CACHE_FROM}"
+  echo "[build] CACHE_FROM auto-derived: ${CACHE_FROM:-none}"
 fi
 
 CACHE_ARGS=()

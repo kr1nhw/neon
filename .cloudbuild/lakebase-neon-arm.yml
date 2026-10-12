@@ -450,4 +450,3 @@ steps:
                     version: '1.0'
                     image:
                       - registry-cbu.huawei.com/lakebase/neondatabase/build-tools:${VERSION}.${CID_BUILD_TIME}.aarch64
-                      - registry-cbu.huawei.com/lakebase/neondatabase/build-tools:cache.aarch64
