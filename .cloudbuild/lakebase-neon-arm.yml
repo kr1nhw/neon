@@ -414,7 +414,6 @@ steps:
                     version: '1.0'
                     image:
                       - registry-cbu.huawei.com/lakebase/neondatabase/compute-node-v17:${VERSION}.${CID_BUILD_TIME}.aarch64
-                      - registry-cbu.huawei.com/lakebase/neondatabase/compute-node-v17:cache.aarch64
     - when:
         condition: IMAGE_TYPE == 'storage'
         steps:
@@ -432,7 +431,6 @@ steps:
                     version: '1.0'
                     image:
                       - registry-cbu.huawei.com/lakebase/neondatabase/neon:${VERSION}.${CID_BUILD_TIME}.aarch64
-                      - registry-cbu.huawei.com/lakebase/neondatabase/neon:cache.aarch64
     - when:
         condition: IMAGE_TYPE == 'build_tool'
         steps:
