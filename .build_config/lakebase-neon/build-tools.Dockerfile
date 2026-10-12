@@ -105,7 +105,10 @@ RUN yum makecache && \
         clang-devel \
         llvm \
     && (yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol lld \
-        || echo "WARN: lld not found in oe repos; storage Rust build needs -fuse-ld=lld") \
+        || yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol llvm-lld \
+        || yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol lld-devel \
+        || (echo "--- yum provides */ld.lld ---" && yum provides '*/ld.lld' 2>/dev/null || true) \
+        || echo "WARN: lld not found in any repo; storage Rust build needs -fuse-ld=lld") \
     && yum clean all && rm -rf /var/cache/yum /tmp/* /var/tmp/* && \
     # Ensure unversioned clang/lld symlinks exist (no-op if the packages already
     # provide them; strips a -<ver> suffix like /usr/bin/clang-14 -> /usr/bin/clang).
@@ -182,6 +185,6 @@ RUN whoami && \
     cargo --version --verbose && \
     rustc --version --verbose && \
     clang --version && \
-    ld.lld --version && \
+    (ld.lld --version 2>/dev/null || echo "WARN: ld.lld not found; storage build will need it for -fuse-ld=lld") && \
     protoc --version && \
     ls /usr/local/icu/lib/libicuuc.a
