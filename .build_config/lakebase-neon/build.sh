@@ -55,7 +55,7 @@ echo "[build] arch=${ARCH} (goarch=${GOARCH})"
 
 # ---- PG version (compute only; v14..v17 now, v18 when introduced) -----------
 PG_VERSION="${PG_VERSION:-v17}"
-BUILD_TOOLS_TAG="${BUILD_TOOLS_TAG:-1.0.1.20260819155750}"
+BUILD_TOOLS_TAG="${BUILD_TOOLS_TAG:-1.0.1.20260928094153}"
 
 # ---- HCE base image (arch-specific full image ref) -------------------------
 # x86 and ARM use different registry paths / naming conventions:
