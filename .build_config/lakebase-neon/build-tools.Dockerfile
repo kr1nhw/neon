@@ -110,8 +110,9 @@ RUN yum makecache && \
     # Ensure unversioned clang/lld symlinks exist (no-op if the packages already
     # provide them; strips a -<ver> suffix like /usr/bin/clang-14 -> /usr/bin/clang).
     for f in /usr/bin/clang* /usr/bin/llvm* /usr/bin/lld /usr/bin/ld.lld; do \
-        [ -e "$f" ] && case "$f" in *-[0-9]*) ln -sf "$f" "${f%-*}" ;; esac; \
-    done
+        [ -e "$f" ] || continue; \
+        case "$f" in *-[0-9]*) ln -sf "$f" "${f%-*}" ;; esac; \
+    done; true
 
 # --- protoc 25.1 (GitHub artifact, pre-fetched into 3rd/build-tools/) ---
 # Source: https://github.com/protocolbuffers/protobuf/releases/download/v25.1/protoc-25.1-linux-<arch>.zip
