@@ -53,10 +53,9 @@ RUN useradd -ms /bin/bash nonroot -b /home
 # Package names map Debian *-dev -> HCE/openEuler *-devel; build-essential ->
 # gcc/gcc-c++/make; netcat-openbsd -> nmap-ncat; openssh-client -> openssh-clients;
 # clang -> clang-devel (pulls the clang binary + libclang.so for any bindgen).
-# `parallel`/`xmlsec1-devel`/`xxhash-devel` are not in HCE's slim base/updates; if
-# `yum install` reports "No match" for any of them, enable the openEuler everything/
-# EPOL repos in hce.repo (--enablerepo=oe-everything --enablerepo=oe-epol, ABI-
-# compatible with HCE 2.0) or drop them if the storage build does not use them.
+# xxhash-devel/parallel/lld are not in HCE's slim base/updates; lld is installed
+# from the openEuler everything repo (ABI-compatible with HCE 2.0). xxhash-devel
+# and parallel are not needed for the storage build → dropped.
 # --allowerasing/--nobest tolerate version/availability quirks (same as compute-node).
 RUN yum makecache && \
     yum install -y --allowerasing --nobest \
@@ -90,12 +89,10 @@ RUN yum makecache && \
         libtool \
         libxml2-devel \
         xmlsec1-devel \
-        xxhash-devel \
         lsof \
         nmap-ncat \
         net-tools \
         openssh-clients \
-        parallel \
         pkgconfig \
         patch \
         diffutils \
@@ -107,7 +104,8 @@ RUN yum makecache && \
         zstd \
         clang-devel \
         llvm \
-        lld \
+    && (yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol lld \
+        || echo "WARN: lld not found in oe repos; storage Rust build needs -fuse-ld=lld") \
     && yum clean all && rm -rf /var/cache/yum /tmp/* /var/tmp/* && \
     # Ensure unversioned clang/lld symlinks exist (no-op if the packages already
     # provide them; strips a -<ver> suffix like /usr/bin/clang-14 -> /usr/bin/clang).
