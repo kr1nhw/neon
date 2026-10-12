@@ -184,17 +184,17 @@ docker system prune -f 2>/dev/null || true
 # BuildKit compares layer-by-layer history; unchanged layers (pg-build,
 # cargo-chef-cook, V8/onnxruntime) are reused, only neon source is rebuilt.
 #
-# Cache is OPT-IN: set CACHE_FROM=<image-ref> to use it, or leave empty for a
-# full rebuild. If not set, we auto-derive a stable tag pointing to the last
-# pushed image for this IMAGE_TYPE+ARCH. Set CACHE_FROM=none to disable.
+# A fixed cache tag (e.g. neon:cache.x86_64) is pushed by POST_BUILD's
+# hwcloud_artifact on every build, so CACHE_FROM always points to the latest.
+# Set CACHE_FROM=none to force a full rebuild.
 if [ -z "${CACHE_FROM+x}" ] && [ "${DOCKER_BUILDKIT}" = "1" ]; then
   case "${IMAGE_TYPE}" in
     compute)
-      CACHE_FROM="${REGISTRY}/compute-node-${PG_VERSION}:${VERSION}.${ARCH}" ;;
+      CACHE_FROM="${REGISTRY}/compute-node-${PG_VERSION}:cache.${ARCH}" ;;
     storage)
-      CACHE_FROM="${REGISTRY}/neon:${VERSION}.${ARCH}" ;;
+      CACHE_FROM="${REGISTRY}/neon:cache.${ARCH}" ;;
     build_tool)
-      CACHE_FROM="${REGISTRY}/build-tools:${VERSION}.${ARCH}" ;;
+      CACHE_FROM="${REGISTRY}/build-tools:cache.${ARCH}" ;;
   esac
   echo "[build] CACHE_FROM auto-derived: ${CACHE_FROM}"
 fi
