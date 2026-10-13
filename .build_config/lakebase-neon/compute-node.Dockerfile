@@ -1121,9 +1121,9 @@ RUN mkdir -p /home/nonroot/.cargo && \
 # .gitkeep files → effectively a no-op. On subsequent builds, they contain
 # the full cargo registry + cargo-pgrx binaries → skips ~5-10 min of downloads
 # and cargo-pgrx compilations. Extracted post-build by build.sh.
-COPY build-cache/cargo/.cargo/registry/ /home/nonroot/.cargo/registry/
-COPY build-cache/cargo/.cargo/bin/ /home/nonroot/.cargo/bin/
-COPY build-cache/cargo/.cargo/git/ /home/nonroot/.cargo/git/
+COPY --chown=nonroot build-cache/cargo/.cargo/registry/ /home/nonroot/.cargo/registry/
+COPY --chown=nonroot build-cache/cargo/.cargo/bin/ /home/nonroot/.cargo/bin/
+COPY --chown=nonroot build-cache/cargo/.cargo/git/ /home/nonroot/.cargo/git/
 
 #########################################################################################
 #
