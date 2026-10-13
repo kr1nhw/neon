@@ -6,8 +6,12 @@ env:
     mode: toolbox
     class: 16U32G  #资源池规格，可选 8U16G,16U32G，不选标准镜像默认集群规格4U4G
     pool: cloudbuild-docker-public-cloud-gz-green-service-x86-32u128g
-  cache: #workspace容器缓存配置
+  cache:
     - type: workspace
+    - type: binary
+      name: neon-cargo-cache-x86
+      path: build-cache
+      save: true
 
 # 参数继承自父流水线 lakebase-neon.yml 的 params
 steps:

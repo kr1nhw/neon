@@ -184,6 +184,25 @@ docker version 2>/dev/null | head -10 || true
 # Previous builds left 52.73GB of stale layers → disk full → "unexpected EOF".
 docker system prune -f 2>/dev/null || true
 
+# ---- cargo cache (CloudBuild binary cache bridge) ---------------------------
+# Build machines are NOT reused → Docker layer cache and --mount=type=cache are
+# lost between builds. CloudBuild binary cache persists workspace dirs to EFS,
+# so we use it to bridge cargo cache across builds:
+#   1. Binary cache restores build-cache/cargo/ from EFS at build start (if exists)
+#   2. compute-node.Dockerfile COPYs build-cache/cargo/.cargo/ into the image
+#   3. After build, we extract the updated .cargo/ back to build-cache/cargo/
+#   4. Binary cache saves build-cache/cargo/ to EFS at build end
+# This caches: cargo-pgrx binaries (4 versions), cargo registry downloads.
+CARGO_CACHE_DIR="${WORKSPACE}/build-cache/cargo/.cargo"
+if [ "${IMAGE_TYPE}" = "compute" ]; then
+  echo "[build] initializing cargo cache dir: ${CARGO_CACHE_DIR}"
+  mkdir -p "${CARGO_CACHE_DIR}/registry" "${CARGO_CACHE_DIR}/bin" "${CARGO_CACHE_DIR}/git"
+  # Ensure .gitkeep exists so COPY in Dockerfile doesn't fail on first build
+  for d in registry bin git; do
+    [ -f "${CARGO_CACHE_DIR}/${d}/.gitkeep" ] || touch "${CARGO_CACHE_DIR}/${d}/.gitkeep"
+  done
+fi
+
 # ---- optional registry-backed build cache ---------------------------------
 CACHE_ARGS=()
 if [ -n "${CACHE_FROM:-}" ]; then
@@ -274,3 +293,42 @@ docker build \
   -f "${DOCKERFILE}" \
   -t "${TARGET_IMAGE}" \
   "${WORKSPACE}"
+
+# ---- extract cargo cache for binary cache persistence ----------------------
+# Build the cargo-cache-collector stage (reuses cached layers from main build)
+# and extract the updated .cargo/ directory (registry + installed cargo-pgrx
+# 0.16.1 binary). This is saved to build-cache/cargo/ by CloudBuild binary cache.
+# Only for compute (the stage only exists in compute-node.Dockerfile).
+if [ "${IMAGE_TYPE}" = "compute" ]; then
+  echo "[build] extracting cargo cache for binary cache persistence..."
+  CARGO_CACHE_STAGE_TAG="cargo-cache-extract:tmp"
+  # Pass same BUILD_ARGS so BuildKit matches cached layers from main build
+  docker build \
+    "${BUILD_ARGS[@]}" \
+    --target cargo-cache-collector \
+    --progress=plain \
+    -f "${DOCKERFILE}" \
+    -t "${CARGO_CACHE_STAGE_TAG}" \
+    "${WORKSPACE}" 2>&1 | tail -5 || true
+
+  if docker image inspect "${CARGO_CACHE_STAGE_TAG}" >/dev/null 2>&1; then
+    docker rm -f cargo-extract 2>/dev/null || true
+    docker create --name cargo-extract "${CARGO_CACHE_STAGE_TAG}" >/dev/null 2>&1 || true
+    # Extract contents of .cargo/ (registry + bin + git + config.toml) directly
+    # into CARGO_CACHE_DIR (using /. to copy contents, not the dir itself)
+    rm -rf "${CARGO_CACHE_DIR}"
+    mkdir -p "${CARGO_CACHE_DIR}"
+    docker cp "cargo-extract:/home/nonroot/.cargo/." "${CARGO_CACHE_DIR}/" 2>/dev/null || \
+      echo "[build] WARN: failed to extract .cargo/ from intermediate stage"
+    docker rm -f cargo-extract 2>/dev/null || true
+    # Ensure .gitkeep files exist for next build's COPY
+    for d in registry bin git; do
+      mkdir -p "${CARGO_CACHE_DIR}/${d}"
+      touch "${CARGO_CACHE_DIR}/${d}/.gitkeep"
+    done
+    echo "[build] cargo cache extracted to ${CARGO_CACHE_DIR}"
+    du -sh "${CARGO_CACHE_DIR}" 2>/dev/null || true
+  else
+    echo "[build] WARN: cargo-cache stage image not found; skipping extraction"
+  fi
+fi

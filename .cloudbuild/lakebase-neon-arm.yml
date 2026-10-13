@@ -4,22 +4,26 @@ env:
     type: docker
     image: kweecr05.his.huawei.com:80/ecr-build-green202/cbu_cloudbuild_euler2.10_arm_cs8.0:1.0.9  # ARM 构建镜像
     mode: toolbox
-    class: 16U32G  #资源池规格，可�?8U16G,16U32G，不选标准镜像默认集群规�?U4G
+    class: 16U32G  #资源池规格，可�?8U16G,16U32G，不选标准镜像默认集群规�?U4G
     pool: cloudbuild-docker-public-cloud-gz-green-service-arm-32u128g
-  cache: #workspace容器缓存配置
+  cache:
     - type: workspace
+    - type: binary
+      name: neon-cargo-cache-arm
+      path: build-cache
+      save: true
 
-# 参数继承自父流水�?lakebase-neon.yml �?params
+# 参数继承自父流水�?lakebase-neon.yml �?params
 steps:
   PRE_BUILD:
-    # 主仓�?checkout - 所有镜像类型都需�?
+    # 主仓�?checkout - 所有镜像类型都需�?
     - codehub:
         path: .
         url: ${{ CID_REPO_URL }}
         branch: ${{ CID_REPO_BRANCH }}
         submodule: true
         submodule_with_remote: false
-    # compute 镜像专用依赖 - PG 扩展源码和构建产�?
+    # compute 镜像专用依赖 - PG 扩展源码和构建产�?
     - when:
         condition: IMAGE_TYPE == 'compute'
         steps:

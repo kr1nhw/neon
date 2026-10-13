@@ -1116,12 +1116,27 @@ RUN curl -sSfO http://rust.inhuawei.com/rustup-static/rustup-init.sh && \
 RUN mkdir -p /home/nonroot/.cargo && \
     echo -e "[source.crates-io]\nreplace-with = 'mirror'\n\n[source.mirror]\nregistry = \"sparse+http://mirrors.tools.huawei.com/cargo/\"\n\n[net]\ngit-fetch-with-cli = true\n\n[http]\nssl-check = false" > /home/nonroot/.cargo/config.toml
 
+# Restore cached cargo registry, installed binaries, and git checkouts from
+# CloudBuild binary cache (EFS). On first build, these dirs only contain
+# .gitkeep files → effectively a no-op. On subsequent builds, they contain
+# the full cargo registry + cargo-pgrx binaries → skips ~5-10 min of downloads
+# and cargo-pgrx compilations. Extracted post-build by build.sh.
+COPY build-cache/cargo/.cargo/registry/ /home/nonroot/.cargo/registry/
+COPY build-cache/cargo/.cargo/bin/ /home/nonroot/.cargo/bin/
+COPY build-cache/cargo/.cargo/git/ /home/nonroot/.cargo/git/
+
 #########################################################################################
 #
-# Layer "pg-build with Rust toolchain installed"
-# This layer is base and common for layers with `pgrx`
+# Layer "cargo-cache-collector"
+# Lightweight stage that installs cargo-pgrx 0.16.1 to populate the cargo registry
+# with shared crates. build.sh extracts .cargo/ from this stage for CloudBuild
+# binary cache persistence. Does NOT depend on pg-build → fast to build/extract.
+# On subsequent builds, cached .cargo/bin/cargo-pgrx → skips ~3 min compilation.
 #
 #########################################################################################
+FROM build-deps-with-cargo AS cargo-cache-collector
+ARG CARGO_JOBS=4
+RUN CARGO_BUILD_JOBS="${CARGO_JOBS:-2}" cargo install --locked --version 0.16.1 cargo-pgrx
 FROM pg-build AS pg-build-with-cargo
 ARG PG_VERSION
 ARG CARGO_JOBS=4
