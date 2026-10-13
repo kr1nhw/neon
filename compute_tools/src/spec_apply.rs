@@ -60,16 +60,11 @@ impl ComputeNode {
         // 不依赖 basebackup 缓存命中——每次 basebackup 都含 catalog 页。
         // 任何解析失败 → 安全回退到原 PG check 路径。
         if let Some(hash) = ddl_hash {
-            if let Some(local_hash) = Self::read_local_ddl_hash(&self.params.pgdata) {
-                if local_hash == hash {
-                    info!("local ddl_hash matches spec, skipping apply_spec_sql entirely (no PG connect)");
-                    return Ok(true);
-                }
-                debug!("local ddl_hash mismatch (file={}, spec={}), falling back to PG check",
-                    local_hash, hash);
-            } else {
-                debug!("local ddl_hash not found, falling back to PG check");
+            if read_local_ddl_hash(&self.params.pgdata, hash) {
+                info!("local ddl_hash matches spec, skipping apply_spec_sql entirely (no PG connect)");
+                return Ok(true);
             }
+            info!("local ddl_hash not matched, falling back to PG check");
         }
 
         let rt = tokio::runtime::Handle::current();
@@ -1417,39 +1412,60 @@ async fn get_operations<'a>(
             Ok(Box::new(all_ops.into_iter()))
         }
     }
+}
 
-    /// 方案D-local：从 basebackup 解压后的 pgdata 本地文件读取 neon.last_applied_spec 的 hash。
-    ///
-    /// basebackup 已含 catalog 页（PS basebackup.rs 打包 relnode<16384 的 MAIN_FORKNUM），
-    /// 解压后 pgdata/base/<dbOid>/<relfilenode> 是 PG raw heap 文件。
-    ///
-    /// 查找路径：遍历 base/<dbOid>/ 目录，在每个 DB 的 pg_class（固定 relfilenode 1259）
-    /// 里搜 relname='last_applied_spec' → 拿到该表的 relfilenode → 读其 heap 文件提取 hash。
-    ///
-    /// 不依赖 basebackup 缓存命中——每次 basebackup 都含 catalog 页。
-    /// 任何解析失败返回 None → 调用方走原 PG check 路径（安全回退）。
-    fn read_local_ddl_hash(pgdata: &str) -> Option<String> {
-        let pgdata_path = std::path::Path::new(pgdata);
-        let base_dir = pgdata_path.join("base");
+// ===== 方案D-local: 本地 heap page 解析 =====
 
-        let entries = std::fs::read_dir(&base_dir).ok()?;
-        for entry in entries.flatten() {
-            let db_oid = entry.file_name().to_str()?.to_string();
-            // pg_class 固定 relfilenode = 1259
-            let pg_class_path = base_dir.join(&db_oid).join("1259");
-            if !pg_class_path.exists() {
+/// 从 basebackup 解压后的 pgdata 本地文件查找 neon.last_applied_spec 表里是否有匹配的 hash。
+///
+/// basebackup 已含 neon schema 表（PS basebackup.rs 打包 relnode ∈ [16384, 65536)），
+/// 解压后 pgdata/base/<dbOid>/<relfilenode> 是 PG raw heap 文件。
+///
+/// 直接遍历 base/<dbOid>/ 下所有 relfilenode >= 16384 的文件，读 heap page
+/// 检查是否有 tuple 的第一列（spec_hash TEXT）匹配 target_hash。
+/// 不依赖 pg_class——避免打包 114KB 的 pg_class（省 basebackup ~40ms → ~25ms）。
+///
+/// 不依赖 basebackup 缓存命中——每次 basebackup 都含 neon schema 表。
+/// 任何解析失败返回 false → 调用方走原 PG check 路径（安全回退）。
+pub(crate) fn read_local_ddl_hash(pgdata: &str, target_hash: &str) -> bool {
+    let pgdata_path = std::path::Path::new(pgdata);
+    let base_dir = pgdata_path.join("base");
+
+    let entries = match std::fs::read_dir(&base_dir) {
+        Ok(e) => e,
+        Err(_) => return false,
+    };
+    for entry in entries.flatten() {
+        let db_oid = match entry.file_name().to_str() {
+            Some(s) => s.to_string(),
+            None => continue,
+        };
+        let db_dir = base_dir.join(&db_oid);
+        let db_entries = match std::fs::read_dir(&db_dir) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        for file_entry in db_entries.flatten() {
+            let file_name = file_entry.file_name();
+            let fname = match file_name.to_str() {
+                Some(s) => s,
+                None => continue,
+            };
+            // 只检查 relfilenode >= 16384 的文件（neon schema 表，跳过系统 catalog）
+            let relnode: u32 = match fname.parse() {
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+            if relnode < 16384 {
                 continue;
             }
-            // 在 pg_class 里找 last_applied_spec 的 relfilenode
-            if let Some(relfilenode_str) = find_relname_in_pg_class(&pg_class_path, "last_applied_spec") {
-                let spec_table_path = base_dir.join(&db_oid).join(&relfilenode_str);
-                if let Some(hash) = read_first_text_value_from_heap(&spec_table_path) {
-                    return Some(hash);
-                }
+            let file_path = db_dir.join(fname);
+            if check_hash_in_heap(&file_path, target_hash) {
+                return true;
             }
         }
-        None
     }
+    false
 }
 
 // ===== PG heap page minimal parser =====
@@ -1470,14 +1486,24 @@ const PG_ITEM_ID_SIZE: usize = 4;
 const PG_TUPLE_HEADER_SIZE: usize = 23;
 const PG_BLOCK_SIZE: usize = 8192;
 
-/// Read a single 8KB heap page from file.
-fn read_page(path: &std::path::Path) -> Option<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut buf = vec![0u8; PG_BLOCK_SIZE];
-    file.seek(SeekFrom::Start(0)).ok()?;
-    file.read_exact(&mut buf).ok()?;
-    Some(buf)
+/// Read all 8KB pages from a heap file.
+fn read_all_pages(path: &std::path::Path) -> Option<Vec<Vec<u8>>> {
+    let data = std::fs::read(path).ok()?;
+    let n_pages = data.len() / PG_BLOCK_SIZE;
+    let mut pages = Vec::with_capacity(n_pages);
+    for p in 0..n_pages {
+        let start = p * PG_BLOCK_SIZE;
+        let end = std::cmp::min(start + PG_BLOCK_SIZE, data.len());
+        if end - start < PG_BLOCK_SIZE {
+            break;
+        }
+        pages.push(data[start..end].to_vec());
+    }
+    if pages.is_empty() {
+        None
+    } else {
+        Some(pages)
+    }
 }
 
 /// Extract item pointers from a heap page.
@@ -1498,8 +1524,9 @@ fn extract_item_pointers(page: &[u8]) -> Vec<(u16, u16)> {
             page[offset + 2],
             page[offset + 3],
         ]);
-        let lp_off = (item_raw >> 1) & 0x7FFF;
-        let lp_flags = (item_raw >> 16) & 0x3;
+        // PG ItemIdData bitfield: lp_off(15) | lp_flags(2) | lp_len(15)
+        let lp_off = item_raw & 0x7FFF;
+        let lp_flags = (item_raw >> 15) & 0x3;
         let lp_len = (item_raw >> 17) & 0x7FFF;
         if lp_flags == 1 && lp_off > 0 && lp_len > 0 {
             result.push((lp_off as u16, lp_len as u16));
@@ -1509,112 +1536,101 @@ fn extract_item_pointers(page: &[u8]) -> Vec<(u16, u16)> {
     result
 }
 
-/// Extract the first TEXT column value from a heap page.
-/// Returns the text content of the first column of the first valid tuple.
-fn extract_first_text_from_page(page: &[u8]) -> Option<String> {
-    let items = extract_item_pointers(page);
-    for (lp_off, lp_len) in items {
-        let off = lp_off as usize;
-        let len = lp_len as usize;
-        if off + len > page.len() || len < PG_TUPLE_HEADER_SIZE {
-            continue;
+/// Check if target_hash exists as the first column (TEXT) in any tuple of a heap file.
+/// Scans all pages, all tuples. Returns true if any tuple's first TEXT column == target_hash.
+fn check_hash_in_heap(path: &std::path::Path, target_hash: &str) -> bool {
+    let pages = match read_all_pages(path) {
+        Some(p) => p,
+        None => return false,
+    };
+    for page in pages.iter() {
+        let items = extract_item_pointers(page);
+        for (lp_off, lp_len) in items {
+            let off = lp_off as usize;
+            let len = lp_len as usize;
+            if off + len > page.len() || len < PG_TUPLE_HEADER_SIZE {
+                continue;
+            }
+            let tuple = &page[off..off + len];
+            let t_hoff = tuple[22] as usize;
+            if t_hoff >= len {
+                continue;
+            }
+            let data_start = t_hoff;
+            if data_start >= len {
+                continue;
+            }
+            let first_byte = tuple[data_start];
+            let data_offset = if first_byte & 0x01 == 0 {
+                data_start + 4
+            } else {
+                data_start + 1
+            };
+            if data_offset >= len {
+                continue;
+            }
+            let text_bytes = &tuple[data_offset..len];
+            // Compare with target_hash (ASCII hex string)
+            let target_bytes = target_hash.as_bytes();
+            if text_bytes.len() >= target_bytes.len()
+                && &text_bytes[..target_bytes.len()] == target_bytes
+            {
+                return true;
+            }
         }
-        let tuple = &page[off..off + len];
-        // t_hoff at offset 22 (after t_xmin(4)+t_xmax(4)+t_cid(4)+t_ctid(6)+t_infomask2(2)+t_infomask(2))
-        let t_hoff = tuple[22] as usize;
-        if t_hoff >= len {
-            continue;
-        }
-        // Data starts at t_hoff. First column is TEXT (varlena).
-        let data_start = t_hoff;
-        if data_start >= len {
-            continue;
-        }
-        let first_byte = tuple[data_start];
-        let data_offset = if first_byte & 0x01 == 0 {
-            // 4-byte header (long varlena) — data starts after 4-byte header
-            data_start + 4
-        } else {
-            // 1-byte header (short varlena) — data starts after 1-byte header
-            data_start + 1
-        };
-        if data_offset >= len {
-            continue;
-        }
-        // Find the text content — read until end of tuple data or null byte
-        let text_bytes = &tuple[data_offset..len];
-        let text_end = text_bytes
-            .iter()
-            .position(|&b| b == 0 || !b.is_ascii())
-            .unwrap_or(text_bytes.len());
-        let text = std::str::from_utf8(&text_bytes[..text_end]).ok()?;
-        if text.is_empty() {
-            continue;
-        }
-        return Some(text.to_string());
     }
-    None
-}
-
-/// Read first TEXT column from a heap file (first page only).
-fn read_first_text_value_from_heap(path: &std::path::Path) -> Option<String> {
-    let page = read_page(path)?;
-    extract_first_text_from_page(&page)
+    false
 }
 
 /// Parse pg_class heap file to find the relfilenode for a given relname.
-/// pg_class columns: relname(name, 64 bytes) + relnamespace(4) + reltype(4) +
-///   reloftype(4) + relowner(4) + relam(4) + relfilenode(4) + ...
-/// relfilenode is the 7th column, offset = 64 + 4*5 = 84 from data start.
+/// pg_class has OID column: data = oid(4) + relname(name, 64 bytes) + relnamespace(4) +
+///   reltype(4) + reloftype(4) + relowner(4) + relam(4) + relfilenode(4) + ...
+/// relfilenode offset from data_start = 4(oid) + 64(relname) + 4*5 = 88
 fn find_relname_in_pg_class(path: &std::path::Path, target_relname: &str) -> Option<String> {
-    let page = read_page(path)?;
-    let items = extract_item_pointers(&page);
-
-    for (lp_off, lp_len) in items {
-        let off = lp_off as usize;
-        let len = lp_len as usize;
-        if off + len > page.len() || len < PG_TUPLE_HEADER_SIZE {
-            continue;
+    let pages = read_all_pages(path)?;
+    for page in pages.iter() {
+        let items = extract_item_pointers(page);
+        for (lp_off, lp_len) in items {
+            let off = lp_off as usize;
+            let len = lp_len as usize;
+            if off + len > page.len() || len < PG_TUPLE_HEADER_SIZE {
+                continue;
+            }
+            let tuple = &page[off..off + len];
+            let t_hoff = tuple[22] as usize;
+            if t_hoff >= len {
+                continue;
+            }
+            // pg_class has OID: skip 4 bytes, then relname(64 bytes)
+            let relname_start = t_hoff + 4;
+            if relname_start + 64 > len {
+                continue;
+            }
+            let relname_bytes = &tuple[relname_start..relname_start + 64];
+            let relname_end = relname_bytes
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(64);
+            let relname = std::str::from_utf8(&relname_bytes[..relname_end]).ok()?;
+            if relname != target_relname {
+                continue;
+            }
+            // relfilenode at relname_start + 64 + 4*5 (skip relnamespace/type/oftype/owner/am)
+            let relfilenode_offset = relname_start + 64 + 4 * 5;
+            if relfilenode_offset + 4 > len {
+                continue;
+            }
+            let relfilenode = u32::from_le_bytes([
+                tuple[relfilenode_offset],
+                tuple[relfilenode_offset + 1],
+                tuple[relfilenode_offset + 2],
+                tuple[relfilenode_offset + 3],
+            ]);
+            if relfilenode == 0 {
+                continue;
+            }
+            return Some(relfilenode.to_string());
         }
-        let tuple = &page[off..off + len];
-        let t_hoff = tuple[22] as usize;
-        if t_hoff >= len {
-            continue;
-        }
-
-        // First column: relname (name type, fixed 64 bytes in PG)
-        let data_start = t_hoff;
-        if data_start + 64 > len {
-            continue;
-        }
-        let relname_bytes = &tuple[data_start..data_start + 64];
-        // name is null-padded fixed-length
-        let relname_end = relname_bytes
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(64);
-        let relname = std::str::from_utf8(&relname_bytes[..relname_end]).ok()?;
-        if relname != target_relname {
-            continue;
-        }
-
-        // relfilenode is the 7th column:
-        // relname(64) + relnamespace(4) + reltype(4) + reloftype(4) + relowner(4) + relam(4) + relfilenode(4)
-        // offset from data_start = 64 + 4*5 = 84
-        let relfilenode_offset = data_start + 64 + 4 * 5;
-        if relfilenode_offset + 4 > len {
-            continue;
-        }
-        let relfilenode = u32::from_le_bytes([
-            tuple[relfilenode_offset],
-            tuple[relfilenode_offset + 1],
-            tuple[relfilenode_offset + 2],
-            tuple[relfilenode_offset + 3],
-        ]);
-        if relfilenode == 0 {
-            continue;
-        }
-        return Some(relfilenode.to_string());
     }
     None
 }

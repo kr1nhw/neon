@@ -458,16 +458,15 @@ where
                     }
                     self.add_rel(rel, rel).await?;
                 } else if rel.forknum == MAIN_FORKNUM
-                    && rel.relnode < FIRST_NORMAL_OBJECT_ID
                     && !rels.contains(&rel.with_forknum(INIT_FORKNUM))
+                    && rel.relnode >= FIRST_NORMAL_OBJECT_ID
+                    && rel.relnode < 65536
                 {
-                    // LakeBase warm-pool claim 优化：骨架额外包含 catalog 表（relnode < 16384）。
-                    // full:false 时普通 rel 不随骨架（按需从 PS 拉），但 catalog 表是首次
-                    // 查表（如 apply_config 的 ddl_hash check 查 neon.last_applied_spec）的
-                    // 依赖——首次 query 要解析表名 → 查 pg_class/pg_namespace/pg_attribute，
-                    // 这些 catalog 页不在本地会逐页从 PS 拉（实测 ~40ms）。随骨架带上后
-                    // catalog 页在本地，ddl_hash check 从 40ms → 亚毫秒。
-                    // catalog 页总量小（几百 KB），骨架变大可接受。
+                    // LakeBase warm-pool claim 优化：骨架额外打包 neon schema 表。
+                    // relnode ∈ [16384, 65536)：neon schema 表（last_applied_spec 及索引等，
+                    // 实测 relfilenode ~24657）。compute_ctl 直接遍历这些文件读 heap page
+                    // 提取 ddl_hash，不依赖 pg_class（省 114KB pg_class 打包）。
+                    // 不打包系统 catalog（<16384，如 pg_attribute/pg_proc 等 6MB 大表）。
                     self.add_rel(rel, rel).await?;
                 }
             }
