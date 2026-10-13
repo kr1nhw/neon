@@ -426,6 +426,8 @@ RUN case "${PG_VERSION:?}" in \
     ;; \
     esac && \
     cd plv8-src && \
+    git checkout "${PLV8_TAG}" && \
+    git submodule update --init --recursive && \
     if [[ "${PG_VERSION:?}" < "v17" ]]; then patch -p1 < /ext-src/plv8_v3.1.10.patch; else patch -p1 < /ext-src/plv8_v3.2.3.patch; fi
 
 # Step 1: Build the vendored V8 engine. It doesn't depend on PostgreSQL, so use
@@ -1764,6 +1766,8 @@ RUN case "${PG_VERSION}" in \
     echo "pgaudit is not supported on this PostgreSQL version" && exit 1;; \
     esac && \
     cd pgaudit-src && \
+    git checkout "${PGAUDIT_VERSION}" && \
+    git submodule update --init --recursive && \
     patch -p1 < "/ext-src/pgaudit-parallel_workers-${PG_VERSION}.patch"
 
 FROM pg-build AS pgaudit-build

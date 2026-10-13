@@ -29,9 +29,9 @@ steps:
         steps:
           - codehub:
               url: https://codehub-dg-g.huawei.com/y00847095/plv8.git
-              branch: b3.2.3
               submodule: true
               submodule_with_remote: false
+              depth: 0
               path: ./code/plv8
           - codehub:
               url: https://codehub-dg-g.huawei.com/opensourcecenter/pgvector/pgvector.git
@@ -280,9 +280,9 @@ steps:
               path: ./code/pg_repack
           - codehub:
               url: https://codehub-dg-g.huawei.com/opensourcecenter/pgaudit/pgaudit.git
-              tag: '17.1'
               submodule: true
               submodule_with_remote: false
+              depth: 0
               path: ./code/pgaudit
           - codehub:
               url: https://codehub-dg-g.huawei.com/opensourcecenter/fmbiete/pgauditlogtofile.git
