@@ -27,13 +27,24 @@ steps:
     - when:
         condition: IMAGE_TYPE == 'compute'
         steps:
-          - codehub:
-              url: https://codehub-dg-g.huawei.com/y00847095/plv8.git
-              branch: b3.2.3
-              submodule: true
-              submodule_with_remote: false
-              depth: 0
-              path: ./code/plv8
+          - when:
+              condition: PG_VERSION == 'v17'
+              steps:
+                - codehub:
+                    url: https://codehub-dg-g.huawei.com/y00847095/plv8.git
+                    tag: v3.2.3
+                    submodule: true
+                    submodule_with_remote: false
+                    path: ./code/plv8
+          - when:
+              condition: PG_VERSION != 'v17'
+              steps:
+                - codehub:
+                    url: https://codehub-dg-g.huawei.com/y00847095/plv8.git
+                    tag: v3.1.10
+                    submodule: true
+                    submodule_with_remote: false
+                    path: ./code/plv8
           - codehub:
               url: https://codehub-dg-g.huawei.com/opensourcecenter/pgvector/pgvector.git
               tag: v0.8.0
@@ -279,13 +290,42 @@ steps:
               submodule: true
               submodule_with_remote: false
               path: ./code/pg_repack
-          - codehub:
-              url: https://codehub-dg-g.huawei.com/opensourcecenter/pgaudit/pgaudit.git
-              tag: '17.1'
-              submodule: true
-              submodule_with_remote: false
-              depth: 0
-              path: ./code/pgaudit
+          - when:
+              condition: PG_VERSION == 'v14'
+              steps:
+                - codehub:
+                    url: https://codehub-dg-g.huawei.com/opensourcecenter/pgaudit/pgaudit.git
+                    tag: '1.6.3'
+                    submodule: true
+                    submodule_with_remote: false
+                    path: ./code/pgaudit
+          - when:
+              condition: PG_VERSION == 'v15'
+              steps:
+                - codehub:
+                    url: https://codehub-dg-g.huawei.com/opensourcecenter/pgaudit/pgaudit.git
+                    tag: '1.7.1'
+                    submodule: true
+                    submodule_with_remote: false
+                    path: ./code/pgaudit
+          - when:
+              condition: PG_VERSION == 'v16'
+              steps:
+                - codehub:
+                    url: https://codehub-dg-g.huawei.com/opensourcecenter/pgaudit/pgaudit.git
+                    tag: '16.1'
+                    submodule: true
+                    submodule_with_remote: false
+                    path: ./code/pgaudit
+          - when:
+              condition: PG_VERSION == 'v17'
+              steps:
+                - codehub:
+                    url: https://codehub-dg-g.huawei.com/opensourcecenter/pgaudit/pgaudit.git
+                    tag: '17.1'
+                    submodule: true
+                    submodule_with_remote: false
+                    path: ./code/pgaudit
           - codehub:
               url: https://codehub-dg-g.huawei.com/opensourcecenter/fmbiete/pgauditlogtofile.git
               tag: v1.6.4
