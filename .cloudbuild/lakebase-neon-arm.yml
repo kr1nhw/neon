@@ -112,42 +112,12 @@ steps:
               submodule: true
               submodule_with_remote: false
               path: ./code/timescale
-          - when:
-              condition: PG_VERSION == 'v14'
-              steps:
-                - codehub:
-                    url: https://codehub-dg-g.huawei.com/opensourcecenter/ossc-db/pg_hint_plan.git
-                    tag: REL14_1_4_1
-                    submodule: true
-                    submodule_with_remote: false
-                    path: ./code/pg_hint_plan
-          - when:
-              condition: PG_VERSION == 'v15'
-              steps:
-                - codehub:
-                    url: https://codehub-dg-g.huawei.com/opensourcecenter/ossc-db/pg_hint_plan.git
-                    tag: REL15_1_5_0
-                    submodule: true
-                    submodule_with_remote: false
-                    path: ./code/pg_hint_plan
-          - when:
-              condition: PG_VERSION == 'v16'
-              steps:
-                - codehub:
-                    url: https://codehub-dg-g.huawei.com/opensourcecenter/ossc-db/pg_hint_plan.git
-                    tag: REL16_1_6_0
-                    submodule: true
-                    submodule_with_remote: false
-                    path: ./code/pg_hint_plan
-          - when:
-              condition: PG_VERSION == 'v17'
-              steps:
-                - codehub:
-                    url: https://codehub-dg-g.huawei.com/opensourcecenter/ossc-db/pg_hint_plan.git
-                    tag: REL17_1_7_0
-                    submodule: true
-                    submodule_with_remote: false
-                    path: ./code/pg_hint_plan
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/ossc-db/pg_hint_plan.git
+              tag: REL17_1_7_0
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/pg_hint_plan
           - codehub:
               url: https://codehub-dg-g.huawei.com/opensourcecenter/citusdata/pg_cron.git
               tag: v1.6.4

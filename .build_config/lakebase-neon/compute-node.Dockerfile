@@ -882,11 +882,18 @@ RUN case "${PG_VERSION:?}" in \
     esac
 
 FROM pg-build AS pg_hint_plan-build
+ARG PG_VERSION
 COPY --from=pg_hint_plan-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_hint_plan-src
-RUN make -j ${BUILD_JOBS} && \
-    make install -j ${BUILD_JOBS} && \
-    echo "trusted = true" >> /usr/local/pgsql/share/extension/pg_hint_plan.control
+# Only v17 has a release tag (REL17_1_7_0) in the codehub fork.
+# For v14/v15/v16, skip — no release tag available and no patch exists.
+RUN if [ "${PG_VERSION}" = "v17" ]; then \
+      make -j ${BUILD_JOBS} && \
+      make install -j ${BUILD_JOBS} && \
+      echo "trusted = true" >> /usr/local/pgsql/share/extension/pg_hint_plan.control; \
+    else \
+      echo "pg_hint_plan: skipping build for ${PG_VERSION} (no release tag available)"; \
+    fi
 
 
 #########################################################################################
@@ -2091,8 +2098,13 @@ COPY --from=hll-src /ext-src/ /ext-src/
 COPY --from=plpgsql_check-src /ext-src/ /ext-src/
 #COPY --from=timescaledb-src /ext-src/ /ext-src/
 COPY --from=pg_hint_plan-src /ext-src/ /ext-src/
-COPY compute/patches/pg_hint_plan_${PG_VERSION:?}.patch /ext-src
-RUN cd /ext-src/pg_hint_plan-src && patch -p1 < /ext-src/pg_hint_plan_${PG_VERSION:?}.patch
+# pg_hint_plan patches only exist for v16/v17; skip patch for v14/v15
+RUN cd /ext-src/pg_hint_plan-src && \
+    if [ -f /ext-src/pg_hint_plan_${PG_VERSION:?}.patch ]; then \
+      patch -p1 < /ext-src/pg_hint_plan_${PG_VERSION:?}.patch; \
+    else \
+      echo "no pg_hint_plan patch for ${PG_VERSION}, skipping"; \
+    fi
 COPY --from=pg_cron-src /ext-src/ /ext-src/
 #COPY --from=pgx_ulid-src /ext-src/ /ext-src/
 #COPY --from=pgx_ulid-pgrx12-src /ext-src/ /ext-src/
