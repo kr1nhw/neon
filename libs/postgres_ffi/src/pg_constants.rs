@@ -44,6 +44,11 @@ pub const TRANSACTION_STATUS_SUB_COMMITTED: u8 = 0x03;
 pub const CLOG_ZEROPAGE: u8 = 0x00;
 pub const CLOG_TRUNCATE: u8 = 0x10;
 
+// From pg_type.h: FirstNormalObjectId — objects with OID < this are system catalog objects.
+// Catalog tables (pg_class, pg_namespace, pg_attribute, ...) all have relfilenode OIDs below
+// this threshold; user tables/relations start at or above it.
+pub const FIRST_NORMAL_OBJECT_ID: u32 = 16384;
+
 //
 // Constants from visibilitymap.h, visibilitymapdefs.h and visibilitymap.c
 //
