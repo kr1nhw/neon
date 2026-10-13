@@ -858,7 +858,7 @@ ARG PG_VERSION
 
 # version-specific, has separate releases for each version
 WORKDIR /ext-src
-COPY code/pg_hint_plan_REL17_1_7_0 ./pg_hint_plan-src
+COPY code/pg_hint_plan ./pg_hint_plan-src
 RUN case "${PG_VERSION:?}" in \
       "v14") \
         export PG_HINT_PLAN_VERSION=14_1_4_1 \
