@@ -238,22 +238,22 @@ RUN mkdir -p /data/.neon/ && \
   > /data/.neon/pageserver.toml && \
   chown -R neon:neon /data/.neon
 
-# --- runtime log persistence (鏃ュ織钀界洏) ---
-# neon services log to stdout/stderr; the entrypoint tees them to a rotating log
-# file under /data/logs (on the /data volume), keeping `docker logs` working.
-# Override at runtime: LOG_DIR / LOG_FILE / SERVICE_NAME / LOG_MAX_BYTES / LOG_KEEP.
-COPY .build_config/lakebase-neon/neon-entrypoint.sh /usr/local/bin/neon-entrypoint.sh
-RUN chmod 0755 /usr/local/bin/neon-entrypoint.sh && \
-    mkdir -p /data/logs && \
-    chown -R neon:neon /data/logs
+# --- runtime log persistence ---
+# All neon storage services (pageserver, safekeeper, storage_broker,
+# storage_controller, proxy, endpoint_storage, neon_local, storage_scrubber)
+# check the NEON_LOG_DIRECTORY env var at startup via libs/utils/src/logging.rs
+# and proxy/src/logging.rs. If set, a daily rotating file appender writes logs
+# to $NEON_LOG_DIRECTORY/<service_name>.yyyy-MM-dd (7-day retention).
+# If unset or the directory is inaccessible, services fall back to stderr only.
+#
+# NEON_LOG_SERVICE_NAME should be set per-container to distinguish services
+# (e.g. "pageserver", "safekeeper", "proxy"). Default is "neon".
+ENV NEON_LOG_DIRECTORY=/data/logs
+RUN mkdir -p /data/logs && chown -R neon:neon /data/logs
 
 VOLUME ["/data"]
 USER neon
 EXPOSE 6400
 EXPOSE 9898
 
-# ENTRYPOINT wraps the original CMD (pageserver args) to persist logs to disk.
-# CMD stays the pageserver invocation; override args to run other services
-# (e.g. `safekeeper -D /data/.neon`, proxy, storage_broker) 鈥?same log file.
-ENTRYPOINT ["/usr/local/bin/neon-entrypoint.sh"]
 CMD ["/usr/local/bin/pageserver", "-D", "/data/.neon"]

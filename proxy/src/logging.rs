@@ -69,11 +69,14 @@ pub fn init() -> anyhow::Result<LoggingGuard> {
         None
     };
 
+    let file_layer = maybe_file_layer();
+
     tracing_subscriber::registry()
         .with(env_filter)
         .with(otlp_layer)
         .with(json_log_layer)
         .with(text_log_layer)
+        .with(file_layer)
         .try_init()?;
 
     Ok(LoggingGuard(provider))
@@ -92,12 +95,66 @@ pub fn init_local_proxy() -> anyhow::Result<LoggingGuard> {
         .with_writer(std::io::stderr)
         .event_format(LocalProxyFormatter(Format::default().with_target(false)));
 
+    let file_layer = maybe_file_layer();
+
     tracing_subscriber::registry()
         .with(env_filter)
         .with(fmt_layer)
+        .with(file_layer)
         .try_init()?;
 
     Ok(LoggingGuard(None))
+}
+
+/// Check the `NEON_LOG_DIRECTORY` environment variable and, if set, create a
+/// daily rolling file appender. If the directory cannot be created or the
+/// appender fails to build, return `None` and continue with stderr only.
+fn maybe_file_layer<S>() -> Option<impl tracing_subscriber::Layer<S>>
+where
+    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+{
+    let log_dir = std::env::var("NEON_LOG_DIRECTORY").ok()?;
+    let service_name =
+        std::env::var("NEON_LOG_SERVICE_NAME").unwrap_or_else(|_| "neon".to_string());
+
+    if let Err(e) = std::fs::create_dir_all(&log_dir) {
+        eprintln!(
+            "neon-log: failed to create log directory '{}': {}, falling back to stderr only",
+            log_dir, e
+        );
+        return None;
+    }
+
+    let appender = match tracing_appender::rolling::RollingFileAppender::builder()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix(&service_name)
+        .max_log_files(7)
+        .build(&log_dir)
+    {
+        Ok(appender) => appender,
+        Err(e) => {
+            eprintln!(
+                "neon-log: failed to create rolling file appender in '{}': {}, falling back to stderr only",
+                log_dir, e
+            );
+            return None;
+        }
+    };
+
+    let (file_writer, guard) = tracing_appender::non_blocking(appender);
+    std::mem::forget(guard);
+
+    let file_layer = tracing_subscriber::fmt::layer()
+        .with_target(false)
+        .with_ansi(false)
+        .with_writer(file_writer);
+
+    eprintln!(
+        "neon-log: file logging enabled, writing to {}/{}.*",
+        log_dir, service_name
+    );
+
+    Some(file_layer)
 }
 
 pub struct LocalProxyFormatter(Format<Full, SystemTime>);

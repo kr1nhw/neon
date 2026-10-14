@@ -219,6 +219,12 @@ pub fn init(
     let r = r.with(
         TracingEventCountLayer(&TRACING_EVENT_COUNT_METRIC).with_filter(rust_log_env_filter()),
     );
+
+    // Optional file logging: if NEON_LOG_DIRECTORY is set, create a rolling
+    // file appender. If the directory cannot be created (permissions, read-only
+    // filesystem, etc.), we log a warning and continue with stdout/stderr only.
+    let r = r.with(maybe_file_layer());
+
     match tracing_error_layer_enablement {
         TracingErrorLayerEnablement::EnableWithRustLogFilter => r
             .with(tracing_error::ErrorLayer::default().with_filter(rust_log_env_filter()))
@@ -227,6 +233,66 @@ pub fn init(
     }
 
     Ok(())
+}
+
+/// Check the `NEON_LOG_DIRECTORY` environment variable and, if set, create a
+/// daily rolling file appender under that directory. The service name (used
+/// as the file prefix) defaults to "neon" and can be overridden via
+/// `NEON_LOG_SERVICE_NAME`.
+///
+/// On any error (env var unset, directory creation failure, appender build
+/// failure) the function returns `None` and logging continues to stdout/stderr
+/// only — the caller never sees an error.
+fn maybe_file_layer<S>() -> Option<impl tracing_subscriber::Layer<S>>
+where
+    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+{
+    let log_dir = std::env::var("NEON_LOG_DIRECTORY").ok()?;
+    let service_name =
+        std::env::var("NEON_LOG_SERVICE_NAME").unwrap_or_else(|_| "neon".to_string());
+
+    // Create the directory if it doesn't exist. On failure, warn and return None.
+    if let Err(e) = std::fs::create_dir_all(&log_dir) {
+        eprintln!(
+            "neon-log: failed to create log directory '{}': {}, falling back to stderr only",
+            log_dir, e
+        );
+        return None;
+    }
+
+    let appender = match tracing_appender::rolling::RollingFileAppender::builder()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix(&service_name)
+        .max_log_files(7)
+        .build(&log_dir)
+    {
+        Ok(appender) => appender,
+        Err(e) => {
+            eprintln!(
+                "neon-log: failed to create rolling file appender in '{}': {}, falling back to stderr only",
+                log_dir, e
+            );
+            return None;
+        }
+    };
+
+    let (file_writer, guard) = tracing_appender::non_blocking(appender);
+    // Leak the guard so it lives for the entire process lifetime. If dropped,
+    // the non-blocking writer stops flushing and pending log lines are lost.
+    // This is intentional: file logging is a fire-and-forget addition.
+    std::mem::forget(guard);
+
+    let file_layer = tracing_subscriber::fmt::layer()
+        .with_target(false)
+        .with_ansi(false)
+        .with_writer(file_writer);
+
+    eprintln!(
+        "neon-log: file logging enabled, writing to {}/{}.*",
+        log_dir, service_name
+    );
+
+    Some(file_layer)
 }
 
 /// Disable the default rust panic hook by using `set_hook`.
