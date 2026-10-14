@@ -39,9 +39,10 @@ pub fn init_tracing_and_logging(
         let file_logs_appender = tracing_appender::rolling::RollingFileAppender::builder()
             .rotation(tracing_appender::rolling::Rotation::DAILY)
             .filename_prefix("pgcctl")
-            // Lib appends to existing files, so we will keep files for up to 2 days even on restart loops.
-            // At minimum, log-daemon will have 1 day to detect and upload a file (if created right before midnight).
-            .max_log_files(2)
+            // Lib appends to existing files, so we keep up to 7 days of logs on
+            // disk for troubleshooting. The log daemon has time to detect and
+            // upload files before they rotate away.
+            .max_log_files(7)
             .build(log_dir)
             .expect("Initializing rolling file appender should succeed");
         let (file_logs_writer, _file_logs_guard) =

@@ -592,16 +592,13 @@ async fn handle_postgres_logs_async(stderr: tokio::process::ChildStderr) -> Resu
 
         if !buf.is_empty() && should_flush_buf {
             // join multiline message into a single line, separated by unicode Zero Width Space.
-            // "PG:" suffix is used to distinguish postgres logs from other logs.
-            let combined = format!("PG:{}\n", buf.join("\u{200B}"));
+            // "PG:" prefix is used to distinguish postgres logs from other logs.
+            // Route through tracing so logs reach both stderr (fmt_layer) and
+            // the rolling file appender (json_to_file_layer) when enabled.
+            let combined = buf.join("\u{200B}");
             buf.clear();
 
-            // sync write to stderr to avoid interleaving with other logs
-            use std::io::Write;
-            let res = std::io::stderr().lock().write_all(combined.as_bytes());
-            if let Err(e) = res {
-                tracing::error!("error while writing to stderr: {}", e);
-            }
+            tracing::info!(target: "postgres", "PG:{}", combined);
         }
 
         // if not timeout, append line to the buffer
