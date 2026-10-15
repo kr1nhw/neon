@@ -35,7 +35,15 @@ pub fn init_tracing_and_logging(
 
     // Logs with file rotation. Files in `$log_dir/pgcctl.yyyy-MM-dd`
     let (json_to_file_layer, _file_logs_guard) = if let Some(log_dir) = log_dir_opt {
-        std::fs::create_dir_all(log_dir)?;
+        // Try to create the directory; on failure log a warning and fall back
+        // to stderr-only logging rather than aborting startup.
+        if let Err(e) = std::fs::create_dir_all(log_dir) {
+            eprintln!(
+                "compute_ctl: failed to create log directory '{}': {}, falling back to stderr only",
+                log_dir, e
+            );
+            (None, None)
+        } else {
         let file_logs_appender = tracing_appender::rolling::RollingFileAppender::builder()
             .rotation(tracing_appender::rolling::Rotation::DAILY)
             .filename_prefix("pgcctl")
@@ -53,6 +61,7 @@ pub fn init_tracing_and_logging(
             .event_format(PgJsonLogShapeFormatter)
             .with_writer(file_logs_writer);
         (Some(json_to_file_layer), Some(_file_logs_guard))
+        }
     } else {
         (None, None)
     };
