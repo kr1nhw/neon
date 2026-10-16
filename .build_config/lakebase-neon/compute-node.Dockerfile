@@ -2199,11 +2199,9 @@ RUN mkdir -p /var/db && useradd -m -d /var/db/postgres postgres && \
     { echo "postgres:test_console_pass" | chpasswd || true ; } && \
     mkdir /var/db/postgres/compute && mkdir /var/db/postgres/specs && \
     mkdir /var/db/postgres/pgbouncer && \
-    mkdir -p /var/db/postgres/compute_logs && \
     chown -R postgres:postgres /var/db/postgres && \
     chmod 0750 /var/db/postgres/compute && \
     chmod 0750 /var/db/postgres/pgbouncer && \
-    chmod 0750 /var/db/postgres/compute_logs && \
     # create folder for file cache
     mkdir -p -m 777 /neon/cache && \
     # Create remote extension download directory
@@ -2249,8 +2247,5 @@ RUN mkdir /var/run/rsyslogd && \
 
 
 ENV LANG=en_US.utf8
-# Persist compute_ctl + PostgreSQL logs to disk (when --lakebase_mode is passed).
-# The directory must be on a persistent volume (CCE PVC mounts /var/db/postgres).
-ENV COMPUTE_CTL_LOG_DIRECTORY=/var/db/postgres/compute_logs
 USER postgres
 ENTRYPOINT ["/usr/local/bin/compute_ctl"]
