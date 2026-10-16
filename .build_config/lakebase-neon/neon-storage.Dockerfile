@@ -248,10 +248,10 @@ RUN mkdir -p /data/.neon/ && \
 #
 # NEON_LOG_SERVICE_NAME should be set per-container to distinguish services
 # (e.g. "pageserver", "safekeeper", "proxy"). Default is "neon".
-ENV NEON_LOG_DIRECTORY=/data/logs
-RUN mkdir -p /data/logs && chown -R neon:neon /data/logs
+ENV NEON_LOG_DIRECTORY=/logs
+RUN mkdir -p /logs && chown -R neon:neon /logs
 
-VOLUME ["/data"]
+VOLUME ["/data", "/logs"]
 USER neon
 EXPOSE 6400
 EXPOSE 9898
