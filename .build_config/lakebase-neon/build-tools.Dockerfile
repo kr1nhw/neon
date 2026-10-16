@@ -1,109 +1,113 @@
-### Stripped offline build-tools image.
+### Stripped offline build-tools image (HCE 2.0 base).
 ###
 ### Only what's needed to BUILD the neon storage image (./Dockerfile):
-###   - system libs + clang/llvm/lld (apt, internal mirror)
+###   - system libs + clang/llvm/lld (yum, internal HCE mirror via hce.repo)
 ###   - rust toolchain + cargo-auditable + cargo-chef (internal rust mirror)
-###   - protoc 25.1 (GitHub -> pre-fetched into 3rd/, COPY'd in)
-###   - static ICU 67.1 (GitHub -> pre-fetched into 3rd/, COPY'd in, built; PG is built --with-icu)
+###   - protoc 25.1 (fetched from the internal artifactory at build time)
+###   - static ICU 67.1 (pre-fetched into 3rd/, COPY'd in and built; PG is built --with-icu)
 ###
 ### Stripped (CI/test/deploy only, not needed to build storage):
-###   pgcopydb + pgdg apt repo, sql_exporter, s5cmd, node, docker-cli, awscli,
+###   pgcopydb, sql_exporter, s5cmd, node, docker-cli, awscli,
 ###   lcov + CPAN, pyenv + python + pip, mold (-> lld), cargo hakari/deny/hack/nextest/diesel_cli.
 ###
-### All network goes through INTERNAL mirrors; the only GitHub artifacts (icu, protoc)
-### are pre-fetched on a connected box into 3rd/build-tools/ and COPY'd in, so the
-### docker build itself needs no GitHub access.
+### All network goes through INTERNAL mirrors/artifactory; ICU is pre-fetched into
+### 3rd/ and COPY'd in, protoc is fetched from the internal artifactory at build
+### time, so the docker build itself needs no public-internet access.
 ###
 ### Build (context = repo root):
-###   docker build -f build-tools/Dockerfile.offline \
-###     --build-arg APT_BASE_URL=http://internal-apt/debian \
-###     --build-arg APT_LLVM_URL=http://internal-apt/llvm \
-###     --build-arg RUSTUP_DIST_SERVER=https://internal-rust \
-###     --build-arg RUSTUP_UPDATE_ROOT=https://internal-rust/rustup \
-###     --build-arg CARGO_REGISTRY_URL=sparse+https://internal-rust/crates/ \
-###     -t build-tools:offline .
-### Then build storage with: --build-arg REPOSITORY=<your-registry> --build-arg IMAGE=build-tools --build-arg TAG=offline
-### and remember to change ./Dockerfile RUSTFLAGS from -fuse-ld=mold to -fuse-ld=lld (mold is gone).
+###   docker build -f .build_config/lakebase-neon/build-tools.Dockerfile -t build-tools:hce .
+### Then build storage with:
+###   --build-arg REPOSITORY=<your-registry> --build-arg IMAGE=build-tools --build-arg TAG=hce
+### (mold is gone; storage RUSTFLAGS already use -fuse-ld=lld.)
 
-ARG DEBIAN_VERSION=bookworm
-ARG DEBIAN_FLAVOR=${DEBIAN_VERSION}-slim
-
-# Pinned Debian index digests (same as upstream; keep so the base image is reproducible).
-ARG BOOKWORM_SLIM_SHA=sha256:40b107342c492725bc7aacbe93a49945445191ae364184a6d24fedb28172f6f7
-ARG BULLSEYE_SLIM_SHA=sha256:e831d9a884d63734fe3dd9c491ed9a5a3d4c6a6d32c5b14f2067357c49b0b7e1
-
-# --- Internal mirror URLs (override with --build-arg) ---
-ARG APT_BASE_URL=http://internal-apt/debian
-ARG APT_LLVM_URL=http://internal-apt/llvm
+# HCE 2.0 base image (same base as compute-node.Dockerfile's build-deps layer).
+# HCE is RPM/yum-based, so runtime libs come from the internal HCE yum repo
+# (.build_config/lakebase-neon/hce.repo) instead of apt. The Debian-specific ARGs
+# (DEBIAN_VERSION, APT_BASE_URL, APT_LLVM_URL, pinned bookworm/bullseye digests)
+# are dropped. RUSTUP_DIST_SERVER / RUSTUP_UPDATE_ROOT / CARGO_REGISTRY_URL stay
+# as optional --build-arg override hooks (the RUNs currently hardcode the internal
+# rust/crates mirrors, matching the rest of the lakebase builds).
 ARG RUSTUP_DIST_SERVER=https://internal-rust
 ARG RUSTUP_UPDATE_ROOT=https://internal-rust/rustup
 ARG CARGO_REGISTRY_URL=sparse+https://internal-rust/crates/
 
-FROM registry-cbu.huawei.com/test_0714/neondatabase/debian:bookworm-slim AS build_tools
+FROM registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1 AS build_tools
 
-ARG DEBIAN_VERSION
-ARG APT_BASE_URL
-ARG APT_LLVM_URL
 ARG RUSTUP_DIST_SERVER
 ARG RUSTUP_UPDATE_ROOT
 ARG CARGO_REGISTRY_URL
 
-RUN find /etc/apt -name '*.sources' -o -name '*.list' | xargs -r sed -i 's|deb.debian.org|mirrors.tools.huawei.com|g'
+# Internal HCE yum repo (mirrors.tools.huawei.com). Kept for any later yum install
+# in child stages that inherit build_tools (pg-build/plan/build in ./Dockerfile).
+COPY .build_config/lakebase-neon/hce.repo /etc/yum.repos.d/hce.repo
 
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
 # nonroot user (storage build runs as nonroot)
 RUN useradd -ms /bin/bash nonroot -b /home
 
-# --- apt: point everything at the internal mirror, install system + clang/llvm/lld ---
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends \
+# --- yum: install system libs + clang/llvm/lld from the internal HCE mirror.
+# Package names map Debian *-dev -> HCE/openEuler *-devel; build-essential ->
+# gcc/gcc-c++/make; netcat-openbsd -> nmap-ncat; openssh-client -> openssh-clients;
+# clang -> clang-devel (pulls the clang binary + libclang.so for any bindgen).
+# `parallel`/`xmlsec1-devel`/`xxhash-devel` are not in HCE's slim base/updates; if
+# `yum install` reports "No match" for any of them, enable the openEuler everything/
+# EPOL repos in hce.repo (--enablerepo=oe-everything --enablerepo=oe-epol, ABI-
+# compatible with HCE 2.0) or drop them if the storage build does not use them.
+# --allowerasing/--nobest tolerate version/availability quirks (same as compute-node).
+RUN yum makecache && \
+    yum install -y --allowerasing --nobest \
         autoconf \
         automake \
         bison \
-        build-essential \
+        gcc \
+        gcc-c++ \
+        make \
         ca-certificates \
         cmake \
         curl \
         flex \
         gdb \
         git \
-        gnupg \
+        gnupg2 \
         gzip \
         jq \
-        libbz2-dev \
-        libcurl4-openssl-dev \
-        libffi-dev \
-        liblzma-dev \
-        libncurses5-dev \
-        libncursesw5-dev \
-        libpq-dev \
-        libpq5 \
-        libreadline-dev \
-        libseccomp-dev \
-        libsqlite3-dev \
-        libssl-dev \
-        $([[ "${DEBIAN_VERSION}" = "bullseye" ]] && echo libstdc++-10-dev || echo libstdc++-11-dev) \
+        bzip2-devel \
+        libcurl-devel \
+        libffi-devel \
+        xz-devel \
+        ncurses-devel \
+        postgresql-devel \
+        postgresql-libs \
+        readline-devel \
+        libseccomp-devel \
+        sqlite-devel \
+        openssl-devel \
+        libstdc++-devel \
         libtool \
-        libxml2-dev \
-        libxmlsec1-dev \
-        libxxhash-dev \
+        libxml2-devel \
+        xmlsec1-devel \
+        xxhash-devel \
         lsof \
-        make \
-        netcat-openbsd \
+        nmap-ncat \
         net-tools \
-        openssh-client \
+        openssh-clients \
         parallel \
-        pkg-config \
+        pkgconfig \
+        patch \
+        diffutils \
+        sudo \
         unzip \
         wget \
-        xz-utils \
-        zlib1g-dev \
+        xz \
+        zlib-devel \
         zstd \
-        clang \
+        clang-devel \
         llvm \
         lld \
-    && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* && \
+    && yum clean all && rm -rf /var/cache/yum /tmp/* /var/tmp/* && \
+    # Ensure unversioned clang/lld symlinks exist (no-op if the packages already
+    # provide them; strips a -<ver> suffix like /usr/bin/clang-14 -> /usr/bin/clang).
     for f in /usr/bin/clang* /usr/bin/llvm* /usr/bin/lld /usr/bin/ld.lld; do \
         [ -e "$f" ] && case "$f" in *-[0-9]*) ln -sf "$f" "${f%-*}" ;; esac; \
     done
@@ -133,8 +137,11 @@ RUN echo "94a80cd6f251a53bd2a997f6f1b5ac6653fe791dfab66e1eb0227740fb86d5dc /tmp/
     make -j "$(nproc)" && make install && \
     cd / && rm -rf /tmp/icu /tmp/libicu-67.1.tgz
 
-# sudo (some make steps may use it; docker group dropped since docker-cli is stripped)
-RUN usermod -aG sudo nonroot && \
+# sudo (some make steps may use it; docker group dropped since docker-cli is stripped).
+# HCE/openEuler has no `sudo` group by default (admin group is `wheel`), so create
+# the `sudo` group first to keep the existing sudoers rule working.
+RUN groupadd -f sudo && \
+    usermod -aG sudo nonroot && \
     echo '%sudo ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers
 
 # Marker file: Makefile enables PG --with-icu only when /home/nonroot/.docker_build exists.

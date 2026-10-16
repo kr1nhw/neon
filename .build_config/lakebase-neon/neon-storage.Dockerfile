@@ -43,7 +43,7 @@ ARG BASE_IMAGE_SHA=debian:${DEBIAN_FLAVOR}
 # - Use cargo chef to build all rust dependencies
 
 # 1. Build all postgres versions
-FROM registry-cbu.huawei.com/lakebase/neondatabase/build-tools:1.0.1.20260819155750 AS pg-build
+FROM registry-cbu.huawei.com/lakebase/neondatabase/build-tools:1.0.1.20260928094153 AS pg-build
 WORKDIR /home/nonroot
 
 COPY --chown=nonroot vendor/postgres-v14 vendor/postgres-v14
@@ -59,7 +59,7 @@ RUN set -e \
     && make -j $(nproc) -s postgres
 
 # 2. Prepare cargo-chef recipe
-FROM registry-cbu.huawei.com/lakebase/neondatabase/build-tools:1.0.1.20260819155750 AS plan
+FROM registry-cbu.huawei.com/lakebase/neondatabase/build-tools:1.0.1.20260928094153 AS plan
 WORKDIR /home/nonroot
 
 COPY --chown=nonroot . .
@@ -90,7 +90,7 @@ ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 RUN cargo chef prepare --recipe-path recipe.json
 
 # Main build image
-FROM registry-cbu.huawei.com/lakebase/neondatabase/build-tools:1.0.1.20260819155750 AS build
+FROM registry-cbu.huawei.com/lakebase/neondatabase/build-tools:1.0.1.20260928094153 AS build
 WORKDIR /home/nonroot
 ARG GIT_VERSION=local
 ARG BUILD_TAG
@@ -143,9 +143,15 @@ RUN RUSTFLAGS="-Clinker=clang -Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,--no-rosegm
     && make -j $(nproc) -s neon-pg-ext
 
 # Assemble the final image
-FROM registry-cbu.huawei.com/test_0714/neondatabase/debian:bookworm-slim
+# Base image: HCE 2.0 (registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1),
+# replacing the externally-imported debian:bookworm-slim (non-compliant), the
+# same base used by compute-node.Dockerfile. registry-cbu/hce_docker is pullable
+# by the build daemon, so no re-tag/push is needed. HCE is RPM-based: COPY an
+# internal HCE yum repo (.build_config/lakebase-neon/hce.repo), install runtime
+# libs with yum, then drop the repo. Package names follow the *-devel convention.
+# Note: this tag is x86-64 only; for aarch64 pick the matching HCE arm image.
+FROM registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1
 ARG DEBIAN_VERSION
-ARG APT_BASE_URL
 WORKDIR /data
 
 # Pre-fetched awscli installer (was a curl to awscli.amazonaws.com). Pick the
@@ -153,14 +159,15 @@ WORKDIR /data
 COPY 3rd/awscli-exe-linux-x86_64.zip .
 COPY 3rd/awscli-exe-linux-aarch64.zip .
 
-RUN find /etc/apt -name '*.sources' -o -name '*.list' | xargs -r sed -i 's|deb.debian.org|mirrors.tools.huawei.com|g'
+# Internal HCE yum repo (see .build_config/lakebase-neon/hce.repo; docker
+# build context is repo root, see build.sh: `docker build ... .`).
+COPY .build_config/lakebase-neon/hce.repo /etc/yum.repos.d/hce.repo
 
 RUN set -e \
-    && echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-retries \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends \
-        libreadline-dev \
-        libseccomp-dev \
+    && yum makecache \
+    && yum install -y \
+        readline-devel \
+        libseccomp-devel \
         ca-certificates \
         openssl \
         unzip \
@@ -176,8 +183,9 @@ RUN set -e \
     && unzip awscliv2.zip \
     && ./aws/install \
     && rm -rf awscli awscliv2.zip \
-    && rm -f /etc/apt/apt.conf.d/80-retries \
-    && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* \
+    && yum clean all \
+    && rm -f /etc/yum.repos.d/hce.repo \
+    && rm -rf /var/cache/yum /tmp/* /var/tmp/* \
     && useradd -d /data neon \
     && chown -R neon:neon /data
 
