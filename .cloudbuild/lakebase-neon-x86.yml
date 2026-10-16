@@ -33,7 +33,7 @@ steps:
                 - codehub:
                     url: https://codehub-dg-g.huawei.com/y00847095/plv8.git
                     tag: v3.2.3
-                    submodule: true
+                    submodule: false
                     submodule_with_remote: false
                     path: ./code/plv8
           - when:
@@ -42,7 +42,7 @@ steps:
                 - codehub:
                     url: https://codehub-dg-g.huawei.com/y00847095/plv8.git
                     tag: v3.1.10
-                    submodule: true
+                    submodule: false
                     submodule_with_remote: false
                     path: ./code/plv8
           - codehub:

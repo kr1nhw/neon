@@ -409,8 +409,8 @@ COPY code/plv8 ./plv8-src
 # plv8 3.2.3 supports v17
 # last release v3.2.3 - Sep 7, 2024
 #
-# clone the repo instead of downloading the release tarball because plv8 has submodule dependencies
-# and the release tarball doesn't include them
+# clone the repo (not release tarball) so we can apply version-specific patches;
+# V8 engine is fetched independently by `make DOCKER=1 v8` — no git submodules needed
 #
 # Use new version only for v17
 # because since v3.2, plv8 doesn't include plcoffee and plls extensions
