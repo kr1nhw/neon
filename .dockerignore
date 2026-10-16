@@ -12,6 +12,7 @@
 # Directories
 !.cargo/
 !.config/
+!.build_config/
 !compute/
 !compute_tools/
 !control_plane/
