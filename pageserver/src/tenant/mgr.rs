@@ -73,7 +73,15 @@ pub(crate) enum TenantSlot {
     Secondary(Arc<SecondaryTenant>),
     /// In this state, other administrative operations acting on the TenantId should
     /// block, or return a retry indicator equivalent to HTTP 503.
-    InProgress(utils::completion::Barrier),
+    ///
+    /// The optional `read_fallback` carries a reference to the parent `TenantShard`
+    /// during shard splits: while the slot is InProgress for administrative purposes,
+    /// read requests may still be served from the parent via this fallback, avoiding
+    /// read downtime during splits. Set to `None` for non-split InProgress states.
+    InProgress {
+        barrier: utils::completion::Barrier,
+        read_fallback: Option<Arc<TenantShard>>,
+    },
 }
 
 impl std::fmt::Debug for TenantSlot {
@@ -81,7 +89,7 @@ impl std::fmt::Debug for TenantSlot {
         match self {
             Self::Attached(tenant) => write!(f, "Attached({})", tenant.current_state()),
             Self::Secondary(_) => write!(f, "Secondary"),
-            Self::InProgress(_) => write!(f, "InProgress"),
+            Self::InProgress { .. } => write!(f, "InProgress"),
         }
     }
 }
@@ -92,7 +100,7 @@ impl TenantSlot {
         match self {
             Self::Attached(t) => Some(t),
             Self::Secondary(_) => None,
-            Self::InProgress(_) => None,
+            Self::InProgress { .. } => None,
         }
     }
 }
@@ -792,7 +800,7 @@ impl TenantManager {
 
         match peek_slot {
             Some(TenantSlot::Attached(tenant)) => Ok(Arc::clone(tenant)),
-            Some(TenantSlot::InProgress(_)) => Err(GetTenantError::NotActive(tenant_shard_id)),
+            Some(TenantSlot::InProgress { .. }) => Err(GetTenantError::NotActive(tenant_shard_id)),
             None | Some(TenantSlot::Secondary(_)) => {
                 Err(GetTenantError::ShardNotFound(tenant_shard_id))
             }
@@ -1030,7 +1038,7 @@ impl TenantManager {
                 info!("Shutting down secondary tenant");
                 secondary_tenant.shutdown().await;
             }
-            Some(TenantSlot::InProgress(_)) => {
+            Some(TenantSlot::InProgress { .. }) => {
                 // This should never happen: acquire_slot should error out
                 // if the contents of a slot were InProgress.
                 return Err(UpsertLocationError::InternalError(anyhow::anyhow!(
@@ -1117,7 +1125,7 @@ impl TenantManager {
                 //
                 // We must shut it down inline here.
                 match new_slot {
-                    TenantSlot::InProgress(_) => {
+                    TenantSlot::InProgress { .. } => {
                         // Unreachable because we never insert an InProgress
                         unreachable!()
                     }
@@ -1179,7 +1187,10 @@ impl TenantManager {
                 }
                 _ => {
                     let (completion, barrier) = utils::completion::channel();
-                    let inserting = TenantSlot::InProgress(barrier);
+                    let inserting = TenantSlot::InProgress {
+                        barrier,
+                        read_fallback: None,
+                    };
                     METRICS.slot_inserted(&inserting);
                     v.insert(inserting);
                     tracing::debug!("Vacant, inserted InProgress");
@@ -1194,14 +1205,24 @@ impl TenantManager {
             Entry::Occupied(mut o) => {
                 // Apply mode-driven checks
                 match (o.get(), mode) {
-                    (TenantSlot::InProgress(_), _) => {
+                    (TenantSlot::InProgress { .. }, _) => {
                         tracing::debug!("Occupied, failing for InProgress");
                         Err(TenantSlotError::InProgress)
                     }
                     _ => {
                         // Happy case: the slot was not in any state that violated our mode
                         let (completion, barrier) = utils::completion::channel();
-                        let in_progress = TenantSlot::InProgress(barrier);
+                        // Extract a read_fallback from the old value: during shard splits the
+                        // old value is an Attached parent that should remain readable while the
+                        // slot is InProgress. For other cases (Secondary, None) this is None.
+                        let read_fallback = match o.get() {
+                            TenantSlot::Attached(t) => Some(t.clone()),
+                            _ => None,
+                        };
+                        let in_progress = TenantSlot::InProgress {
+                            barrier,
+                            read_fallback,
+                        };
                         METRICS.slot_inserted(&in_progress);
                         let old_value = o.insert(in_progress);
                         METRICS.slot_removed(&old_value);
@@ -1406,7 +1427,7 @@ impl TenantManager {
 
                 delete_local(self.conf, &self.background_purges, &tenant_shard_id).await?;
             }
-            Some(TenantSlot::InProgress(_)) => unreachable!(),
+            Some(TenantSlot::InProgress { .. }) => unreachable!(),
             None => {}
         };
 
@@ -1547,7 +1568,7 @@ impl TenantManager {
         let parent = match parent_slot_guard.get_old_value() {
             Some(TenantSlot::Attached(t)) => t,
             Some(TenantSlot::Secondary(_)) => anyhow::bail!("Tenant location in secondary mode"),
-            Some(TenantSlot::InProgress(_)) => {
+            Some(TenantSlot::InProgress { .. }) => {
                 // tenant_map_acquire_slot never returns InProgress, if a slot was InProgress
                 // it would return an error.
                 unreachable!()
@@ -1559,6 +1580,11 @@ impl TenantManager {
                 anyhow::bail!("Detached parent shard in the middle of split!")
             }
         };
+
+        // Test hook: pause here to exercise the Phase 2-4 window where the parent
+        // slot is InProgress with a read_fallback. Used by test_shard_split_no_read_block.
+        utils::pausable_failpoint!("shard-split-phase2-pause");
+
         fail::fail_point!("shard-split-pre-hardlink", |_| Err(anyhow::anyhow!(
             "failpoint"
         )));
@@ -1671,6 +1697,25 @@ impl TenantManager {
                             target_lsn
                         );
                     }
+                }
+            }
+        }
+
+        // Phase 5a: Clear the read_fallback on the parent slot so that new reads stop
+        // routing to the parent and start going to the (now Active) children. The parent
+        // object is still alive and remains usable for existing handles (FastPath), but
+        // new miss-path reads will skip it and resolve to a child instead.
+        {
+            let mut locked = self.tenants.write().unwrap();
+            if let TenantsMap::Open(m) = &mut *locked {
+                if let Some(TenantSlot::InProgress { read_fallback, .. }) =
+                    m.get_mut(&tenant_shard_id)
+                {
+                    *read_fallback = None;
+                    tracing::info!(
+                        "Phase 5a: cleared read_fallback on parent shard {}",
+                        tenant_shard_id
+                    );
                 }
             }
         }
@@ -1916,7 +1961,7 @@ impl TenantManager {
                                 shutdown_state
                                     .insert(tenant_shard_id, TenantSlot::Secondary(state));
                             }
-                            TenantSlot::InProgress(notify) => {
+                            TenantSlot::InProgress { barrier: notify, .. } => {
                                 // InProgress tenants are not visible in TenantsMap::ShuttingDown: we will
                                 // wait for their notifications to fire in this function.
                                 join_set.spawn(async move {
@@ -2078,7 +2123,7 @@ impl TenantManager {
                     Some((*id, tenant.current_state(), tenant.generation()))
                 }
                 TenantSlot::Secondary(_) => None,
-                TenantSlot::InProgress(_) => None,
+                TenantSlot::InProgress { .. } => None,
             })
             .collect())
     }
@@ -2264,12 +2309,22 @@ impl TenantManager {
                     // Ignore all slots that don't contain an attached tenant
                     let tenant = match &slot.1 {
                         TenantSlot::Attached(t) => t,
-                        TenantSlot::InProgress(barrier) => {
+                        TenantSlot::InProgress {
+                            barrier,
+                            read_fallback,
+                        } => {
                             // We might still find a usable shard, but in case we don't, remember that
                             // we saw at least one InProgress slot, so that we can distinguish this case
                             // from a simple NotFound in our return value.
-                            any_in_progress = Some(barrier.clone());
-                            continue;
+                            if let Some(t) = read_fallback {
+                                // During a shard split, the parent remains readable via this
+                                // fallback: treat it like an Attached tenant and let the selector
+                                // logic below decide whether it matches.
+                                t
+                            } else {
+                                any_in_progress = Some(barrier.clone());
+                                continue;
+                            }
                         }
                         _ => continue,
                     };
@@ -2340,7 +2395,7 @@ impl TenantManager {
 
         for tenant_slot in m.values() {
             match tenant_slot {
-                TenantSlot::InProgress(_barrier) => {
+                TenantSlot::InProgress { barrier: _barrier, .. } => {
                     // While a slot is being changed, we can't know how much storage it wants.  This
                     // means this function's output can fluctuate if a lot of changes are going on
                     // (such as transitions from secondary to attached).
@@ -2489,7 +2544,7 @@ impl TenantManager {
                 secondary_state.shutdown().await;
                 None
             }
-            Some(TenantSlot::InProgress(_)) => {
+            Some(TenantSlot::InProgress { .. }) => {
                 // Acquiring a slot guarantees its old value was not InProgress
                 unreachable!();
             }
@@ -2748,7 +2803,7 @@ impl<'a> SlotGuard<'a> {
         let replaced: Option<TenantSlot> = {
             let mut locked = self.tenants.write().unwrap();
 
-            if let TenantSlot::InProgress(_) = new_value {
+            if let TenantSlot::InProgress { .. } = new_value {
                 // It is never expected to try and upsert InProgress via this path: it should
                 // only be written via the tenant_map_acquire_slot path.  If we hit this it's a bug.
                 return Err(TenantSlotUpsertError::InternalError(
@@ -2784,7 +2839,7 @@ impl<'a> SlotGuard<'a> {
 
         // Sanity check: on an upsert we should always be replacing an InProgress marker
         match replaced {
-            Some(TenantSlot::InProgress(_)) => {
+            Some(TenantSlot::InProgress { .. }) => {
                 // Expected case: we find our InProgress in the map: nothing should have
                 // replaced it because the code that acquires slots will not grant another
                 // one for the same TenantId.
@@ -2834,7 +2889,7 @@ impl<'a> SlotGuard<'a> {
         match self.old_value.as_ref() {
             Some(TenantSlot::Attached(tenant)) => tenant.gate.close_complete(),
             Some(TenantSlot::Secondary(secondary_tenant)) => secondary_tenant.gate.close_complete(),
-            Some(TenantSlot::InProgress(_)) => {
+            Some(TenantSlot::InProgress { .. }) => {
                 // A SlotGuard cannot be constructed for a slot that was already InProgress
                 unreachable!()
             }
@@ -2881,7 +2936,7 @@ impl<'a> Drop for SlotGuard<'a> {
         use std::collections::btree_map::Entry;
         match m.entry(self.tenant_shard_id) {
             Entry::Occupied(mut entry) => {
-                if !matches!(entry.get(), TenantSlot::InProgress(_)) {
+                if !matches!(entry.get(), TenantSlot::InProgress { .. }) {
                     METRICS.unexpected_errors.inc();
                     error!(tenant_shard_id=%self.tenant_shard_id, "Unexpected contents of TenantSlot during drop, this is a bug.  Contents: {:?}", entry.get());
                 }
