@@ -405,12 +405,15 @@ WORKDIR /ext-src
 
 COPY compute/patches/plv8* ./
 COPY code/plv8 ./plv8-src
+# Pre-populate v8-cmake (plv8's git submodule) so `make v8` doesn't try
+# to `git submodule update --init` from GitHub (unreachable in CI).
+COPY code/v8-cmake ./plv8-src/deps/v8-cmake
 
 # plv8 3.2.3 supports v17
 # last release v3.2.3 - Sep 7, 2024
 #
 # clone the repo (not release tarball) so we can apply version-specific patches;
-# V8 engine is fetched independently by `make DOCKER=1 v8` — no git submodules needed
+# v8-cmake (plv8's submodule) is pre-populated above — `make v8` builds V8 from it
 #
 # Use new version only for v17
 # because since v3.2, plv8 doesn't include plcoffee and plls extensions

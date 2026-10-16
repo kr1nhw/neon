@@ -45,6 +45,15 @@ steps:
                     submodule: false
                     submodule_with_remote: false
                     path: ./code/plv8
+          # v8-cmake: plv8's git submodule, pre-populated so `make v8` doesn't
+          # try to clone from GitHub (unreachable in CI)
+          # revision: exact commit referenced by plv8 v3.2.3
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/y00847095/v8-cmake.git
+              revision: 90d6634d820af06f14c642a9ef3a7bfa7ab4667a
+              submodule: false
+              submodule_with_remote: false
+              path: ./code/v8-cmake
           - codehub:
               url: https://codehub-dg-g.huawei.com/opensourcecenter/pgvector/pgvector.git
               tag: v0.8.0
