@@ -10,6 +10,7 @@ use strum_macros::{EnumString, VariantNames};
 use tokio::time::Instant;
 use tracing::{info, warn};
 use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::Layer;
 
 /// Logs a critical error, similarly to `tracing::error!`. This will:
 ///
