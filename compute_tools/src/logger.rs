@@ -59,7 +59,11 @@ pub fn init_tracing_and_logging(
             .with_ansi(false)
             .with_target(false)
             .event_format(PgJsonLogShapeFormatter)
-            .with_writer(file_logs_writer);
+            .with_writer(file_logs_writer)
+            .with_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_log_level)),
+            );
         (Some(json_to_file_layer), Some(_file_logs_guard))
         }
     } else {

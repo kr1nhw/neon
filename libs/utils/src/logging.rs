@@ -283,10 +283,18 @@ where
     // This is intentional: file logging is a fire-and-forget addition.
     std::mem::forget(guard);
 
+    // File log level: read NEON_LOG_LEVEL first, fall back to RUST_LOG, then
+    // default to "info". Without this filter the file layer receives ALL
+    // events (including TRACE), because per-layer filtering means a layer
+    // with no filter gets everything.
+    let file_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+
     let file_layer = tracing_subscriber::fmt::layer()
         .with_target(false)
         .with_ansi(false)
-        .with_writer(file_writer);
+        .with_writer(file_writer)
+        .with_filter(file_filter);
 
     eprintln!(
         "neon-log: file logging enabled, writing to {}/{}.*",

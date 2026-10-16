@@ -144,10 +144,16 @@ where
     let (file_writer, guard) = tracing_appender::non_blocking(appender);
     std::mem::forget(guard);
 
+    // File log level: same as stdout (RUST_LOG, default info). Without this
+    // filter the file layer receives ALL events including TRACE.
+    let file_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+
     let file_layer = tracing_subscriber::fmt::layer()
         .with_target(false)
         .with_ansi(false)
-        .with_writer(file_writer);
+        .with_writer(file_writer)
+        .with_filter(file_filter);
 
     eprintln!(
         "neon-log: file logging enabled, writing to {}/{}.*",
