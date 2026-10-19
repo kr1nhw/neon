@@ -1,0 +1,41 @@
+# Internal yum repo for the EulerOS runtime base image.
+# Mirrors the pattern from memarts-develop (src/service/cc/CI/docker/x86_64/
+# euleros.repo). sslverify=0 because the http baseurl redirects to
+# https://yum.fuxi.huawei.com whose cert is issued by the Huawei internal CA
+# (not present in the base image); disabling peer verification lets yum fetch
+# metadata without installing the CA. Replace baseurls with a product-line
+# internal source if neon/lakebase has one.
+[base]
+name=EulerOS-2.0SP9 base
+baseurl=http://fuxi-yum-special.inhuawei.com/x86_64/CloudEulerOS-2SP9-Base
+enabled=1
+gpgcheck=no
+sslverify=0
+
+[2.9.2]
+name=EulerOS Patch 2.9.2
+baseurl=http://fuxi-yum-special.inhuawei.com/x86_64/CloudEulerOS-2SP9-2-9-2
+enabled=1
+gpgcheck=no
+sslverify=0
+
+[2.9.3]
+name=EulerOS Patch 2.9.3
+baseurl=http://fuxi-yum-special.inhuawei.com/x86_64/CloudEulerOS-2SP9-2-9-3
+enabled=1
+gpgcheck=no
+sslverify=0
+
+[2.9.4]
+name=EulerOS Patch 2.9.4
+baseurl=http://fuxi-yum-special.inhuawei.com/x86_64/CloudEulerOS-2SP9-2-9-4
+enabled=1
+gpgcheck=no
+sslverify=0
+
+[2.9.5]
+name=EulerOS Patch 2.9.5
+baseurl=http://fuxi-yum-special.inhuawei.com/x86_64/CloudEulerOS-2SP9-2-9-5
+enabled=1
+gpgcheck=no
+sslverify=0

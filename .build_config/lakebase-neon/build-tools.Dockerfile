@@ -30,8 +30,11 @@
 ARG RUSTUP_DIST_SERVER=https://internal-rust
 ARG RUSTUP_UPDATE_ROOT=https://internal-rust/rustup
 ARG CARGO_REGISTRY_URL=sparse+https://internal-rust/crates/
+# Multi-arch: HCE_BASE_IMAGE is the full image ref (arch-specific), passed by
+# build.sh. Default keeps the previous x86 build.
+ARG HCE_BASE_IMAGE=registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1
 
-FROM registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1 AS build_tools
+FROM ${HCE_BASE_IMAGE} AS build_tools
 
 ARG RUSTUP_DIST_SERVER
 ARG RUSTUP_UPDATE_ROOT
@@ -50,10 +53,10 @@ RUN useradd -ms /bin/bash nonroot -b /home
 # Package names map Debian *-dev -> HCE/openEuler *-devel; build-essential ->
 # gcc/gcc-c++/make; netcat-openbsd -> nmap-ncat; openssh-client -> openssh-clients;
 # clang -> clang-devel (pulls the clang binary + libclang.so for any bindgen).
-# `parallel`/`xmlsec1-devel`/`xxhash-devel` are not in HCE's slim base/updates; if
-# `yum install` reports "No match" for any of them, enable the openEuler everything/
-# EPOL repos in hce.repo (--enablerepo=oe-everything --enablerepo=oe-epol, ABI-
-# compatible with HCE 2.0) or drop them if the storage build does not use them.
+# xxhash-devel/parallel/lld are not in HCE's slim base/updates; lld is tried
+# from the openEuler everything repo, and if not found, falls back to rust-lld
+# (bundled in rustup's llvm-tools component, symlinked as ld.lld below).
+# xxhash-devel and parallel are not needed for the storage build → dropped.
 # --allowerasing/--nobest tolerate version/availability quirks (same as compute-node).
 RUN yum makecache && \
     yum install -y --allowerasing --nobest \
@@ -87,12 +90,10 @@ RUN yum makecache && \
         libtool \
         libxml2-devel \
         xmlsec1-devel \
-        xxhash-devel \
         lsof \
         nmap-ncat \
         net-tools \
         openssh-clients \
-        parallel \
         pkgconfig \
         patch \
         diffutils \
@@ -104,13 +105,15 @@ RUN yum makecache && \
         zstd \
         clang-devel \
         llvm \
-        lld \
+    && (yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol lld \
+        || echo "WARN: lld not in HCE/oe repos; will use rust-lld from llvm-tools instead") \
     && yum clean all && rm -rf /var/cache/yum /tmp/* /var/tmp/* && \
     # Ensure unversioned clang/lld symlinks exist (no-op if the packages already
     # provide them; strips a -<ver> suffix like /usr/bin/clang-14 -> /usr/bin/clang).
     for f in /usr/bin/clang* /usr/bin/llvm* /usr/bin/lld /usr/bin/ld.lld; do \
-        [ -e "$f" ] && case "$f" in *-[0-9]*) ln -sf "$f" "${f%-*}" ;; esac; \
-    done
+        [ -e "$f" ] || continue; \
+        case "$f" in *-[0-9]*) ln -sf "$f" "${f%-*}" ;; esac; \
+    done; true
 
 # --- protoc 25.1 (GitHub artifact, pre-fetched into 3rd/build-tools/) ---
 # Source: https://github.com/protocolbuffers/protobuf/releases/download/v25.1/protoc-25.1-linux-<arch>.zip
@@ -173,6 +176,12 @@ RUN curl -sSfO http://rust.inhuawei.com/rustup-static/rustup-init.sh && \
     rustup component add llvm-tools rustfmt clippy && \
     cargo install cargo-auditable --locked --version "${CARGO_AUDITABLE_VERSION}" && \
     cargo install cargo-chef --locked --version "${CARGO_CHEF_VERSION}" && \
+    # If system lld is unavailable (HCE has no lld package), create ld.lld symlink
+    # from rust-lld (bundled in llvm-tools). storage RUSTFLAGS use -fuse-ld=lld,
+    # which makes clang look for ld.lld in PATH.
+    command -v ld.lld >/dev/null 2>&1 || \
+        ln -sf "$(find "$RUSTUP_HOME" -name rust-lld | head -1)" \
+        /home/nonroot/.cargo/bin/ld.lld && \
     rm -rf /home/nonroot/.cargo/registry /home/nonroot/.cargo/git
 
 # Sanity: show what we got

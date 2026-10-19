@@ -7,6 +7,15 @@ ARG IMAGE=build-tools
 ARG TAG=pinned
 ARG DEBIAN_VERSION=bookworm
 ARG DEBIAN_FLAVOR=${DEBIAN_VERSION}-slim
+# build-tools image tag. build.sh passes BUILD_TOOLS_TAG (arch-specific default
+# if not explicitly set); this ARG default is a fallback for manual builds only.
+ARG BUILD_TOOLS_TAG=1.0.0.SNAPSHOT.20261012170938.x86_64
+# BUILD_TOOLS_IMAGE: full image ref for the build-tools base (3 stages use it).
+# build.sh retags the pre-pulled image to a local name to avoid BuildKit x509.
+ARG BUILD_TOOLS_IMAGE=registry-cbu.huawei.com/lakebase/neondatabase/build-tools:${BUILD_TOOLS_TAG}
+# Multi-arch: HCE_BASE_IMAGE is the full image ref (arch-specific), passed by
+# build.sh for the final runtime stage.
+ARG HCE_BASE_IMAGE=registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1
 
 # Internal apt mirror for the runtime stage (same mirror the build-tools base
 # image uses). The final stage is a fresh debian slim with no public-internet
@@ -43,7 +52,11 @@ ARG BASE_IMAGE_SHA=debian:${DEBIAN_FLAVOR}
 # - Use cargo chef to build all rust dependencies
 
 # 1. Build all postgres versions
-FROM registry-cbu.huawei.com/lakebase/neondatabase/build-tools:1.0.1.20260928094153 AS pg-build
+FROM ${BUILD_TOOLS_IMAGE} AS pg-build
+ARG BUILD_JOBS=8
+ARG CARGO_JOBS=4
+ENV BUILD_JOBS=${BUILD_JOBS:-8}
+ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-4}
 WORKDIR /home/nonroot
 
 COPY --chown=nonroot vendor/postgres-v14 vendor/postgres-v14
@@ -56,10 +69,10 @@ COPY --chown=nonroot scripts/ninstall.sh scripts/ninstall.sh
 
 ENV BUILD_TYPE=release
 RUN set -e \
-    && make -j $(nproc) -s postgres
+    && make -j ${BUILD_JOBS} -s postgres
 
 # 2. Prepare cargo-chef recipe
-FROM registry-cbu.huawei.com/lakebase/neondatabase/build-tools:1.0.1.20260928094153 AS plan
+FROM ${BUILD_TOOLS_IMAGE} AS plan
 WORKDIR /home/nonroot
 
 COPY --chown=nonroot . .
@@ -90,13 +103,16 @@ ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 RUN cargo chef prepare --recipe-path recipe.json
 
 # Main build image
-FROM registry-cbu.huawei.com/lakebase/neondatabase/build-tools:1.0.1.20260928094153 AS build
+FROM ${BUILD_TOOLS_IMAGE} AS build
 WORKDIR /home/nonroot
 ARG GIT_VERSION=local
 ARG BUILD_TAG
 ARG ADDITIONAL_RUSTFLAGS=""
 ARG IO_ALIGNMENT=512
+ARG BUILD_JOBS=8
+ARG CARGO_JOBS=4
 ENV CARGO_FEATURES="default"
+ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-4}
 
 RUN mkdir -p /home/nonroot/.cargo && \
     echo -e "[source.crates-io]\nreplace-with = 'mirror'\n\n[source.mirror]\nregistry = \"sparse+http://mirrors.tools.huawei.com/cargo/\"\n\n[net]\ngit-fetch-with-cli = true\n\n[http]\nssl-check = false" > /home/nonroot/.cargo/config.toml
@@ -114,7 +130,8 @@ ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 # 3. Build cargo dependencies. Note that this step doesn't depend on anything else than
 # `recipe.json`, so the layer can be reused as long as none of the dependencies change.
 COPY --from=plan     /home/nonroot/recipe.json                              recipe.json
-RUN RUSTFLAGS="-Clinker=clang -Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,--no-rosegment -Cforce-frame-pointers=yes ${ADDITIONAL_RUSTFLAGS}" cargo chef cook --release --recipe-path recipe.json
+RUN \
+    RUSTFLAGS="-Clinker=clang -Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,--no-rosegment -Cforce-frame-pointers=yes ${ADDITIONAL_RUSTFLAGS}" cargo chef cook --release --recipe-path recipe.json
 
 # Perform the main build. We reuse the Postgres build artifacts from the intermediate 'pg-build'
 # layer, and the cargo dependencies built in the previous step.
@@ -127,7 +144,8 @@ RUN mkdir -p /home/nonroot/.cargo && \
     echo -e "[source.crates-io]\nreplace-with = 'mirror'\n\n[source.mirror]\nregistry = \"sparse+http://mirrors.tools.huawei.com/cargo/\"\n\n[net]\ngit-fetch-with-cli = true\n\n[http]\nssl-check = false" > /home/nonroot/.cargo/config.toml
 
 
-RUN RUSTFLAGS="-Clinker=clang -Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,--no-rosegment -Cforce-frame-pointers=yes ${ADDITIONAL_RUSTFLAGS}" cargo auditable build \
+RUN \
+    RUSTFLAGS="-Clinker=clang -Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,--no-rosegment -Cforce-frame-pointers=yes ${ADDITIONAL_RUSTFLAGS}" cargo auditable build \
       --features $CARGO_FEATURES \
       --bin pg_sni_router  \
       --bin pageserver  \
@@ -140,17 +158,16 @@ RUN RUSTFLAGS="-Clinker=clang -Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,--no-rosegm
       --bin neon_local \
       --bin storage_scrubber \
       --release \
-    && make -j $(nproc) -s neon-pg-ext
+    && make -j ${BUILD_JOBS} -s neon-pg-ext
 
 # Assemble the final image
-# Base image: HCE 2.0 (registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1),
+# Base image: HCE 2.0 (HCE_BASE_IMAGE, arch-specific full ref passed by build.sh),
 # replacing the externally-imported debian:bookworm-slim (non-compliant), the
-# same base used by compute-node.Dockerfile. registry-cbu/hce_docker is pullable
+# same base used by compute-node.Dockerfile. registry-cbu is pullable
 # by the build daemon, so no re-tag/push is needed. HCE is RPM-based: COPY an
 # internal HCE yum repo (.build_config/lakebase-neon/hce.repo), install runtime
 # libs with yum, then drop the repo. Package names follow the *-devel convention.
-# Note: this tag is x86-64 only; for aarch64 pick the matching HCE arm image.
-FROM registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1
+FROM ${HCE_BASE_IMAGE}
 ARG DEBIAN_VERSION
 WORKDIR /data
 
@@ -221,7 +238,20 @@ RUN mkdir -p /data/.neon/ && \
   > /data/.neon/pageserver.toml && \
   chown -R neon:neon /data/.neon
 
-VOLUME ["/data"]
+# --- runtime log persistence ---
+# All neon storage services (pageserver, safekeeper, storage_broker,
+# storage_controller, proxy, endpoint_storage, neon_local, storage_scrubber)
+# check the NEON_LOG_DIRECTORY env var at startup via libs/utils/src/logging.rs
+# and proxy/src/logging.rs. If set, a daily rotating file appender writes logs
+# to $NEON_LOG_DIRECTORY/<service_name>.yyyy-MM-dd (7-day retention).
+# If unset or the directory is inaccessible, services fall back to stderr only.
+#
+# NEON_LOG_SERVICE_NAME should be set per-container to distinguish services
+# (e.g. "pageserver", "safekeeper", "proxy"). Default is "neon".
+ENV NEON_LOG_DIRECTORY=/logs
+RUN mkdir -p /logs && chown -R neon:neon /logs
+
+VOLUME ["/data", "/logs"]
 USER neon
 EXPOSE 6400
 EXPOSE 9898
