@@ -31,3 +31,4 @@
 !build-tools/patches
 !code
 !3rd
+!build-cache/

@@ -83,6 +83,10 @@ ARG PG_VERSION
 ARG BUILD_TAG
 ARG DEBIAN_VERSION=bookworm
 ARG DEBIAN_FLAVOR=${DEBIAN_VERSION}-slim
+# Multi-arch: HCE_BASE_IMAGE is the full image ref (arch-specific), passed by
+# build.sh; TARGETARCH (amd64|arm64) drives the exporters stage's per-arch
+# sha256 selection. Default keeps the previous x86 build.
+ARG HCE_BASE_IMAGE=registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1
 
 # Here are the INDEX DIGESTS for the images we use.
 # You can get them following next steps for now:
@@ -112,8 +116,20 @@ ARG EXTENSIONS=all
 # Layer "build-deps"
 #
 #########################################################################################
-FROM registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1 AS build-deps
+FROM ${HCE_BASE_IMAGE} AS build-deps
 ARG DEBIAN_VERSION=bookworm
+
+# Per-stage parallelism caps (differentiated C/C++ vs Rust).
+# BuildKit runs 10+ stages in parallel. BUILD_JOBS=8 / CARGO_JOBS=4 pushes
+# 16U32G to the limit (~36 GB theoretical peak, safe because not all stages
+# peak simultaneously). If OOM, fall back to j6/j3 or upgrade class to 32U128G.
+#   C/C++: BUILD_JOBS  → make -j, cmake --build -j
+#   Rust:  CARGO_JOBS  → cargo uses CARGO_BUILD_JOBS env (no -j flag needed)
+ARG BUILD_JOBS=8
+ARG CARGO_JOBS=4
+ENV BUILD_JOBS=${BUILD_JOBS:-8}
+ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-4}
+
 
 # Internal HCE yum repo (see .build_config/lakebase-neon/hce.repo). sslverify=0
 # skips the https cert check for repo.huaweicloud.com. KEPT here (not removed)
@@ -137,12 +153,13 @@ SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 # - clang-devel: re-added for HCE (pgrx bindgen needs libclang.so); LIBCLANG_PATH set below.
 # - jsonnet: dropped for now; re-add if a later extension compile reports it missing.
 # pkgconfig verified present. libstdc++ headers come from gcc-c++ (no separate -dev).
-RUN yum makecache && \
+RUN --mount=type=cache,target=/var/cache/yum \
+    yum makecache && \
     yum install -y --allowerasing --nobest \
     cmake git autoconf automake libtool gcc gcc-c++ make bison flex readline-devel \
     zlib-devel libxml2-devel libcurl-devel libuuid-devel wget ca-certificates pkgconfig openssl-devel \
     libicu-devel libxslt-devel lz4-devel libzstd-devel zstd curl unzip python3-pip patch diffutils clang-devel \
-    && yum clean all && rm -rf /var/cache/yum \
+    && true \
     # HCE ships pip 21.3.1 (new enough for PEP517/manylinux); no upgrade needed.
     # Upgrading the rpm-installed pip fails: "Cannot uninstall pip, RECORD file not found".
     && python3 -m pip install --index-url https://mirrors.tools.huawei.com/pypi/simple/ --trusted-host mirrors.tools.huawei.com ninja \
@@ -162,7 +179,7 @@ RUN yum makecache && \
     # cmc jsonnet-0.20.0.tar.gz is the SOURCE tree (CMakeLists.txt + test_suite),
     # not a prebuilt binary; build jsonnet + jsonnetfmt with cmake/ninja.
     && cmake -S /tmp/jsonnet-dir/jsonnet-0.20.0 -B /tmp/jsonnet-build -DCMAKE_BUILD_TYPE=Release -GNinja -DBUILD_TESTS=OFF \
-    && cmake --build /tmp/jsonnet-build -j $(getconf _NPROCESSORS_ONLN) --target jsonnet jsonnetfmt \
+    && cmake --build /tmp/jsonnet-build -j ${BUILD_JOBS} --target jsonnet jsonnetfmt \
     && install -m 0755 /tmp/jsonnet-build/jsonnet /usr/local/bin/jsonnet \
     && install -m 0755 /tmp/jsonnet-build/jsonnetfmt /usr/local/bin/jsonnetfmt \
     && rm -rf /tmp/jsonnet.tar.gz /tmp/jsonnet-dir /tmp/jsonnet-build
@@ -175,6 +192,10 @@ RUN yum makecache && \
 #########################################################################################
 FROM build-deps AS pg-build
 ARG PG_VERSION
+ARG BUILD_JOBS=8
+ARG CARGO_JOBS=4
+ENV BUILD_JOBS=${BUILD_JOBS:-8}
+ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-4}
 COPY vendor/postgres-${PG_VERSION:?} postgres
 COPY compute/patches/postgres_fdw.patch .
 COPY compute/patches/pg_stat_statements_pg14-16.patch .
@@ -206,8 +227,8 @@ RUN cd postgres && \
         export CONFIGURE_CMD="${CONFIGURE_CMD} --with-zstd"; \
     fi && \
     eval $CONFIGURE_CMD && \
-    make MAKELEVEL=0 -j $(getconf _NPROCESSORS_ONLN) -s install && \
-    make MAKELEVEL=0 -j $(getconf _NPROCESSORS_ONLN) -s -C contrib/ install && \
+    make MAKELEVEL=0 -j ${BUILD_JOBS} -s install && \
+    make MAKELEVEL=0 -j ${BUILD_JOBS} -s -C contrib/ install && \
     # Enable some of contrib extensions
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/autoinc.control && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/dblink.control && \
@@ -290,10 +311,11 @@ FROM pg-build AS postgis-build-deps
 # HCE/openEuler lack gdal/CGAL/OpenSceneGraph (GIS/scientific libs not packaged),
 # so postgis is built WITHOUT raster (gdal) and WITHOUT SFCGAL/3D (CGAL).
 # Core 2D postgis needs geos/proj/json-c (installed via openEuler repos).
-RUN yum makecache --enablerepo=oe-everything --enablerepo=oe-epol && \
+RUN --mount=type=cache,target=/var/cache/yum \
+    yum makecache --enablerepo=oe-everything --enablerepo=oe-epol && \
     yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol \
     geos geos-devel proj proj-devel json-c json-c-devel boost-devel protobuf-c-devel protobuf-c-compiler libxslt \
-    && yum clean all && rm -rf /var/cache/yum
+    && true
 
 FROM postgis-build-deps AS postgis-build
 COPY --from=postgis-src /ext-src/ /ext-src/
@@ -302,12 +324,19 @@ COPY --from=postgis-src /ext-src/ /ext-src/
 WORKDIR /ext-src/postgis-src
 RUN ./autogen.sh && \
     ./configure --without-raster && \
-    make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+    # postgis 3.5.0's --without-raster doesn't remove raster references from
+    # utils/Makefile (line 71), which calls 'make -C ../raster/rt_pg rtpostgis_upgrade.sql'.
+    # With make -j4, the cpp preprocessing of rtpostgis_upgrade.sql.in has a race
+    # condition (one job reads before another finishes writing). Using -j1 for
+    # the build step eliminates the race. Postgis is ~2min at j4, ~3min at j1,
+    # negligible impact on the overall 38min build. Install steps are file copies,
+    # safe to parallelize.
+    make -j1 && \
+    make -j ${BUILD_JOBS} install && \
     make staged-install && \
     cd extensions/postgis && \
     make clean && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+    make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/postgis.control && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/postgis_tiger_geocoder.control && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/postgis_topology.control && \
@@ -361,8 +390,8 @@ COPY --from=pgrouting-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pgrouting-src
 RUN mkdir build && cd build && \
     cmake -GNinja -DCMAKE_BUILD_TYPE=Release .. && \
-    ninja -j $(getconf _NPROCESSORS_ONLN) && \
-    ninja -j $(getconf _NPROCESSORS_ONLN) install && \
+    ninja -j ${BUILD_JOBS} && \
+    ninja -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/pgrouting.control
 
 #########################################################################################
@@ -377,12 +406,15 @@ WORKDIR /ext-src
 
 COPY compute/patches/plv8* ./
 COPY code/plv8 ./plv8-src
+# Pre-populate v8-cmake (plv8's git submodule) so `make v8` doesn't try
+# to `git submodule update --init` from GitHub (unreachable in CI).
+COPY code/v8-cmake ./plv8-src/deps/v8-cmake
 
 # plv8 3.2.3 supports v17
 # last release v3.2.3 - Sep 7, 2024
 #
-# clone the repo instead of downloading the release tarball because plv8 has submodule dependencies
-# and the release tarball doesn't include them
+# clone the repo (not release tarball) so we can apply version-specific patches;
+# v8-cmake (plv8's submodule) is pre-populated above — `make v8` builds V8 from it
 #
 # Use new version only for v17
 # because since v3.2, plv8 doesn't include plcoffee and plls extensions
@@ -408,11 +440,12 @@ ARG PG_VERSION
 WORKDIR /ext-src/plv8-src
 # ninja is pip-installed in build-deps (inherited here); ncurses-devel/binutils/
 # clang to be verified in EulerOS 2.0SP9.
-RUN yum makecache && \
+RUN --mount=type=cache,target=/var/cache/yum \
+    yum makecache && \
     yum install -y --allowerasing --nobest python3-devel ncurses-devel binutils clang \
-    && yum clean all && rm -rf /var/cache/yum
+    && true
 COPY --from=plv8-src /ext-src/ /ext-src/
-RUN make DOCKER=1 -j $(getconf _NPROCESSORS_ONLN) v8
+RUN make DOCKER=1 -j ${BUILD_JOBS} v8
 
 # Step 2: Build the PostgreSQL-dependent parts
 COPY --from=pg-build /usr/local/pgsql /usr/local/pgsql
@@ -421,7 +454,7 @@ RUN \
     # generate and copy upgrade scripts
     make generate_upgrades && \
     cp upgrade/* /usr/local/pgsql/share/extension/ && \
-    make DOCKER=1 -j $(getconf _NPROCESSORS_ONLN) install && \
+    make DOCKER=1 -j ${BUILD_JOBS} install && \
     rm -rf /plv8-* && \
     find /usr/local/pgsql/ -name "plv8-*.so" | xargs strip && \
     # don't break computes with installed old version of plv8
@@ -469,7 +502,7 @@ WORKDIR /ext-src/h3-src
 RUN mkdir build && cd build && \
     cmake .. -GNinja -DBUILD_BENCHMARKS=0 -DCMAKE_BUILD_TYPE=Release \
         -DBUILD_FUZZERS=0 -DBUILD_FILTERS=0 -DBUILD_GENERATORS=0 -DBUILD_TESTING=0 \
-    && ninja -j $(getconf _NPROCESSORS_ONLN) && \
+    && ninja -j ${BUILD_JOBS} && \
     DESTDIR=/h3 ninja install && \
     cp -R /h3/usr / && \
     rm -rf build
@@ -478,8 +511,8 @@ WORKDIR /ext-src/h3-pg-src
 RUN mkdir -p build && cd build && \
     cmake .. -DFETCHCONTENT_SOURCE_DIR_H3=/ext-src/h3-src -DFETCHCONTENT_FULLY_DISCONNECTED=ON && \
     cd .. && \
-    make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+    make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/h3.control && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/h3_postgis.control
 
@@ -503,8 +536,8 @@ RUN mv postgresql-unit-7.9.tar.gz postgresql-unit.tar.gz && \
 FROM pg-build AS postgresql-unit-build
 COPY --from=postgresql-unit-src /ext-src/ /ext-src/
 WORKDIR /ext-src/postgresql-unit-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+RUN make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install && \
     # unit extension's "create extension" script relies on absolute install path to fill some reference tables.
     # We move the extension from '/usr/local/pgsql/' to '/usr/local/'  after it is build. So we need to adjust the path.
     # This one-liner removes pgsql/ part of the path.
@@ -537,8 +570,8 @@ RUN cd pgvector-src && \
 FROM pg-build AS pgvector-build
 COPY --from=pgvector-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pgvector-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) OPTFLAGS="" && \
-    make -j $(getconf _NPROCESSORS_ONLN) OPTFLAGS="" install && \
+RUN make -j ${BUILD_JOBS} OPTFLAGS="" && \
+    make -j ${BUILD_JOBS} OPTFLAGS="" install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/vector.control
 
 #########################################################################################
@@ -555,7 +588,7 @@ COPY /code/pg_textsearch ./pg_textsearch-src
 FROM pg-build AS pg_textsearch-build
 COPY --from=pg_textsearch-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_textsearch-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) install && \
+RUN make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/pg_textsearch.control
 
 #########################################################################################
@@ -575,7 +608,7 @@ COPY /code/pgjwt ./pgjwt-src
 FROM pg-build AS pgjwt-build
 COPY --from=pgjwt-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pgjwt-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) install && \
+RUN make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/pgjwt.control
 
 #########################################################################################
@@ -595,8 +628,8 @@ COPY /code/hypopg ./hypopg-src
 FROM pg-build AS hypopg-build
 COPY --from=hypopg-src /ext-src/ /ext-src/
 WORKDIR /ext-src/hypopg-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+RUN make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/hypopg.control
 
 #########################################################################################
@@ -646,8 +679,8 @@ COPY /code/pg_hashids ./pg_hashids-src
 FROM pg-build AS pg_hashids-build
 COPY --from=pg_hashids-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_hashids-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) USE_PGXS=1 && \
-    make -j $(getconf _NPROCESSORS_ONLN) install USE_PGXS=1 && \
+RUN make -j ${BUILD_JOBS} USE_PGXS=1 && \
+    make -j ${BUILD_JOBS} install USE_PGXS=1 && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/pg_hashids.control
 
 #########################################################################################
@@ -674,8 +707,8 @@ RUN mv rum-cb1edffc57736cd2a4455f8d0feab0d69928da25.tar.gz rum.tar.gz && \
 FROM pg-build AS rum-build
 COPY --from=rum-src /ext-src/ /ext-src/
 WORKDIR /ext-src/rum-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) USE_PGXS=1 && \
-    make -j $(getconf _NPROCESSORS_ONLN) install USE_PGXS=1 && \
+RUN make -j ${BUILD_JOBS} USE_PGXS=1 && \
+    make -j ${BUILD_JOBS} install USE_PGXS=1 && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/rum.control
 
 #########################################################################################
@@ -695,8 +728,8 @@ COPY code/pgtap ./pgtap-src
 FROM pg-build AS pgtap-build
 COPY --from=pgtap-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pgtap-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+RUN make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/pgtap.control
 
 #########################################################################################
@@ -716,8 +749,8 @@ COPY code/ip4r ./ip4r-src
 FROM pg-build AS ip4r-build
 COPY --from=ip4r-src /ext-src/ /ext-src/
 WORKDIR /ext-src/ip4r-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+RUN make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/ip4r.control
 
 #########################################################################################
@@ -737,8 +770,8 @@ COPY code/prefix ./prefix-src
 FROM pg-build AS prefix-build
 COPY --from=prefix-src /ext-src/ /ext-src/
 WORKDIR /ext-src/prefix-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+RUN make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/prefix.control
 
 #########################################################################################
@@ -758,8 +791,8 @@ COPY code/postgresql-hll ./hll-src
 FROM pg-build AS hll-build
 COPY --from=hll-src /ext-src/ /ext-src/
 WORKDIR /ext-src/hll-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+RUN make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/hll.control
 
 #########################################################################################
@@ -779,8 +812,8 @@ COPY code/plpgsql_check ./plpgsql_check-src
 FROM pg-build AS plpgsql_check-build
 COPY --from=plpgsql_check-src /ext-src/ /ext-src/
 WORKDIR /ext-src/plpgsql_check-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) USE_PGXS=1 && \
-    make -j $(getconf _NPROCESSORS_ONLN) install USE_PGXS=1 && \
+RUN make -j ${BUILD_JOBS} USE_PGXS=1 && \
+    make -j ${BUILD_JOBS} install USE_PGXS=1 && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/plpgsql_check.control
 
 #########################################################################################
@@ -814,8 +847,8 @@ COPY --from=timescaledb-src /ext-src/ /ext-src/
 WORKDIR /ext-src/timescaledb-src
 RUN ./bootstrap -DSEND_TELEMETRY_DEFAULT:BOOL=OFF -DUSE_TELEMETRY:BOOL=OFF -DAPACHE_ONLY:BOOL=ON -DCMAKE_BUILD_TYPE=Release && \
     cd build && \
-    make -j $(getconf _NPROCESSORS_ONLN) && \
-    make install -j $(getconf _NPROCESSORS_ONLN) && \
+    make -j ${BUILD_JOBS} && \
+    make install -j ${BUILD_JOBS} && \
     echo "trusted = true" >> /usr/local/pgsql/share/extension/timescaledb.control
 
 #########################################################################################
@@ -829,7 +862,7 @@ ARG PG_VERSION
 
 # version-specific, has separate releases for each version
 WORKDIR /ext-src
-COPY code/pg_hint_plan_REL17_1_7_0 ./pg_hint_plan-src
+COPY code/pg_hint_plan ./pg_hint_plan-src
 RUN case "${PG_VERSION:?}" in \
       "v14") \
         export PG_HINT_PLAN_VERSION=14_1_4_1 \
@@ -853,11 +886,18 @@ RUN case "${PG_VERSION:?}" in \
     esac
 
 FROM pg-build AS pg_hint_plan-build
+ARG PG_VERSION
 COPY --from=pg_hint_plan-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_hint_plan-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make install -j $(getconf _NPROCESSORS_ONLN) && \
-    echo "trusted = true" >> /usr/local/pgsql/share/extension/pg_hint_plan.control
+# Only v17 has a release tag (REL17_1_7_0) in the codehub fork.
+# For v14/v15/v16, skip — no release tag available and no patch exists.
+RUN if [ "${PG_VERSION}" = "v17" ]; then \
+      make -j ${BUILD_JOBS} && \
+      make install -j ${BUILD_JOBS} && \
+      echo "trusted = true" >> /usr/local/pgsql/share/extension/pg_hint_plan.control; \
+    else \
+      echo "pg_hint_plan: skipping build for ${PG_VERSION} (no release tag available)"; \
+    fi
 
 
 #########################################################################################
@@ -880,8 +920,8 @@ RUN patch -p2 < /ext-src/pg_cron.patch
 FROM pg-build AS pg_cron-build
 COPY --from=pg_cron-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_cron-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+RUN make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/pg_cron.control
 
 #########################################################################################
@@ -919,9 +959,10 @@ RUN case "${PG_VERSION:?}" in \
 FROM pg-build AS rdkit-build
 # TODO(euler): verify eigen3-devel / boost-devel in EulerOS 2.0SP9 (Debian used
 # versioned libboost-1.74 sub-packages; EulerOS boost-devel covers them all).
-RUN yum makecache --enablerepo=oe-everything --enablerepo=oe-epol && \
+RUN --mount=type=cache,target=/var/cache/yum \
+    yum makecache --enablerepo=oe-everything --enablerepo=oe-epol && \
     yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol boost-devel eigen3-devel \
-    && yum clean all && rm -rf /var/cache/yum
+    && true
 
 COPY --from=rdkit-src /ext-src/ /ext-src/
 COPY 3rd/Catch2-3.4.0.tar.gz /ext-src/
@@ -936,6 +977,7 @@ RUN tar xzf /ext-src/Catch2-3.4.0.tar.gz -C /ext-src && \
     rm -f /ext-src/rdkit-src/External/CoordGen/*.tar.gz && \
     rm -f /ext-src/rdkit-src/External/AvalonTools/*.tar.gz && \
     rm -f /ext-src/rdkit-src/External/INCHI-API/*.zip && \
+    echo "[rdkit] BUILD_JOBS=${BUILD_JOBS:-2}" && \
     # openEuler boost-devel lacks BoostConfig.cmake; drop CONFIG mode so cmake
     # uses FindBoost.cmake (module) to find boost headers+libs.
     sed -i '/find_package(Boost/s/ CONFIG)/)/' CMakeLists.txt && \
@@ -972,8 +1014,8 @@ RUN tar xzf /ext-src/Catch2-3.4.0.tar.gz -C /ext-src && \
         -D FETCHCONTENT_FULLY_DISCONNECTED=ON \
         -GNinja \
         . && \
-    ninja -j $(getconf _NPROCESSORS_ONLN) && \
-    ninja -j $(getconf _NPROCESSORS_ONLN) install && \
+    ninja -j ${BUILD_JOBS} && \
+    ninja -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/rdkit.control
 
 #########################################################################################
@@ -993,8 +1035,8 @@ COPY code/pg_uuidv7 ./pg_uuidv7-src
 FROM pg-build AS pg_uuidv7-build
 COPY --from=pg_uuidv7-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_uuidv7-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+RUN make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/pg_uuidv7.control
 
 #########################################################################################
@@ -1014,8 +1056,8 @@ COPY code/pg_roaringbitmap ./pg_roaringbitmap-src
 FROM pg-build AS pg_roaringbitmap-build
 COPY --from=pg_roaringbitmap-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_roaringbitmap-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+RUN make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/roaringbitmap.control
 
 #########################################################################################
@@ -1051,8 +1093,8 @@ RUN case "${PG_VERSION:?}" in \
 FROM pg-build AS pg_semver-build
 COPY --from=pg_semver-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_semver-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+RUN make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/semver.control
 
 #########################################################################################
@@ -1061,10 +1103,12 @@ RUN make -j $(getconf _NPROCESSORS_ONLN) && \
 #
 #########################################################################################
 FROM build-deps AS build-deps-with-cargo
+ARG CARGO_JOBS=4
+ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-4}
 
 ENV HOME=/home/nonroot
 ENV PATH="/home/nonroot/.cargo/bin:$PATH"
-##临时设置环境变量
+##涓存椂璁剧疆鐜鍙橀噺
 ENV RUSTUP_UPDATE_ROOT=http://rust.inhuawei.com/rustup-static/rustup
 ENV RUSTUP_DIST_SERVER=http://rust.inhuawei.com/rustup-static
 
@@ -1083,17 +1127,34 @@ RUN curl -sSfO http://rust.inhuawei.com/rustup-static/rustup-init.sh && \
 RUN mkdir -p /home/nonroot/.cargo && \
     echo -e "[source.crates-io]\nreplace-with = 'mirror'\n\n[source.mirror]\nregistry = \"sparse+http://mirrors.tools.huawei.com/cargo/\"\n\n[net]\ngit-fetch-with-cli = true\n\n[http]\nssl-check = false" > /home/nonroot/.cargo/config.toml
 
+# Restore cached cargo registry, installed binaries, and git checkouts from
+# CloudBuild binary cache (EFS). On first build, these dirs only contain
+# .gitkeep files → effectively a no-op. On subsequent builds, they contain
+# the full cargo registry + cargo-pgrx binaries → skips ~5-10 min of downloads
+# and cargo-pgrx compilations. Extracted post-build by build.sh.
+COPY --chown=nonroot build-cache/cargo/.cargo/registry/ /home/nonroot/.cargo/registry/
+COPY --chown=nonroot build-cache/cargo/.cargo/bin/ /home/nonroot/.cargo/bin/
+COPY --chown=nonroot build-cache/cargo/.cargo/git/ /home/nonroot/.cargo/git/
+
 #########################################################################################
 #
-# Layer "pg-build with Rust toolchain installed"
-# This layer is base and common for layers with `pgrx`
+# Layer "cargo-cache-collector"
+# Lightweight stage that installs cargo-pgrx 0.16.1 to populate the cargo registry
+# with shared crates. build.sh extracts .cargo/ from this stage for CloudBuild
+# binary cache persistence. Does NOT depend on pg-build → fast to build/extract.
+# On subsequent builds, cached .cargo/bin/cargo-pgrx → skips ~3 min compilation.
 #
 #########################################################################################
+FROM build-deps-with-cargo AS cargo-cache-collector
+ARG CARGO_JOBS=4
+RUN CARGO_BUILD_JOBS="${CARGO_JOBS:-2}" cargo install --locked --version 0.16.1 cargo-pgrx
 FROM pg-build AS pg-build-with-cargo
 ARG PG_VERSION
+ARG CARGO_JOBS=4
 
 ENV HOME=/home/nonroot
 ENV PATH="/home/nonroot/.cargo/bin:$PATH"
+ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-4}
 # Set rustup mirrors for offline CI (env vars don't propagate via COPY --from)
 ENV RUSTUP_UPDATE_ROOT=http://rust.inhuawei.com/rustup-static/rustup
 ENV RUSTUP_DIST_SERVER=http://rust.inhuawei.com/rustup-static
@@ -1111,11 +1172,12 @@ COPY --from=build-deps-with-cargo /home/nonroot /home/nonroot
 FROM pg-build-with-cargo AS rust-extensions-build
 ARG PG_VERSION
 
-RUN case "${PG_VERSION:?}" in \
+RUN \
+    case "${PG_VERSION:?}" in \
         'v17') \
             echo 'v17 is not supported yet by pgrx. Quit' && exit 0;; \
     esac && \
-    cargo install --locked --version 0.11.3 cargo-pgrx && \
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo install --locked --version 0.11.3 cargo-pgrx && \
     /bin/bash -c 'cargo pgrx init --pg${PG_VERSION:1}=/usr/local/pgsql/bin/pg_config'
 
 USER root
@@ -1133,7 +1195,8 @@ USER root
 FROM pg-build-with-cargo AS rust-extensions-build-pgrx12
 ARG PG_VERSION
 
-RUN cargo install --locked --version 0.12.9 cargo-pgrx && \
+RUN \
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo install --locked --version 0.12.9 cargo-pgrx && \
     /bin/bash -c 'cargo pgrx init --pg${PG_VERSION:1}=/usr/local/pgsql/bin/pg_config'
 
 USER root
@@ -1150,7 +1213,9 @@ USER root
 FROM pg-build-with-cargo AS rust-extensions-build-pgrx14
 ARG PG_VERSION
 
-RUN cargo install --locked --version 0.14.1 cargo-pgrx && \
+RUN \
+    echo "[pgrx14] CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}" && \
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" RUST_BACKTRACE=full cargo install --locked --version 0.14.1 cargo-pgrx && \
     /bin/bash -c 'cargo pgrx init --pg${PG_VERSION:1}=/usr/local/pgsql/bin/pg_config'
 
 USER root
@@ -1210,7 +1275,8 @@ COPY code/mp11 /tmp/mp11
 COPY code/dlpack /tmp/dlpack
 COPY code/FP16 /tmp/FP16
 
-RUN yum makecache && yum install -y --allowerasing --nobest zip && \
+RUN --mount=type=cache,target=/var/cache/yum \
+    yum makecache && yum install -y --allowerasing --nobest zip && \
     MIRROR=/ext-src/onnxruntime-src/mirror/github.com && \
     mkdir -p $MIRROR/protocolbuffers/protobuf/archive/refs/tags \
              $MIRROR/google/re2/archive/refs/tags \
@@ -1235,9 +1301,10 @@ RUN yum makecache && yum install -y --allowerasing --nobest zip && \
 # cmake 3.26 or higher is required, so installing it using pip.
 # TODO(euler): python3 venv module may need python3-libs / python3-devel on EulerOS.
 WORKDIR /ext-src/onnxruntime-src
-RUN yum makecache && \
+RUN --mount=type=cache,target=/var/cache/yum \
+    yum makecache && \
     yum install -y --allowerasing --nobest python3 python3-pip python3-libs && \
-    yum clean all && rm -rf /var/cache/yum && \
+    true && \
     python3 -m venv venv && \
     . venv/bin/activate && \
     python3 -m pip install --index-url https://mirrors.tools.huawei.com/pypi/simple/ --trusted-host mirrors.tools.huawei.com cmake==3.30.5
@@ -1275,23 +1342,27 @@ RUN cd /ext-src/onnxruntime-src/build/Linux/Release/_deps/re2-src && \
     ls -la /ext-src/onnxruntime-src/build/Linux/Release/_deps/re2-build/libre2.a
 
 WORKDIR /ext-src/pgrag-src
-RUN cd exts/rag && \
+ENV CARGO_TARGET_DIR=/opt/pgrx-target-0.14
+RUN \
+    cd exts/rag && \
     sed -i 's/pgrx = "0.14.1"/pgrx = { version = "0.14.1", features = [ "unsafe-postgres" ] }/g' Cargo.toml && \
-    cargo pgrx install --release && \
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo pgrx install --release && \
     echo "trusted = true" >> /usr/local/pgsql/share/extension/rag.control
 
-RUN cd exts/rag_bge_small_en_v15 && \
+RUN \
+    cd exts/rag_bge_small_en_v15 && \
     sed -i 's/pgrx = "0.14.1"/pgrx = { version = "0.14.1", features = [ "unsafe-postgres" ] }/g' Cargo.toml && \
     ORT_LIB_LOCATION=/ext-src/onnxruntime-src/build/Linux \
         REMOTE_ONNX_URL=http://pg-ext-s3-gateway.pg-ext-s3-gateway.svc.cluster.local/pgrag-data/bge_small_en_v15.onnx \
-        cargo pgrx install --release --features remote_onnx && \
+        CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo pgrx install --release --features remote_onnx && \
     echo "trusted = true" >> /usr/local/pgsql/share/extension/rag_bge_small_en_v15.control
 
-RUN cd exts/rag_jina_reranker_v1_tiny_en && \
+RUN \
+    cd exts/rag_jina_reranker_v1_tiny_en && \
     sed -i 's/pgrx = "0.14.1"/pgrx = { version = "0.14.1", features = [ "unsafe-postgres" ] }/g' Cargo.toml && \
     ORT_LIB_LOCATION=/ext-src/onnxruntime-src/build/Linux \
         REMOTE_ONNX_URL=http://pg-ext-s3-gateway.pg-ext-s3-gateway.svc.cluster.local/pgrag-data/jina_reranker_v1_tiny_en.onnx \
-        cargo pgrx install --release --features remote_onnx && \
+        CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo pgrx install --release --features remote_onnx && \
     echo "trusted = true" >> /usr/local/pgsql/share/extension/rag_jina_reranker_v1_tiny_en.control
 
 #########################################################################################
@@ -1307,15 +1378,18 @@ RUN cd exts/rag_jina_reranker_v1_tiny_en && \
 #########################################################################################
 FROM pg-build-with-cargo AS pgvectorscale-build
 ARG PG_VERSION
-RUN cargo install --locked --version 0.16.1 cargo-pgrx && \
+RUN \
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo install --locked --version 0.16.1 cargo-pgrx && \
     /bin/bash -c 'cargo pgrx init --pg${PG_VERSION:1}=/usr/local/pgsql/bin/pg_config'
 
 USER root
 WORKDIR /ext-src
 COPY code/pgvectorscale ./pgvectorscale-src
-RUN cd pgvectorscale-src/pgvectorscale && \
+ENV CARGO_TARGET_DIR=/opt/pgrx-target-0.16
+RUN \
+    cd pgvectorscale-src/pgvectorscale && \
     sed -i 's/pgrx = "=0.16.1"/pgrx = { version = "=0.16.1", features = ["unsafe-postgres"] }/g' Cargo.toml && \
-    cargo pgrx install --release --no-default-features --features "pg${PG_VERSION#v} neon" && \
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo pgrx install --release --no-default-features --features "pg${PG_VERSION#v} neon" && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/vectorscale.control
 
 
@@ -1335,7 +1409,9 @@ COPY code/pg_jsonschema ./pg_jsonschema-src
 FROM rust-extensions-build-pgrx12 AS pg_jsonschema-build
 COPY --from=pg_jsonschema-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_jsonschema-src
+ENV CARGO_TARGET_DIR=/opt/pgrx-target-0.12
 RUN \
+    \
     # see commit 252b3685a27a0f4c31a0f91e983c6314838e89e8
     # `unsafe-postgres` feature allows to build pgx extensions
     # against postgres forks that decided to change their ABI name (like us).
@@ -1343,7 +1419,7 @@ RUN \
     # pgx. As this feature is new few manual version bumps were required.
     sed -i 's/pgrx = "0.12.6"/pgrx = { version = "0.12.9", features = [ "unsafe-postgres" ] }/g' Cargo.toml && \
     sed -i 's/pgrx-tests = "0.12.6"/pgrx-tests = "0.12.9"/g' Cargo.toml && \
-    cargo pgrx install --release && \
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo pgrx install --release && \
     echo "trusted = true" >> /usr/local/pgsql/share/extension/pg_jsonschema.control
 
 #########################################################################################
@@ -1369,7 +1445,9 @@ RUN cd pg_graphql-src && \
 FROM rust-extensions-build-pgrx12 AS pg_graphql-build
 COPY --from=pg_graphql-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_graphql-src
-RUN cargo pgrx install --release && \
+ENV CARGO_TARGET_DIR=/opt/pgrx-target-0.12
+RUN \
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo pgrx install --release && \
     # it's needed to enable extension because it uses untrusted C language
     sed -i 's/superuser = false/superuser = true/g' /usr/local/pgsql/share/extension/pg_graphql.control && \
     echo "trusted = true" >> /usr/local/pgsql/share/extension/pg_graphql.control
@@ -1397,7 +1475,9 @@ RUN cd pg_tiktoken-src && \
 FROM rust-extensions-build-pgrx12 AS pg_tiktoken-build
 COPY --from=pg_tiktoken-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_tiktoken-src
-RUN cargo pgrx install --release && \
+ENV CARGO_TARGET_DIR=/opt/pgrx-target-0.12
+RUN \
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo pgrx install --release && \
     echo "trusted = true" >> /usr/local/pgsql/share/extension/pg_tiktoken.control
 
 #################################################################################### #####
@@ -1426,9 +1506,11 @@ RUN case "${PG_VERSION:?}" in \
 FROM rust-extensions-build AS pgx_ulid-build
 COPY --from=pgx_ulid-src /ext-src/ /ext-src/
 WORKDIR /ext-src/
-RUN if [ -d pgx_ulid-src ]; then \
+ENV CARGO_TARGET_DIR=/opt/pgrx-target-0.11
+RUN \
+    if [ -d pgx_ulid-src ]; then \
         cd pgx_ulid-src && \
-        cargo pgrx install --release && \
+        CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo pgrx install --release && \
         echo 'trusted = true' >> /usr/local/pgsql/share/extension/ulid.control; \
     fi
 
@@ -1458,9 +1540,11 @@ FROM rust-extensions-build-pgrx12 AS pgx_ulid-pgrx12-build
 ARG PG_VERSION
 WORKDIR /ext-src
 COPY --from=pgx_ulid-pgrx12-src /ext-src/ /ext-src/
-RUN if [ -d pgx_ulid-src ]; then \
+ENV CARGO_TARGET_DIR=/opt/pgrx-target-0.12
+RUN \
+    if [ -d pgx_ulid-src ]; then \
         cd pgx_ulid-src && \
-        cargo pgrx install --release && \
+        CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo pgrx install --release && \
         echo 'trusted = true' >> /usr/local/pgsql/share/extension/pgx_ulid.control; \
     fi
 
@@ -1489,7 +1573,9 @@ RUN cd pg_session_jwt-src && \
 FROM rust-extensions-build-pgrx12 AS pg_session_jwt-build
 COPY --from=pg_session_jwt-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_session_jwt-src
-RUN cargo pgrx install --release
+ENV CARGO_TARGET_DIR=/opt/pgrx-target-0.12
+RUN \
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo pgrx install --release
 
 #########################################################################################
 #
@@ -1517,8 +1603,8 @@ ARG PG_VERSION
 COPY --from=pg_anon-src /ext-src/ /ext-src/
 WORKDIR /ext-src
 RUN cd pg_anon-src && \
-    make -j $(getconf _NPROCESSORS_ONLN) extension PG_CONFIG=/usr/local/pgsql/bin/pg_config PGVER=pg$(echo "$PG_VERSION" | sed 's/^v//') && \
-    make -j $(getconf _NPROCESSORS_ONLN) install PG_CONFIG=/usr/local/pgsql/bin/pg_config PGVER=pg$(echo "$PG_VERSION" | sed 's/^v//') && \
+    make -j ${BUILD_JOBS} extension PG_CONFIG=/usr/local/pgsql/bin/pg_config PGVER=pg$(echo "$PG_VERSION" | sed 's/^v//') && \
+    make -j ${BUILD_JOBS} install PG_CONFIG=/usr/local/pgsql/bin/pg_config PGVER=pg$(echo "$PG_VERSION" | sed 's/^v//') && \
     chmod -R a+r ../pg_anon-src && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/anon.control;
 
@@ -1542,8 +1628,8 @@ COPY code/wal2json wal2json-src
 FROM pg-build AS wal2json-build
 COPY --from=wal2json-src /ext-src/ /ext-src/
 WORKDIR /ext-src/wal2json-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install
+RUN make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install
 
 #########################################################################################
 #
@@ -1562,8 +1648,8 @@ COPY code/pg_ivm pg_ivm-src
 FROM pg-build AS pg_ivm-build
 COPY --from=pg_ivm-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_ivm-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+RUN make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/pg_ivm.control
 
 #########################################################################################
@@ -1583,8 +1669,8 @@ COPY code/pg_partman pg_partman-src
 FROM pg-build AS pg_partman-build
 COPY --from=pg_partman-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_partman-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install && \
+RUN make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/pg_partman.control
 
 #########################################################################################
@@ -1607,8 +1693,9 @@ RUN wget --no-check-certificate https://cmc.cloudartifact.szv.dragon.tools.huawe
 FROM rust-extensions-build AS pg_mooncake-build
 COPY --from=pg_mooncake-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_mooncake-src
-RUN make release -j $(getconf _NPROCESSORS_ONLN) && \
-    make install -j $(getconf _NPROCESSORS_ONLN) && \
+RUN echo "[pg_mooncake] BUILD_JOBS=${BUILD_JOBS:-2} CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}" && \
+    make release -j ${BUILD_JOBS:-2} && \
+    make install -j ${BUILD_JOBS:-2} && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/pg_mooncake.control
 
 #########################################################################################
@@ -1633,7 +1720,7 @@ FROM pg-build AS pg_duckdb-build
 ARG PG_VERSION
 COPY --from=pg_duckdb-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_duckdb-src
-RUN make install -j $(getconf _NPROCESSORS_ONLN) && \
+RUN make install -j ${BUILD_JOBS} && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/pg_duckdb.control
 
 #########################################################################################
@@ -1651,8 +1738,8 @@ COPY code/pg_repack pg_repack-src
 FROM rust-extensions-build AS pg_repack-build
 COPY --from=pg_repack-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_repack-src
-RUN make -j $(getconf _NPROCESSORS_ONLN) && \
-    make -j $(getconf _NPROCESSORS_ONLN) install
+RUN make -j ${BUILD_JOBS} && \
+    make -j ${BUILD_JOBS} install
 
 
 #########################################################################################
@@ -1693,7 +1780,7 @@ RUN case "${PG_VERSION}" in \
 FROM pg-build AS pgaudit-build
 COPY --from=pgaudit-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pgaudit-src
-RUN make install USE_PGXS=1 -j $(getconf _NPROCESSORS_ONLN)
+RUN make install USE_PGXS=1 -j ${BUILD_JOBS}
 
 #########################################################################################
 #
@@ -1718,7 +1805,7 @@ RUN case "${PG_VERSION}" in \
 FROM pg-build AS pgauditlogtofile-build
 COPY --from=pgauditlogtofile-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pgauditlogtofile-src
-RUN make install USE_PGXS=1 -j $(getconf _NPROCESSORS_ONLN)
+RUN make install USE_PGXS=1 -j ${BUILD_JOBS}
 
 #########################################################################################
 #
@@ -1743,7 +1830,7 @@ ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 RUN mkdir -p /home/nonroot/.cargo && \
     echo -e "[source.crates-io]\nreplace-with = 'mirror'\n\n[source.mirror]\nregistry = \"sparse+http://mirrors.tools.huawei.com/cargo/\"\n\n[net]\ngit-fetch-with-cli = true\n\n[http]\nssl-check = false" > /home/nonroot/.cargo/config.toml
 
-RUN make -j $(getconf _NPROCESSORS_ONLN) -C pgxn -s install-compute \
+RUN make -j ${BUILD_JOBS} -C pgxn -s install-compute \
       BUILD_TYPE=release CARGO_BUILD_FLAGS="--release" NEON_CARGO_ARTIFACT_TARGET_DIR="$(pwd)/target/release"
 
 #########################################################################################
@@ -1837,7 +1924,9 @@ FROM extensions-${EXTENSIONS} AS neon-pg-ext-build
 #########################################################################################
 FROM build-deps-with-cargo AS compute-tools
 ARG BUILD_TAG
+ARG CARGO_JOBS=4
 ENV BUILD_TAG=$BUILD_TAG
+ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-4}
 
 USER nonroot
 # Copy entire project to get Cargo.* files with proper dependencies for the whole project
@@ -1852,7 +1941,8 @@ RUN mkdir -p /home/nonroot/.cargo && \
     git config --global url."file:///opt/neon-git-deps/azure-sdk-for-rust".insteadOf "https://github.com/neondatabase/azure-sdk-for-rust.git" && \
     git config --global url."file:///opt/neon-git-deps/tokio-epoll-uring".insteadOf "https://github.com/neondatabase/tokio-epoll-uring.git" && \
     git config --global url."file:///opt/neon-git-deps/framed-websockets".insteadOf "https://github.com/neondatabase/framed-websockets" && \
-    cargo build --profile release-line-debug-size-lto --bin compute_ctl --bin fast_import --bin local_proxy && \
+    echo "[compute-tools] CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}" && \
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" RUST_BACKTRACE=full cargo build --profile release-line-debug-size-lto --bin compute_ctl --bin fast_import --bin local_proxy && \
     mkdir target-bin && \
     cp target/release-line-debug-size-lto/compute_ctl \
        target/release-line-debug-size-lto/fast_import \
@@ -1865,7 +1955,12 @@ RUN mkdir -p /home/nonroot/.cargo && \
 #
 #########################################################################################
 
-FROM registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1 AS pgbouncer
+FROM ${HCE_BASE_IMAGE} AS pgbouncer
+
+ARG BUILD_JOBS=8
+ARG CARGO_JOBS=4
+ENV BUILD_JOBS=${BUILD_JOBS:-8}
+ENV CARGO_BUILD_JOBS=${CARGO_JOBS:-4}
 
 ENV RUSTUP_UPDATE_ROOT=http://rust.inhuawei.com/rustup-static/rustup
 ENV RUSTUP_DIST_SERVER=http://rust.inhuawei.com/rustup-static
@@ -1874,7 +1969,8 @@ RUN mkdir -p /home/nonroot/.cargo && \
 
 COPY .build_config/lakebase-neon/hce.repo /etc/yum.repos.d/hce.repo
 
-RUN set -e \
+RUN --mount=type=cache,target=/var/cache/yum \
+    set -e \
     && yum makecache \
     && yum install -y --allowerasing --nobest \
         gcc gcc-c++ make \
@@ -1887,7 +1983,7 @@ RUN set -e \
         pkgconfig \
         libcurl-devel \
         openssl-devel \
-    && yum clean all && rm -rf /var/cache/yum
+    && true
 
 # Use `dist_man_MANS=` to skip manpage generation (which requires python3/pandoc)
 ENV PGBOUNCER_TAG=pgbouncer_1_24_1
@@ -1896,7 +1992,7 @@ RUN set -e \
     && cd pgbouncer \
     && ./autogen.sh \
     && ./configure --prefix=/usr/local/pgbouncer \
-    && make -j $(nproc) dist_man_MANS= \
+    && make -j ${BUILD_JOBS} dist_man_MANS= \
     && make install dist_man_MANS=
 
 #########################################################################################
@@ -1976,9 +2072,10 @@ ARG DEBIAN_VERSION=bookworm
 # This is required for the PostGIS test. proj-devel from openEuler repos;
 # gdal-devel dropped (HCE/openEuler lack it; postgis built --without-raster so
 # raster tests are off and gdal is not needed).
-RUN yum makecache --enablerepo=oe-everything --enablerepo=oe-epol \
+RUN --mount=type=cache,target=/var/cache/yum \
+    yum makecache --enablerepo=oe-everything --enablerepo=oe-epol \
     && yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol proj-devel time \
-    && yum clean all && rm -rf /var/cache/yum
+    && true
 
 COPY docker-compose/ext-src/ /ext-src/
 
@@ -2005,8 +2102,13 @@ COPY --from=hll-src /ext-src/ /ext-src/
 COPY --from=plpgsql_check-src /ext-src/ /ext-src/
 #COPY --from=timescaledb-src /ext-src/ /ext-src/
 COPY --from=pg_hint_plan-src /ext-src/ /ext-src/
-COPY compute/patches/pg_hint_plan_${PG_VERSION:?}.patch /ext-src
-RUN cd /ext-src/pg_hint_plan-src && patch -p1 < /ext-src/pg_hint_plan_${PG_VERSION:?}.patch
+# pg_hint_plan patches only exist for v16/v17; skip patch for v14/v15
+RUN cd /ext-src/pg_hint_plan-src && \
+    if [ -f /ext-src/pg_hint_plan_${PG_VERSION:?}.patch ]; then \
+      patch -p1 < /ext-src/pg_hint_plan_${PG_VERSION:?}.patch; \
+    else \
+      echo "no pg_hint_plan patch for ${PG_VERSION}, skipping"; \
+    fi
 COPY --from=pg_cron-src /ext-src/ /ext-src/
 #COPY --from=pgx_ulid-src /ext-src/ /ext-src/
 #COPY --from=pgx_ulid-pgrx12-src /ext-src/ /ext-src/
@@ -2030,10 +2132,11 @@ RUN echo /usr/local/pgsql/lib > /etc/ld.so.conf.d/00-neon.conf && /sbin/ldconfig
 # TODO(euler): libtap-parser-sourcehandler-pgtap-perl is a Debian perl module name;
 # on EulerOS it may need `cpan TAP::Parser::SourceHandler::pgTAP` or a different rpm.
 # parallel/jq may need EPEL or different names on EulerOS 2.0SP9.
-RUN yum makecache --enablerepo=oe-everything --enablerepo=oe-epol \
+RUN --mount=type=cache,target=/var/cache/yum \
+    yum makecache --enablerepo=oe-everything --enablerepo=oe-epol \
     && yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol jq \
     && (yum install -y --allowerasing --nobest --enablerepo=oe-everything --enablerepo=oe-epol parallel || echo "WARN: parallel not packaged; run-tests may run serially") \
-    && yum clean all && rm -f /ext-src/*.tar.gz /ext-src/*.patch /var/cache/yum
+    && rm -f /ext-src/*.tar.gz /ext-src/*.patch
 ENV PATH=/usr/local/pgsql/bin:$PATH
 ENV PGHOST=compute1
 ENV PGPORT=55433
@@ -2047,7 +2150,7 @@ ENV PG_VERSION=${PG_VERSION:?}
 # Put it all together into the final image
 #
 #########################################################################################
-FROM registry-cbu.huawei.com/hce_docker/hce_x86_64:2.0.2607.1
+FROM ${HCE_BASE_IMAGE}
 ARG DEBIAN_VERSION=bookworm
 
 ENV RUSTUP_UPDATE_ROOT=http://rust.inhuawei.com/rustup-static/rustup
@@ -2096,7 +2199,8 @@ RUN yum makecache --enablerepo=oe-everything --enablerepo=oe-epol && \
 
 # Add user postgres
 RUN mkdir -p /var/db && useradd -m -d /var/db/postgres postgres && \
-    usermod -p '$6$neonpg$wpxbPZ5RObcGX8utONmC8DgwVxFSTNCl6Wiqc.3kzQevNiTV0vG6PSw1ljAhw4Y8AnfEnZdp9LAF5no0vV9nH/' postgres && \
+    printf 'minlen=0\nminclass=0\nretry=1\ndictcheck=0\nenforce=0\n' > /etc/security/pwquality.conf && \
+    { echo "postgres:test_console_pass" | chpasswd || true ; } && \
     mkdir /var/db/postgres/compute && mkdir /var/db/postgres/specs && \
     mkdir /var/db/postgres/pgbouncer && \
     chown -R postgres:postgres /var/db/postgres && \
