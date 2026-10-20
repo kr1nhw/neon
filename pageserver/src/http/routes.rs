@@ -2184,7 +2184,7 @@ async fn list_location_config_handler(
                 let v = match slot {
                     TenantSlot::Attached(t) => Some(t.get_location_conf()),
                     TenantSlot::Secondary(s) => Some(s.get_location_conf()),
-                    TenantSlot::InProgress(_) => None,
+                    TenantSlot::InProgress { .. } => None,
                 };
                 (tenant_shard_id, v)
             })
@@ -2210,7 +2210,7 @@ async fn get_location_config_handler(
     let result: Option<LocationConfig> = match slot {
         TenantSlot::Attached(t) => Some(t.get_location_conf()),
         TenantSlot::Secondary(s) => Some(s.get_location_conf()),
-        TenantSlot::InProgress(_) => None,
+        TenantSlot::InProgress { .. } => None,
     };
 
     json_response(StatusCode::OK, result)
@@ -3364,7 +3364,7 @@ async fn list_tenant_visible_size_handler(
                 let visible_size = tenant.get_visible_size();
                 map.insert(tenant_shard_id, visible_size);
             }
-            TenantSlot::Secondary(_) | TenantSlot::InProgress(_) => {
+            TenantSlot::Secondary(_) | TenantSlot::InProgress { .. } => {
                 continue;
             }
         }
@@ -3504,7 +3504,7 @@ async fn post_top_tenants(
 
         let sizes = match tenant_slot {
             TenantSlot::Attached(tenant) => tenant.get_sizes(),
-            TenantSlot::Secondary(_) | TenantSlot::InProgress(_) => {
+            TenantSlot::Secondary(_) | TenantSlot::InProgress { .. } => {
                 continue;
             }
         };
