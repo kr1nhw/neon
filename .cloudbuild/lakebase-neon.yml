@@ -13,9 +13,9 @@ env:
 params:
   - name: BUILD_ENV
     value: x86
-  - name: version
+  - name: VERSION
     value: "1.0.0.SNAPSHOT"
-  - name: build_type
+  - name: BUILD_TYPE
     value: ""
   - name: IMAGE_TYPE
     value: compute
