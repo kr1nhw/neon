@@ -86,7 +86,7 @@ LOCAL_BT_TAG="lakebase-bt:${BUILD_TOOLS_TAG}"
 
 # ---- image tag: release => version+arch; otherwise version+timestamp+arch ---
 # Arch suffix ensures x86 and ARM images have distinct tags in the registry.
-if [ "${build_type:-}" = "release" ]; then
+if [ "${BUILD_TYPE:-}" = "release" ]; then
   IMAGE_TAG="${VERSION}.${ARCH}"
 else
   IMAGE_TAG="${VERSION}.${CID_BUILD_TIME}.${ARCH}"
