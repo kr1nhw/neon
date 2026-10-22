@@ -474,10 +474,10 @@ where
                         self.add_rel(rel, rel, Some(2)).await?;
                         continue;
                     }
-                    // 打包 neon schema 表（relnode >= 16384）：只打首页（Some(1)）
-                    // 避免全量打包大表触发 wal-redo btree dedup bug + layer evict 问题
-                    // last_applied_spec 的 hash 在首页，首页足够 compute_ctl 本地解析
-                    self.add_rel(rel, rel, Some(1)).await?;
+                    // 打包 neon schema 表（relnode >= 16384）：打前 2 页（Some(2)）
+                    // last_applied_spec 的 hash 可能在首页或第二页，需要 2 页确保覆盖
+                    // 避免全量打包触发 wal-redo btree dedup bug + layer evict 问题
+                    self.add_rel(rel, rel, Some(2)).await?;
                 }
             }
         }

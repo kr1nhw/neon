@@ -1533,48 +1533,18 @@ fn extract_item_pointers(page: &[u8]) -> Vec<(u16, u16)> {
     result
 }
 
-/// Check if target_hash exists as the first column (TEXT) in any tuple of a heap file.
-/// Scans all pages, all tuples. Returns true if any tuple's first TEXT column == target_hash.
+/// 在 heap 文件的页字节流中直接搜索 target_hash（ASCII hex 字符串）。
+/// 不依赖 heap 页结构（pd_lower/pd_upper/tuple offset），避免异常页导致解析失败。
+/// hash 是 64 字符 hex ASCII，直接字节匹配即可。
 fn check_hash_in_heap(path: &std::path::Path, target_hash: &str) -> bool {
     let pages = match read_all_pages(path) {
         Some(p) => p,
         None => return false,
     };
+    let target = target_hash.as_bytes();
     for page in pages.iter() {
-        let items = extract_item_pointers(page);
-        for (lp_off, lp_len) in items {
-            let off = lp_off as usize;
-            let len = lp_len as usize;
-            if off + len > page.len() || len < PG_TUPLE_HEADER_SIZE {
-                continue;
-            }
-            let tuple = &page[off..off + len];
-            let t_hoff = tuple[22] as usize;
-            if t_hoff >= len {
-                continue;
-            }
-            let data_start = t_hoff;
-            if data_start >= len {
-                continue;
-            }
-            let first_byte = tuple[data_start];
-            // PG varlena 头判断：最高位(0x80)置位=4字节头(长varlena)，清零=1字节头(短varlena)
-            let data_offset = if first_byte & 0x80 != 0 {
-                data_start + 4
-            } else {
-                data_start + 1
-            };
-            if data_offset >= len {
-                continue;
-            }
-            let text_bytes = &tuple[data_offset..len];
-            // Compare with target_hash (ASCII hex string)
-            let target_bytes = target_hash.as_bytes();
-            if text_bytes.len() >= target_bytes.len()
-                && &text_bytes[..target_bytes.len()] == target_bytes
-            {
-                return true;
-            }
+        if page.windows(target.len()).any(|w| w == target) {
+            return true;
         }
     }
     false
