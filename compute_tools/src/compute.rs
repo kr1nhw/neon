@@ -1012,10 +1012,6 @@ impl ComputeNode {
 
         // If this is a primary endpoint, perform some post-startup configuration before
         // opening it up for the world.
-        //
-        // 最终版 = L2 方案：jobserver 侧用 L2 探活（轮询 PG 端口，不等 /configure 200）。
-        // compute_ctl 保持同步 configure（config_ms 在 /configure 里），eic 优化直接降
-        // config_ms（66→27ms），L2 探活让 psql 不等 config_ms 完成。
         let config_time = Utc::now();
         if pspec.spec.mode == ComputeMode::Primary {
             self.configure_as_primary(&compute_state)?;
@@ -1696,9 +1692,7 @@ impl ComputeNode {
         let databricks_settings = spec.databricks_settings.as_ref();
         let postgres_port = self.params.connstr.port();
 
-        // 优化：Primary 模式下，check_safekeepers_synced、PS connect、create_pgdata 三者并行
-        // check_sk 连 3 个 SK 拿 LSN（~3-5ms），PS connect 连 pageserver（~2-5ms），
-        // create_pgdata 删建目录+写配置（~2-3ms）。并行执行省 check_sk + PS connect 的 ~5-8ms。
+        // 优化：check_safekeepers_synced、PS connect、create_pgdata 并行（省 ~5-8ms）
         let lsn = if spec.mode == ComputeMode::Primary {
             let (sk_tx, sk_rx) = std::sync::mpsc::channel();
             let (ps_tx, ps_rx) = std::sync::mpsc::channel();
@@ -1882,12 +1876,8 @@ impl ComputeNode {
             .output()
             .expect("cannot start initdb process");
 
-        // Read cgroup memory limit (cgroup v2: /sys/fs/cgroup/memory.max, v1: /sys/fs/cgroup/memory/memory.limit_in_bytes)
-        // 注意：动态配置（shared_buffers 等）对 claim 的 PG 无收益——mmap 是进程私有的，
-        // prewarm PG 退出后销毁，claim 新 PG 重新初始化。唯一有收益的是全量扩展 .so 的
-        // page cache 预热（跨进程共享）。所以这里保持简单配置，只 preload 全量扩展。
-
-        // Write conf — 简单配置 + 全量扩展 preload（预热 .so 到 page cache）
+        // Read cgroup memory limit (cgroup v2: memory.max, v1: memory.limit_in_bytes)
+        // 简单配置 + 全量扩展 preload（预热 .so 到 page cache，跨进程共享）
         use std::io::Write;
         let conf_path = Path::new(pgdata).join("postgresql.conf");
         let mut file = std::fs::File::create(conf_path)?;
@@ -2143,10 +2133,7 @@ impl ComputeNode {
 
         let max_concurrent_connections = self.max_service_connections(compute_state, &spec);
 
-        // 方案D：检查 spec ddl_hash 是否与 PG 中上次 apply 的 hash 匹配（建连已合并进
-        // apply_spec_sql，单个 maintenance 连接完成 check → apply → record）。
-        // 匹配说明 basebackup 快照已包含上次 apply 的全部 DDL，可跳过 apply_spec_sql（省 ~109ms）。
-        // 不匹配或表不存在则走正常 apply_spec_sql 流程。
+        // 方案D：ddl_hash 匹配则跳过 apply_spec_sql（省 ~109ms），不匹配走正常流程
         let skipped = self.apply_spec_sql(spec.clone(), conf.clone(), max_concurrent_connections,
             spec.ddl_hash.as_deref())?;
 

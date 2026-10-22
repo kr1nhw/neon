@@ -470,17 +470,14 @@ where
                         continue;
                     }
                     if rel.relnode == 2679 {
-                        // pg_index_indexrelid_index: PG 内部 backend InitPostgres 必拉页(blkno=1)
-                        // 包 blkno=0+1 避免首次连接拉 PS, 省 ~30ms auth_ms
+                        // 打包 blkno=0+1，避免 PG 后端 InitPostgres 首次连 PS 拉页（省 ~30ms）
                         self.add_rel(rel, rel, Some(2)).await?;
                         continue;
                     }
-                    // LakeBase warm-pool claim 优化：骨架额外打包 neon schema 表。
-                    // relnode ∈ [16384, 65536)：neon schema 表（last_applied_spec 及索引等，
-                    // 实测 relfilenode ~24657）。compute_ctl 直接遍历这些文件读 heap page
-                    // 提取 ddl_hash，不依赖 pg_class（省 114KB pg_class 打包）。
-                    // 不打包系统 catalog（<16384，如 pg_attribute/pg_proc 等 6MB 大表）。
-                    self.add_rel(rel, rel, None).await?;
+                    // 打包 neon schema 表（relnode >= 16384）：只打首页（Some(1)）
+                    // 避免全量打包大表触发 wal-redo btree dedup bug + layer evict 问题
+                    // last_applied_spec 的 hash 在首页，首页足够 compute_ctl 本地解析
+                    self.add_rel(rel, rel, Some(1)).await?;
                 }
             }
         }
@@ -612,8 +609,7 @@ where
             .timeline
             .get_rel_size(src, Version::at(self.lsn), self.ctx)
             .await?;
-        // 只打前 N 页时，物理文件大小仍按整表写入（PG 用 relsize 决定读多少页），
-        // 但只写 max_blocks 页内容，后续页缺失 PG 会走 neon_read 从 PS 拉。
+        // 只打前 N 页；缺失页 PG 会走 neon_read 从 PS 拉
         let nblocks = match max_blocks {
             Some(m) => std::cmp::min(m as u32, full_nblocks),
             None => full_nblocks,

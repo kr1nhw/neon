@@ -682,9 +682,7 @@ impl BackgroundTask {
             None,
             false,
             false,
-            // Level::Fastest to match page_service.rs:2765 (libpq path), ensuring
-            // the same decompression speed for cached and non-cached basebackups.
-            // Best compression makes decompression slower despite smaller size.
+            // Fastest 与 libpq 路径一致，解压更快（Best 解压慢）
             Some(async_compression::Level::Fastest),
             &ctx,
         )

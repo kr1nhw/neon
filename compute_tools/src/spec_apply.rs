@@ -39,10 +39,9 @@ impl ComputeNode {
     /// single mode.  Either way, the commands executed will be the same, and
     /// only commands run in different databases are parallelized.
     ///
-    /// 方案D（建连合并）：`ddl_hash` 非空时，在同一个 maintenance 连接上先检查
-    /// `neon.last_applied_spec` 是否已记录该 hash——匹配则跳过 apply（快照已含 DDL，
-    /// 省 ~109ms），不匹配则正常 apply 并在同一连接上记录 hash。
-    /// 返回 `true` 表示通过 ddl_hash 跳过 apply_spec_sql。
+    /// 方案D（建连合并）：`ddl_hash` 非空时在同一个 maintenance 连接上先检查
+    /// `neon.last_applied_spec` 是否已记录该 hash——匹配则跳过 apply（省 ~109ms），
+    /// 不匹配则正常 apply 并记录 hash。返回 `true` 表示跳过 apply_spec_sql。
     #[instrument(skip_all)]
     pub fn apply_spec_sql(
         &self,
@@ -54,11 +53,7 @@ impl ComputeNode {
         info!("Applying config with max {} concurrency", concurrency);
         debug!("Config: {:?}", spec);
 
-        // 方案D-local：basebackup 已含 catalog 页（PS basebackup.rs 打包 relnode<16384 的 MAIN_FORKNUM）。
-        // 解压后 pgdata/base/<dbOid>/<relfilenode> 是 PG raw heap 文件——直接本地解析
-        // neon.last_applied_spec 表提取 hash，免连 PG + 免从 PS 逐页拉 catalog（省 ~40ms）。
-        // 不依赖 basebackup 缓存命中——每次 basebackup 都含 catalog 页。
-        // 任何解析失败 → 安全回退到原 PG check 路径。
+        // 方案D-local：本地解析 raw heap 提取 hash（免连 PG + 免拉 catalog，省 ~40ms）
         if let Some(hash) = ddl_hash {
             if read_local_ddl_hash(&self.params.pgdata, hash) {
                 info!("local ddl_hash matches spec, skipping apply_spec_sql entirely (no PG connect)");
@@ -75,10 +70,7 @@ impl ComputeNode {
             let spec = spec.clone();
             let params = Arc::new(self.params.clone());
 
-            // 优化（10-11 A/B 实测有效）：临时调大 effective_io_concurrency 加速 catalog 页并行拉取。
-            // async_config_ms 66-73ms → 27-36ms（省 ~37ms）。eic 影响 check_applied_spec_hash
-            // 的 catalog 拉取（pg_namespace/pg_class/pg_attribute 从 PS 逐页拉），非 start_postgres。
-            // 失败仅告警（eic 是优化不是正确性依赖）。
+            // 优化：调大 eic 加速 catalog 并行拉取（省 ~37ms）；失败仅告警（非正确性依赖）
             if let Err(e) = client.simple_query("SET effective_io_concurrency = 20").await {
                 warn!("failed to SET effective_io_concurrency: {}, continuing with default", e);
             }
@@ -1417,16 +1409,9 @@ async fn get_operations<'a>(
 // ===== 方案D-local: 本地 heap page 解析 =====
 
 /// 从 basebackup 解压后的 pgdata 本地文件查找 neon.last_applied_spec 表里是否有匹配的 hash。
-///
-/// basebackup 已含 neon schema 表（PS basebackup.rs 打包 relnode ∈ [16384, 65536)），
-/// 解压后 pgdata/base/<dbOid>/<relfilenode> 是 PG raw heap 文件。
-///
-/// 直接遍历 base/<dbOid>/ 下所有 relfilenode >= 16384 的文件，读 heap page
-/// 检查是否有 tuple 的第一列（spec_hash TEXT）匹配 target_hash。
-/// 不依赖 pg_class——避免打包 114KB 的 pg_class（省 basebackup ~40ms → ~25ms）。
-///
-/// 不依赖 basebackup 缓存命中——每次 basebackup 都含 neon schema 表。
-/// 任何解析失败返回 false → 调用方走原 PG check 路径（安全回退）。
+/// 遍历 base/<dbOid>/ 下 relfilenode >= 16384 的 raw heap 文件，
+/// 检查是否有 tuple 第一列（spec_hash TEXT）匹配 target_hash。
+/// 解析失败返回 false → 调用方走原 PG check 路径（安全回退）。
 pub(crate) fn read_local_ddl_hash(pgdata: &str, target_hash: &str) -> bool {
     let pgdata_path = std::path::Path::new(pgdata);
     let base_dir = pgdata_path.join("base");

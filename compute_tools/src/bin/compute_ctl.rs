@@ -356,14 +356,9 @@ fn deinit_and_exit(tracing_provider: Option<tracing_utils::Provider>, exit_code:
     exit(exit_code.unwrap_or(1))
 }
 
-/// When compute_ctl is killed, send SIGINT to Postgres and wait for it to
-/// complete its shutdown checkpoint + WAL sync to safekeepers. Without this
-/// wait, exit(1) terminates the container immediately and K8s SIGKILLs PG
-/// before it can flush the shutdown checkpoint WAL to safekeepers — which
-/// prevents the pageserver from preparing a cached basebackup.
-///
-/// We poll for postmaster.pid removal (not waitpid, which reports ECHILD
-/// because PG is waited on by the main loop) with a 10s timeout.
+/// compute_ctl 被杀时向 PG 发 SIGINT 并等其完成 shutdown checkpoint +
+/// WAL sync（否则 K8s SIGKILL PG，无法生成 basebackup cache）。
+/// 轮询 postmaster.pid 删除（10s 超时）。
 fn handle_exit_signal(sig: i32, dev_mode: bool) {
     info!("received {sig} termination signal");
     forward_termination_signal(dev_mode);
