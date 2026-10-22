@@ -1500,9 +1500,21 @@ fn extract_item_pointers(page: &[u8]) -> Vec<(u16, u16)> {
     let pd_lower = u16::from_le_bytes([page[4], page[5]]) as usize;
     let pd_upper = u16::from_le_bytes([page[6], page[7]]) as usize;
 
+    // 校验 pd_lower/pd_upper 合法范围，防止异常页导致越界 panic
+    if pd_lower < PG_PAGE_HEADER_SIZE
+        || pd_lower > page.len()
+        || pd_upper > page.len()
+        || pd_upper < pd_lower
+    {
+        return vec![];
+    }
+
     let mut result = vec![];
     let mut offset = PG_PAGE_HEADER_SIZE;
-    while offset + PG_ITEM_ID_SIZE <= pd_lower && offset < pd_upper {
+    while offset + PG_ITEM_ID_SIZE <= pd_lower
+        && offset < pd_upper
+        && offset + PG_ITEM_ID_SIZE <= page.len()
+    {
         let item_raw = u32::from_le_bytes([
             page[offset],
             page[offset + 1],
