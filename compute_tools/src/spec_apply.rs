@@ -1558,7 +1558,8 @@ fn check_hash_in_heap(path: &std::path::Path, target_hash: &str) -> bool {
                 continue;
             }
             let first_byte = tuple[data_start];
-            let data_offset = if first_byte & 0x01 == 0 {
+            // PG varlena 头判断：最高位(0x80)置位=4字节头(长varlena)，清零=1字节头(短varlena)
+            let data_offset = if first_byte & 0x80 != 0 {
                 data_start + 4
             } else {
                 data_start + 1
