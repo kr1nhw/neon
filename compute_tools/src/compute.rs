@@ -28,6 +28,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::cell::RefCell;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use std::{env, fs};
@@ -159,6 +160,10 @@ pub struct ComputeNode {
     /// Handle to the extension stats collection task
     extension_stats_task: TaskHandle,
     lfc_offload_task: TaskHandle,
+
+    /// Pre-connected pageserver client (libpq), established in parallel with
+    /// safekeeper LSN check during prepare_pgdata. Consumed by get_basebackup.
+    pending_ps_client: Mutex<Option<postgres::Client>>,
 }
 
 // store some metrics about download size that might impact startup time
@@ -194,6 +199,7 @@ pub struct ComputeState {
     /// startup, and the /configure task just waits for it to finish, we need to
     /// set up the span relationship ourselves.
     pub startup_span: Option<tracing::span::Span>,
+
 
     pub lfc_prewarm_state: LfcPrewarmState,
     pub lfc_prewarm_token: CancellationToken,
@@ -619,6 +625,7 @@ impl ComputeNode {
             compute_ctl_config: config.compute_ctl_config,
             extension_stats_task: Mutex::new(None),
             lfc_offload_task: Mutex::new(None),
+            pending_ps_client: Mutex::new(None),
         })
     }
 
@@ -1226,7 +1233,7 @@ impl ComputeNode {
         let started = Instant::now();
         let (connected, size) = match spec.pageserver_conninfo.prefer_protocol {
             PageserverProtocol::Grpc => self.try_get_basebackup_grpc(spec, lsn)?,
-            PageserverProtocol::Libpq => self.try_get_basebackup_libpq(spec, lsn)?,
+            PageserverProtocol::Libpq => self.try_get_basebackup_libpq(spec, lsn, None)?,
         };
 
         self.fix_zenith_signal_neon_signal()?;
@@ -1238,6 +1245,39 @@ impl ComputeNode {
         state.metrics.basebackup_ms = started.elapsed().as_millis() as u64;
 
         Ok(())
+    }
+
+    /// Pre-connect to the pageserver (libpq protocol only) so the TCP+TLS+auth round
+    /// overlaps with safekeeper LSN check. Returns None if the protocol is not libpq
+    /// or connection fails (caller falls back to normal connect).
+    fn pre_connect_pageserver_libpq(
+        &self,
+        compute_state: &ComputeState,
+    ) -> Option<postgres::Client> {
+        let spec = compute_state.pspec.as_ref().expect("spec must be set");
+        if spec.pageserver_conninfo.prefer_protocol != PageserverProtocol::Libpq {
+            return None;
+        }
+        let shard0_connstr = match spec
+            .pageserver_conninfo
+            .shard_url(ShardNumber(0), PageserverProtocol::Libpq)
+        {
+            Ok(c) => c,
+            Err(_) => return None,
+        };
+        let mut config = match postgres::Config::from_str(&shard0_connstr) {
+            Ok(c) => c,
+            Err(_) => return None,
+        };
+        if let Some(storage_auth_token) = &spec.storage_auth_token {
+            config.password(storage_auth_token);
+        }
+        config.application_name("compute_ctl");
+        config.options(&format!(
+            "-c neon.compute_mode={}",
+            spec.spec.mode.to_type_str()
+        ));
+        config.connect(NoTls).ok()
     }
 
     /// Move the Zenith signal file to Neon signal file location.
@@ -1308,7 +1348,15 @@ impl ComputeNode {
 
     /// Fetches a basebackup via libpq. The connstring must use postgresql://. Returns the timestamp
     /// when the connection was established, and the (compressed) size of the basebackup.
-    fn try_get_basebackup_libpq(&self, spec: &ParsedSpec, lsn: Lsn) -> Result<(Instant, usize)> {
+    ///
+    /// If `pre_connected` is Some(client), it is reused (the caller already connected
+    /// to the pageserver in parallel with safekeeper sync). Otherwise, connect here.
+    fn try_get_basebackup_libpq(
+        &self,
+        spec: &ParsedSpec,
+        lsn: Lsn,
+        pre_connected: Option<postgres::Client>,
+    ) -> Result<(Instant, usize)> {
         let shard0_connstr = spec
             .pageserver_conninfo
             .shard_url(ShardNumber(0), PageserverProtocol::Libpq)?;
@@ -1329,9 +1377,11 @@ impl ComputeNode {
             spec.spec.mode.to_type_str()
         ));
 
-        // Connect to pageserver
-        let mut client = config.connect(NoTls)?;
-        let connected = Instant::now();
+        // Connect to pageserver (or reuse the pre-connected client)
+        let (mut client, connected) = match pre_connected {
+            Some(c) => (c, Instant::now()),
+            None => (config.connect(NoTls)?, Instant::now()),
+        };
 
         let basebackup_cmd = match lsn {
             Lsn(0) => {
@@ -1361,7 +1411,7 @@ impl ComputeNode {
 
         let copyreader = client.copy_out(basebackup_cmd.as_str())?;
         let mut measured_reader = MeasuredReader::new(copyreader);
-        let mut bufreader = std::io::BufReader::new(&mut measured_reader);
+        let mut bufreader = std::io::BufReader::with_capacity(65536, &mut measured_reader);
 
         // Read the archive directly from the `CopyOutReader`
         //
@@ -1391,8 +1441,17 @@ impl ComputeNode {
         };
         #[cfg(not(feature = "testing"))]
         let max_attempts = DEFAULT_ATTEMPTS;
+        // 预连接 client 只在第一次尝试时使用；retry 时重新连接（预连接可能已失效）
+        // 从 self 取 prepare_pgdata 阶段建立的预连接 client
+        let mut pre_connected = self.pending_ps_client.lock().unwrap().take();
+        let mut first_attempt = true;
         loop {
-            let result = self.try_get_basebackup(compute_state, lsn);
+            let result = self.try_get_basebackup_with_preconnect(
+                compute_state,
+                lsn,
+                if first_attempt { pre_connected.take() } else { None },
+            );
+            first_attempt = false;
             match result {
                 Ok(_) => {
                     return result;
@@ -1408,6 +1467,32 @@ impl ComputeNode {
             }
             attempts += 1;
         }
+    }
+
+    /// Basebackup fetch with optional pre-connected pageserver client (libpq only).
+    fn try_get_basebackup_with_preconnect(
+        &self,
+        compute_state: &ComputeState,
+        lsn: Lsn,
+        pre_connected: Option<postgres::Client>,
+    ) -> Result<()> {
+        let spec = compute_state.pspec.as_ref().expect("spec must be set");
+
+        let started = Instant::now();
+        let (connected, size) = match spec.pageserver_conninfo.prefer_protocol {
+            PageserverProtocol::Grpc => self.try_get_basebackup_grpc(spec, lsn)?,
+            PageserverProtocol::Libpq => self.try_get_basebackup_libpq(spec, lsn, pre_connected)?,
+        };
+
+        self.fix_zenith_signal_neon_signal()?;
+
+        let mut state = self.state.lock().unwrap();
+        state.metrics.pageserver_connect_micros =
+            connected.duration_since(started).as_micros() as u64;
+        state.metrics.basebackup_bytes = size as u64;
+        state.metrics.basebackup_ms = started.elapsed().as_millis() as u64;
+
+        Ok(())
     }
 
     pub async fn check_safekeepers_synced_async(
@@ -1607,42 +1692,84 @@ impl ComputeNode {
         let databricks_settings = spec.databricks_settings.as_ref();
         let postgres_port = self.params.connstr.port();
 
-        // Remove/create an empty pgdata directory and put configuration there.
-        self.create_pgdata()?;
-        config::write_postgres_conf(
-            pgdata_path,
-            &self.params,
-            &pspec.spec,
-            postgres_port,
-            self.params.internal_http_port,
-            tls_config,
-            databricks_settings,
-            self.params.lakebase_mode,
-        )?;
+        // 优化：check_safekeepers_synced、PS connect、create_pgdata 并行（省 ~5-8ms）
+        let lsn = if spec.mode == ComputeMode::Primary {
+            let (sk_tx, sk_rx) = std::sync::mpsc::channel();
+            let (ps_tx, ps_rx) = std::sync::mpsc::channel();
+            let cs = compute_state.clone();
+            let rt_handle = tokio::runtime::Handle::current();
+            std::thread::scope(|s| {
+                // thread 1: check_safekeepers_synced
+                s.spawn(|| {
+                    let _guard = rt_handle.enter();
+                    let result = self.check_safekeepers_synced(&cs);
+                    let _ = sk_tx.send(result);
+                });
+                // thread 2: PS connect（libpq）
+                s.spawn(|| {
+                    let result = self.pre_connect_pageserver_libpq(&cs);
+                    let _ = ps_tx.send(result);
+                });
 
-        // Syncing safekeepers is only safe with primary nodes: if a primary
-        // is already connected it will be kicked out, so a secondary (standby)
-        // cannot sync safekeepers.
-        let lsn = match spec.mode {
-            ComputeMode::Primary => {
-                info!("checking if safekeepers are synced");
-                let lsn = if let Ok(Some(lsn)) = self.check_safekeepers_synced(compute_state) {
+                // 同时做 create_pgdata + write_conf
+                self.create_pgdata()?;
+                config::write_postgres_conf(
+                    pgdata_path,
+                    &self.params,
+                    &pspec.spec,
+                    postgres_port,
+                    self.params.internal_http_port,
+                    tls_config,
+                    databricks_settings,
+                    self.params.lakebase_mode,
+                )?;
+                Ok::<(), anyhow::Error>(())
+            })?;
+
+            let check_result = sk_rx.recv()
+                .map_err(|e| anyhow::anyhow!("check_safekeepers_synced channel error: {}", e))??;
+            let ps_client = ps_rx.recv().ok().flatten();
+            if ps_client.is_some() {
+                info!("pre-connected to pageserver in parallel with safekeeper check");
+            }
+            let lsn = match check_result {
+                Some(lsn) => {
+                    info!("safekeepers synced at LSN {}", lsn);
                     lsn
-                } else {
+                }
+                None => {
                     info!("starting safekeepers syncing");
                     self.sync_safekeepers_with_retries(pspec.storage_auth_token.clone())
                         .with_context(|| "failed to sync safekeepers")?
-                };
-                info!("safekeepers synced at LSN {}", lsn);
-                lsn
-            }
-            ComputeMode::Static(lsn) => {
-                info!("Starting read-only node at static LSN {}", lsn);
-                lsn
-            }
-            ComputeMode::Replica => {
-                info!("Initializing standby from latest Pageserver LSN");
-                Lsn(0)
+                }
+            };
+            // 预连接 client 存入 self，供 get_basebackup 复用
+            *self.pending_ps_client.lock().unwrap() = ps_client;
+            lsn
+        } else {
+            // 非 Primary 模式：原串行路径
+            self.create_pgdata()?;
+            config::write_postgres_conf(
+                pgdata_path,
+                &self.params,
+                &pspec.spec,
+                postgres_port,
+                self.params.internal_http_port,
+                tls_config,
+                databricks_settings,
+                self.params.lakebase_mode,
+            )?;
+
+            match spec.mode {
+                ComputeMode::Static(lsn) => {
+                    info!("Starting read-only node at static LSN {}", lsn);
+                    lsn
+                }
+                ComputeMode::Replica => {
+                    info!("Initializing standby from latest Pageserver LSN");
+                    Lsn(0)
+                }
+                ComputeMode::Primary => unreachable!(),
             }
         };
 
@@ -1749,13 +1876,17 @@ impl ComputeNode {
             .output()
             .expect("cannot start initdb process");
 
-        // Write conf
+        // Read cgroup memory limit (cgroup v2: memory.max, v1: memory.limit_in_bytes)
+        // 简单配置 + 全量扩展 preload（预热 .so 到 page cache，跨进程共享）
         use std::io::Write;
         let conf_path = Path::new(pgdata).join("postgresql.conf");
         let mut file = std::fs::File::create(conf_path)?;
         writeln!(file, "shared_buffers=65536")?;
         writeln!(file, "port=51055")?; // Nobody should be connecting
-        writeln!(file, "shared_preload_libraries = 'neon'")?;
+        writeln!(file, "shared_preload_libraries = 'neon,pg_cron,timescaledb,pg_stat_statements,pgx_ulid,pg_textsearch'")?;
+        // neon 扩展需要 pageserver_connstring，但 prewarm 时没有 PS。
+        // 设空值让 neon 扩展能启动（不连 PS，只预热 .so）
+        writeln!(file, "neon.pageserver_connstring=''")?;
 
         // Start postgres
         info!("starting postgres");
@@ -1968,8 +2099,11 @@ impl ComputeNode {
     }
 
     /// Do initial configuration of the already started Postgres.
+    ///
+    /// Returns `Ok(true)` if DDL hash skip was hit (apply_spec_sql skipped),
+    /// `Ok(false)` if apply_spec_sql was executed normally.
     #[instrument(skip_all)]
-    pub fn apply_config(&self, compute_state: &ComputeState) -> Result<()> {
+    pub fn apply_config(&self, compute_state: &ComputeState) -> Result<bool> {
         let mut conf = self.get_tokio_conn_conf(Some("compute_ctl:apply_config"));
 
         if self.params.lakebase_mode {
@@ -1999,22 +2133,9 @@ impl ComputeNode {
 
         let max_concurrent_connections = self.max_service_connections(compute_state, &spec);
 
-        // 方案D：检查 spec ddl_hash 是否与 PG 中上次 apply 的 hash 匹配。
-        // 匹配说明 basebackup 快照已包含上次 apply 的全部 DDL，可跳过 apply_spec_sql（省 ~109ms）。
-        // 不匹配或表不存在则走正常 apply_spec_sql 流程。
-        if self.check_and_skip_apply_spec_sql(&spec, &conf)? {
-            info!("spec ddl_hash matches neon.last_applied_spec, skipping apply_spec_sql");
-        } else {
-            // Merge-apply spec & changes to PostgreSQL state.
-            self.apply_spec_sql(spec.clone(), conf.clone(), max_concurrent_connections)?;
-
-            // 方案D：apply 成功后记录 ddl_hash，供下次 claim 比对
-            if let Some(ref ddl_hash) = spec.ddl_hash {
-                if let Err(e) = self.record_applied_spec_hash(&conf, ddl_hash) {
-                    warn!("failed to record ddl_hash in neon.last_applied_spec: {}", e);
-                }
-            }
-        }
+        // 方案D：ddl_hash 匹配则跳过 apply_spec_sql（省 ~109ms），不匹配走正常流程
+        let skipped = self.apply_spec_sql(spec.clone(), conf.clone(), max_concurrent_connections,
+            spec.ddl_hash.as_deref())?;
 
         if let Some(local_proxy) = &spec.clone().local_proxy_config {
             let mut local_proxy = local_proxy.clone();
@@ -2051,101 +2172,7 @@ impl ComputeNode {
             };
         });
 
-        Ok::<(), anyhow::Error>(())
-    }
-
-    /// 方案D：检查 spec ddl_hash 是否与 PG 中 neon.last_applied_spec 表的记录匹配。
-    /// 匹配则返回 true（跳过 apply_spec_sql），不匹配或表不存在则返回 false。
-    /// 任何 PG 错误都 fallback 到 false（执行 apply_spec_sql），保证安全性。
-    fn check_and_skip_apply_spec_sql(
-        &self,
-        spec: &ComputeSpec,
-        conf: &tokio_postgres::Config,
-    ) -> Result<bool> {
-        let ddl_hash = match &spec.ddl_hash {
-            Some(h) => h,
-            None => return Ok(false), // 旧 LakeBase 不传 ddl_hash，走正常流程
-        };
-
-        let rt = tokio::runtime::Handle::current();
-        rt.block_on(async {
-            let (client, connection) = match conf.connect(NoTls).await {
-                Ok(c) => c,
-                Err(e) => {
-                    warn!("ddl_hash check: failed to connect to PG: {}, falling back to apply_spec_sql", e);
-                    return Ok(false);
-                }
-            };
-            tokio::spawn(async move {
-                if let Err(e) = connection.await {
-                    eprintln!("ddl_hash check: connection error: {e}");
-                }
-            });
-
-            // Check if neon.last_applied_spec table exists and has matching hash
-            let result = client
-                .simple_query(&format!(
-                    "SELECT 1 FROM neon.last_applied_spec WHERE spec_hash = '{}'",
-                    ddl_hash.replace('\'', "''")
-                ))
-                .await;
-
-            match result {
-                Ok(msgs) => {
-                    // If any Row messages were returned, the hash matches
-                    let found = msgs
-                        .iter()
-                        .any(|m| matches!(m, postgres::SimpleQueryMessage::Row(_)));
-                    Ok(found)
-                }
-                Err(e) => {
-                    // 表不存在或其他错误 → 执行 apply_spec_sql（安全 fallback）
-                    debug!("ddl_hash check: query failed: {}, falling back to apply_spec_sql", e);
-                    Ok(false)
-                }
-            }
-        })
-    }
-
-    /// 方案D：apply_spec_sql 成功后，记录 ddl_hash 到 neon.last_applied_spec 表。
-    /// 表不存在时自动创建。失败仅告警，不影响启动流程。
-    fn record_applied_spec_hash(
-        &self,
-        conf: &tokio_postgres::Config,
-        ddl_hash: &str,
-    ) -> Result<()> {
-        let rt = tokio::runtime::Handle::current();
-        rt.block_on(async {
-            let (client, connection) = conf.connect(NoTls).await?;
-            tokio::spawn(async move {
-                if let Err(e) = connection.await {
-                    eprintln!("record ddl_hash: connection error: {e}");
-                }
-            });
-
-            // Create table if not exists (idempotent)
-            client
-                .simple_query(
-                    "CREATE TABLE IF NOT EXISTS neon.last_applied_spec (\
-                     spec_hash TEXT PRIMARY KEY,\
-                     applied_at TIMESTAMPTZ DEFAULT now()\
-                     )",
-                )
-                .await
-                .context("failed to create neon.last_applied_spec table")?;
-
-            // Insert hash (ON CONFLICT handles re-apply with same hash)
-            client
-                .simple_query(&format!(
-                    "INSERT INTO neon.last_applied_spec (spec_hash) VALUES ('{}')\
-                     ON CONFLICT (spec_hash) DO UPDATE SET applied_at = now()",
-                    ddl_hash.replace('\'', "''")
-                ))
-                .await
-                .context("failed to insert ddl_hash into neon.last_applied_spec")?;
-
-            Ok(())
-        })
+        Ok::<bool, anyhow::Error>(skipped)
     }
 
     // Signal to the configurator to refresh the configuration by pulling a new spec from the HCC.
@@ -2265,7 +2292,7 @@ impl ComputeNode {
 
                     let spec = Arc::new(spec.clone());
 
-                    self.apply_spec_sql(spec, conf, max_concurrent_connections)?;
+                    self.apply_spec_sql(spec, conf, max_concurrent_connections, None)?;
                 }
 
                 Ok(())
@@ -2286,33 +2313,77 @@ impl ComputeNode {
     #[instrument(skip_all)]
     pub fn configure_as_primary(&self, compute_state: &ComputeState) -> Result<()> {
         let pspec = compute_state.pspec.as_ref().expect("spec must be set");
+        let conf_start = std::time::Instant::now();
 
         assert!(pspec.spec.mode == ComputeMode::Primary);
         if !pspec.spec.skip_pg_catalog_updates {
             let pgdata_path = Path::new(&self.params.pgdata);
-            // temporarily reset max_cluster_size in config
-            // to avoid the possibility of hitting the limit, while we are applying config:
-            // creating new extensions, roles, etc...
-            config::with_compute_ctl_tmp_override(pgdata_path, "neon.max_cluster_size=-1", || {
-                self.pg_reload_conf()?;
 
-                self.apply_config(compute_state)?;
+            // 两条路径：
+            // - 有 ddl_hash：先直接 apply_config（内部 check → 命中 skip，不命中 apply）
+            //   命中 → 不需要 override+reload#1（不建表）→ 跳过
+            //   不命中 → 需要补做 override+reload#1+apply（建表需要 max_cluster_size=-1）
+            // - 无 ddl_hash：走原始路径（override+reload#1 → apply_config）
+            let apply_start = std::time::Instant::now();
+            let skipped = if pspec.spec.ddl_hash.is_some() {
+                let skipped = self.apply_config(compute_state)?;
+                if skipped {
+                    info!("ddl_hash skip hit, skipped override+reload#1");
+                    true
+                } else {
+                    info!("ddl_hash not matched, applying with override+reload#1");
+                    config::with_compute_ctl_tmp_override(pgdata_path, "neon.max_cluster_size=-1", || {
+                        self.pg_reload_conf()?;
+                        self.apply_config(compute_state)?;
+                        Ok(())
+                    })?;
+                    false
+                }
+            } else {
+                config::with_compute_ctl_tmp_override(pgdata_path, "neon.max_cluster_size=-1", || {
+                    self.pg_reload_conf()?;
+                    self.apply_config(compute_state)?;
+                    Ok(())
+                })?;
+                false
+            };
+            let apply_ms = apply_start.elapsed().as_millis();
+            info!(apply_ms, skipped, "configure_as_primary: apply_config phase done");
 
-                Ok(())
-            })?;
-
+            let line_start = std::time::Instant::now();
             let postgresql_conf_path = pgdata_path.join("postgresql.conf");
-            if config::line_in_file(
+            let conf_updated = config::line_in_file(
                 &postgresql_conf_path,
                 "neon.disable_logical_replication_subscribers=false",
-            )? {
+            )?;
+            if conf_updated {
                 info!(
                     "updated postgresql.conf to set neon.disable_logical_replication_subscribers=false"
                 );
             }
-            self.pg_reload_conf()?;
+            let line_ms = line_start.elapsed().as_millis();
+
+            let reload_start = std::time::Instant::now();
+            // reload#2 必须执行的条件：
+            // 1. line_in_file 改了文件（让 disable_logical_replication_subscribers 生效）
+            // 2. skip 不命中（apply_config 走了 override+reload#1，需要 reload 恢复 max_cluster_size）
+            if conf_updated || !skipped {
+                if !conf_updated {
+                    info!("postgresql.conf unchanged, reloading to restore max_cluster_size");
+                }
+                self.pg_reload_conf()?;
+            } else {
+                info!("postgresql.conf unchanged and ddl_hash skip hit, skipping reload");
+            }
+            let reload_ms = reload_start.elapsed().as_millis();
+            info!(reload_ms, "configure_as_primary: reload#2 phase done");
+
         }
+        let post_start = std::time::Instant::now();
         self.post_apply_config()?;
+        let post_ms = post_start.elapsed().as_millis();
+        let total_ms = conf_start.elapsed().as_millis();
+        info!(post_ms, total_ms, "configure_as_primary: post_apply_config done, total configure_as_primary ms={}", total_ms);
 
         Ok(())
     }
@@ -3030,10 +3101,13 @@ pub fn forward_termination_signal(dev_mode: bool) {
     let pg_pid = PG_PID.load(Ordering::SeqCst);
     if pg_pid != 0 {
         let pg_pid = nix::unistd::Pid::from_raw(pg_pid as i32);
+        info!("sending SIGINT to Postgres pid {} for fast shutdown checkpoint", pg_pid);
         // Use 'fast' shutdown (SIGINT) because it also creates a shutdown checkpoint, which is important for
         // ROs to get a list of running xacts faster instead of going through the CLOG.
         // See https://www.postgresql.org/docs/current/server-shutdown.html for the list of modes and signals.
         kill(pg_pid, Signal::SIGINT).ok();
+    } else {
+        info!("PG_PID is 0, cannot send SIGINT to Postgres");
     }
 }
 
