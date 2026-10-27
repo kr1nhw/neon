@@ -202,10 +202,13 @@ impl UpcallClient {
             .build()
             .expect("Failed to construct HTTP client");
 
+        // Timeline import is attach-class semantics: it notifies ops of an attachment change.
+        // Prefer ops_url, fall back to control_plane_url for backwards compatibility.
         let base_url = config
-            .control_plane_url
+            .ops_url
             .clone()
-            .expect("must be configured");
+            .or(config.control_plane_url.clone())
+            .expect("ops_url or control_plane_url must be configured");
 
         Self {
             authorization_header,

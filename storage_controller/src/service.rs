@@ -405,10 +405,28 @@ pub struct Config {
     /// plaintext DEKs).
     pub key_material_cache_capacity: usize,
 
+    /// URL prefix for ops (lakebase-ops).  Used as the target for `notify-attach` (PS attachment
+    /// changes) to advance the AR001 state machine (shard split / rebalance / failover).
+    /// If this is None, falls back to `control_plane_url` for backwards compatibility.
+    /// If both are None, the compute hook will assume it is running in a test environment
+    /// and try to invoke neon_local instead.
+    pub ops_url: Option<String>,
+
+    /// URL prefix for jobserver (lakebase-admin).  Used as the target for `notify-safekeepers`
+    /// (SK changes + compute hot-push, to satisfy other business needs such as SK change
+    /// notification and compute walproposer restart).
+    /// If this is None, falls back to `control_plane_url` for backwards compatibility.
+    /// If both are None, the compute hook will assume it is running in a test environment
+    /// and try to invoke neon_local instead.
+    pub jobserver_url: Option<String>,
+
     /// Prefix for storage API endpoints of the control plane. We use this prefix to compute
     /// URLs that we use to send pageserver and safekeeper attachment locations.
     /// If this is None, the compute hook will assume it is running in a test environment
     /// and try to invoke neon_local instead.
+    ///
+    /// This is also the fallback target for `notify-attach` (when `ops_url` is None) and
+    /// `notify-safekeepers` (when `jobserver_url` is None), for backwards compatibility.
     pub control_plane_url: Option<String>,
 
     /// Grace period within which a pageserver does not respond to heartbeats, but is still

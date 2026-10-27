@@ -107,7 +107,20 @@ struct Cli {
     #[arg(long)]
     enable_encryption: bool,
 
-    /// URL to control plane storage API prefix
+    /// URL to ops (lakebase-ops) for notify-attach (PS attachment changes).  Used to advance
+    /// the AR001 state machine (shard split / rebalance / failover).  If this is None, falls
+    /// back to `control_plane_url` for backwards compatibility.
+    #[arg(long)]
+    ops_url: Option<String>,
+
+    /// URL to jobserver (lakebase-admin) for notify-safekeepers (SK changes + compute hot-push).
+    /// Used to satisfy other business needs (SK change notification + compute walproposer restart).
+    /// If this is None, falls back to `control_plane_url` for backwards compatibility.
+    #[arg(long)]
+    jobserver_url: Option<String>,
+
+    /// URL to control plane storage API prefix.  Used as the fallback target when
+    /// `ops_url` / `jobserver_url` are not configured (backwards compatibility).
     #[arg(long)]
     control_plane_url: Option<String>,
 
@@ -420,11 +433,12 @@ async fn async_main() -> anyhow::Result<()> {
                 "Insecure config!  One or more secrets is not set.  This is only permitted in `--dev` mode"
             );
         }
-        StrictMode::Strict if args.control_plane_url.is_none() => {
-            // Production systems should always have a control plane URL set, to prevent falling
+        StrictMode::Strict if args.ops_url.is_none() && args.control_plane_url.is_none() => {
+            // Production systems should always have an ops URL set (or a fallback control plane URL),
+            // to ensure notify-attach can advance the AR001 state machine and to prevent falling
             // back to trying to use neon_local.
             anyhow::bail!(
-                "`--control-plane-url` is not set: this is only permitted in `--dev` mode"
+                "`--ops-url` or `--control-plane-url` is required in strict mode (for notify-attach).  This is only permitted in `--dev` mode"
             );
         }
         StrictMode::Strict if args.use_local_compute_notifications => {
@@ -474,6 +488,8 @@ async fn async_main() -> anyhow::Result<()> {
         lakebase_admin_token: secrets.lakebase_admin_token,
         enable_encryption: args.enable_encryption,
         key_material_cache_capacity: 1024,
+        ops_url: args.ops_url,
+        jobserver_url: args.jobserver_url,
         control_plane_url: args.control_plane_url,
         max_offline_interval: args
             .max_offline_interval
