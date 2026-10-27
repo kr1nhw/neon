@@ -20,6 +20,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use fail::fail_point;
 use pageserver_api::key::{Key, rel_block_to_key};
 use pageserver_api::reltag::{RelTag, SlruKind};
+use pageserver_api::shard::ShardCount;
 use postgres_ffi::pg_constants::{FIRST_NORMAL_OBJECT_ID, PG_HBA, PGDATA_SPECIAL_FILES};
 use postgres_ffi::{
     BLCKSZ, PG_TLI, PgMajorVersion, RELSEG_SIZE, WAL_SEGMENT_SIZE, XLogFileName,
@@ -627,6 +628,18 @@ where
         }
 
         // Add a file for each chunk of blocks (aka segment)
+        //
+        // Shard filter: basebackup is pulled from shard 0 only (compute.rs builds the
+        // shard-0 pageserver URL). For sharded tenants (count >= 2), rel block keys are
+        // distributed across shards by hash(relOid, blockNum / stripe_size), so a
+        // relation's blocks can land on shards other than 0. After compaction rewrites
+        // ancestor layers, shard 0 no longer holds non-local blocks, and reading them
+        // here would fail with `could not find data for key`. Skip non-local blocks:
+        // PostgreSQL's neon smgr (neon_read / neon_nblocks) reads them from the correct
+        // shard at runtime, so we only need a zero-page placeholder here.
+        let shard_identity = self.timeline.get_shard_identity();
+        let is_sharded = shard_identity.count >= ShardCount::new(2);
+
         let mut startblk = 0;
         let mut seg = 0;
         while startblk < nblocks {
@@ -634,11 +647,21 @@ where
 
             let mut segment_data: Vec<u8> = vec![];
             for blknum in startblk..endblk {
+                let key = rel_block_to_key(src, blknum);
+
+                if is_sharded && !shard_identity.is_key_local(&key) {
+                    // Non-local block on shard 0: write a zero-page placeholder.
+                    // PostgreSQL startup will read the real page from the correct shard
+                    // via neon smgr at runtime.
+                    segment_data.extend_from_slice(&[0u8; BLCKSZ as usize]);
+                    continue;
+                }
+
                 let img = self
                     .timeline
                     // TODO: investigate using get_vectored for the entire startblk..endblk range.
                     // But this code path is not on the critical path for most basebackups (?).
-                    .get(rel_block_to_key(src, blknum), self.lsn, self.ctx)
+                    .get(key, self.lsn, self.ctx)
                     .await?;
                 segment_data.extend_from_slice(&img[..]);
             }
