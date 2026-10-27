@@ -876,22 +876,24 @@ impl ComputeHook {
         };
 
         let result = if !self.config.use_local_compute_notifications {
-            // A3 routing: route by notification type to avoid double-write race.
-            // - notify-attach writes the PS assignment table (advance AR001 state machine) -> ops
-            // - notify-safekeepers writes the SK assignment table + hot-push compute    -> jobserver
-            // Because the two notifications write different tables, there is no double-write race.
+            // A3 routing (scheme C): attach is the AR001 critical path and must go to ops;
+            // everything else (notify-safekeepers + future notification types) defaults to jobserver.
+            // - notify-attach writes the PS assignment table (advance AR001 state machine) -> ops (hardcoded)
+            // - notify-safekeepers writes the SK assignment table + hot-push compute    -> jobserver (default)
+            // - any future notification type                                     -> jobserver (default)
+            // Because attach and other notifications write different tables, there is no double-write race.
+            // `control_plane_url` is the unified fallback for backwards compatibility.
             let target_url = match M::API_PATH {
                 "notify-attach" => self
                     .config
                     .ops_url
                     .as_ref()
                     .or(self.config.control_plane_url.as_ref()),
-                "notify-safekeepers" => self
+                _ => self
                     .config
                     .jobserver_url
                     .as_ref()
                     .or(self.config.control_plane_url.as_ref()),
-                _ => self.config.control_plane_url.as_ref(),
             };
 
             let notify_url = target_url
