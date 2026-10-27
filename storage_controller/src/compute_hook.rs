@@ -897,7 +897,7 @@ impl ComputeHook {
             };
 
             let notify_url = target_url
-                .map(|url| format!("{}/{}/", url.trim_end_matches('/'), M::API_PATH))
+                .map(|url| format!("{}/{}", url.trim_end_matches('/'), M::API_PATH))
                 // We validate at startup that ops_url or control_plane_url is set in strict mode,
                 // so this branch is unreachable in production. In dev mode without any URL configured,
                 // surface a fatal NotifyError rather than panicking.
