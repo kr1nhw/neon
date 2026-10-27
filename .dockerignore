@@ -12,6 +12,7 @@
 # Directories
 !.cargo/
 !.config/
+!.build_config/
 !compute/
 !compute_tools/
 !control_plane/
@@ -30,3 +31,4 @@
 !build-tools/patches
 !code
 !3rd
+!build-cache/

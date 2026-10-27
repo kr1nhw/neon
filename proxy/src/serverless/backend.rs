@@ -196,6 +196,7 @@ impl PoolingBackend {
             &backend,
             auth_info,
             connect_compute::TlsNegotiation::Postgres,
+            None,
         )
         .await?;
 
@@ -252,6 +253,7 @@ impl PoolingBackend {
             self.config,
             &backend,
             connect_compute::TlsNegotiation::Direct,
+            None,
         )
         .await?;
 

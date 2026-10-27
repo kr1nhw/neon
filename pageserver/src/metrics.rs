@@ -2441,7 +2441,7 @@ impl TenantManagerMetrics {
             TenantSlot::Secondary(_) => {
                 self.tenant_slots_secondary.inc();
             }
-            TenantSlot::InProgress(_) => {
+            TenantSlot::InProgress { .. } => {
                 self.tenant_slots_inprogress.inc();
             }
         }
@@ -2455,7 +2455,7 @@ impl TenantManagerMetrics {
             TenantSlot::Secondary(_) => {
                 self.tenant_slots_secondary.dec();
             }
-            TenantSlot::InProgress(_) => {
+            TenantSlot::InProgress { .. } => {
                 self.tenant_slots_inprogress.dec();
             }
         }

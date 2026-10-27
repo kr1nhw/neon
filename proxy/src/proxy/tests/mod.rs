@@ -589,7 +589,7 @@ async fn connect_to_compute_success() {
     let mechanism = TestConnectMechanism::new(vec![Wake, Connect]);
     let user_info = helper_create_connect_info(&mechanism);
     let config = config();
-    connect_to_compute_inner(&ctx, &mechanism, &user_info, config.retry, &config)
+    connect_to_compute_inner(&ctx, &mechanism, &user_info, config.retry, &config, None)
         .await
         .unwrap();
     mechanism.verify();
@@ -603,7 +603,7 @@ async fn connect_to_compute_retry() {
     let mechanism = TestConnectMechanism::new(vec![Wake, Retry, Wake, Connect]);
     let user_info = helper_create_connect_info(&mechanism);
     let config = config();
-    connect_to_compute_inner(&ctx, &mechanism, &user_info, config.retry, &config)
+    connect_to_compute_inner(&ctx, &mechanism, &user_info, config.retry, &config, None)
         .await
         .unwrap();
     mechanism.verify();
@@ -618,7 +618,7 @@ async fn connect_to_compute_non_retry_1() {
     let mechanism = TestConnectMechanism::new(vec![Wake, Retry, Wake, Fail]);
     let user_info = helper_create_connect_info(&mechanism);
     let config = config();
-    connect_to_compute_inner(&ctx, &mechanism, &user_info, config.retry, &config)
+    connect_to_compute_inner(&ctx, &mechanism, &user_info, config.retry, &config, None)
         .await
         .unwrap_err();
     mechanism.verify();
@@ -633,7 +633,7 @@ async fn connect_to_compute_non_retry_2() {
     let mechanism = TestConnectMechanism::new(vec![Wake, Fail, Wake, Connect]);
     let user_info = helper_create_connect_info(&mechanism);
     let config = config();
-    connect_to_compute_inner(&ctx, &mechanism, &user_info, config.retry, &config)
+    connect_to_compute_inner(&ctx, &mechanism, &user_info, config.retry, &config, None)
         .await
         .unwrap();
     mechanism.verify();
@@ -661,6 +661,7 @@ async fn connect_to_compute_non_retry_3() {
         &user_info,
         wake_compute_retry_config,
         &config,
+        None,
     )
     .await
     .unwrap_err();
@@ -676,7 +677,7 @@ async fn wake_retry() {
     let mechanism = TestConnectMechanism::new(vec![WakeRetry, Wake, Connect]);
     let user_info = helper_create_connect_info(&mechanism);
     let config = config();
-    connect_to_compute_inner(&ctx, &mechanism, &user_info, config.retry, &config)
+    connect_to_compute_inner(&ctx, &mechanism, &user_info, config.retry, &config, None)
         .await
         .unwrap();
     mechanism.verify();
@@ -691,7 +692,7 @@ async fn wake_non_retry() {
     let mechanism = TestConnectMechanism::new(vec![WakeRetry, WakeFail]);
     let user_info = helper_create_connect_info(&mechanism);
     let config = config();
-    connect_to_compute_inner(&ctx, &mechanism, &user_info, config.retry, &config)
+    connect_to_compute_inner(&ctx, &mechanism, &user_info, config.retry, &config, None)
         .await
         .unwrap_err();
     mechanism.verify();
@@ -710,7 +711,7 @@ async fn fail_but_wake_invalidates_cache() {
     let user = helper_create_connect_info(&mech);
     let cfg = config();
 
-    connect_to_compute_inner(&ctx, &mech, &user, cfg.retry, &cfg)
+    connect_to_compute_inner(&ctx, &mech, &user, cfg.retry, &cfg, None)
         .await
         .unwrap();
 
@@ -731,7 +732,7 @@ async fn fail_no_wake_skips_cache_invalidation() {
     let user = helper_create_connect_info(&mech);
     let cfg = config();
 
-    connect_to_compute_inner(&ctx, &mech, &user, cfg.retry, &cfg)
+    connect_to_compute_inner(&ctx, &mech, &user, cfg.retry, &cfg, None)
         .await
         .unwrap();
 
@@ -747,12 +748,12 @@ async fn retry_but_wake_invalidates_cache() {
     use ConnectAction::*;
 
     let ctx = RequestContext::test();
-    // Wake → Retry (retryable + wakeable) → Wake → Connect
+    // Wake �?Retry (retryable + wakeable) �?Wake �?Connect
     let mechanism = TestConnectMechanism::new(vec![Wake, Retry, Wake, Connect]);
     let user_info = helper_create_connect_info(&mechanism);
     let cfg = config();
 
-    connect_to_compute_inner(&ctx, &mechanism, &user_info, cfg.retry, &cfg)
+    connect_to_compute_inner(&ctx, &mechanism, &user_info, cfg.retry, &cfg, None)
         .await
         .unwrap();
     mechanism.verify();
@@ -770,12 +771,12 @@ async fn retry_no_wake_skips_invalidation() {
     use ConnectAction::*;
 
     let ctx = RequestContext::test();
-    // Wake → RetryNoWake (retryable + NOT wakeable)
+    // Wake �?RetryNoWake (retryable + NOT wakeable)
     let mechanism = TestConnectMechanism::new(vec![Wake, RetryNoWake, Fail]);
     let user_info = helper_create_connect_info(&mechanism);
     let cfg = config();
 
-    connect_to_compute_inner(&ctx, &mechanism, &user_info, cfg.retry, &cfg)
+    connect_to_compute_inner(&ctx, &mechanism, &user_info, cfg.retry, &cfg, None)
         .await
         .unwrap_err();
     mechanism.verify();
@@ -793,12 +794,12 @@ async fn retry_no_wake_error_fast() {
     use ConnectAction::*;
 
     let ctx = RequestContext::test();
-    // Wake → FailNoWake (not retryable + NOT wakeable)
+    // Wake �?FailNoWake (not retryable + NOT wakeable)
     let mechanism = TestConnectMechanism::new(vec![Wake, FailNoWake]);
     let user_info = helper_create_connect_info(&mechanism);
     let cfg = config();
 
-    connect_to_compute_inner(&ctx, &mechanism, &user_info, cfg.retry, &cfg)
+    connect_to_compute_inner(&ctx, &mechanism, &user_info, cfg.retry, &cfg, None)
         .await
         .unwrap_err();
     mechanism.verify();
@@ -816,12 +817,12 @@ async fn retry_cold_wake_skips_invalidation() {
     use ConnectAction::*;
 
     let ctx = RequestContext::test();
-    // WakeCold → FailNoWake (not retryable + NOT wakeable)
+    // WakeCold �?FailNoWake (not retryable + NOT wakeable)
     let mechanism = TestConnectMechanism::new(vec![WakeCold, Retry, Connect]);
     let user_info = helper_create_connect_info(&mechanism);
     let cfg = config();
 
-    connect_to_compute_inner(&ctx, &mechanism, &user_info, cfg.retry, &cfg)
+    connect_to_compute_inner(&ctx, &mechanism, &user_info, cfg.retry, &cfg, None)
         .await
         .unwrap();
     mechanism.verify();

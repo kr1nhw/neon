@@ -1,0 +1,505 @@
+version: '2.0'
+env:
+  resource:
+    type: docker
+    image: kweecr05.his.huawei.com:80/ecr-build-green202/cbu_cloudbuild_euler2.10_x86_cs8.0:1.0.9  #业务可根据需求自行选取镜像
+    mode: toolbox
+    class: 16U32G  #资源池规格，可选 8U16G,16U32G，不选标准镜像默认集群规格4U4G
+    pool: cloudbuild-docker-public-cloud-gz-green-service-x86-32u128g
+  cache:
+    - type: workspace
+    - type: binary
+      name: neon-cargo-cache-x86
+      path: build-cache
+      save: true
+
+# 参数继承自父流水线 lakebase-neon.yml 的 params
+steps:
+  PRE_BUILD:
+    # 主仓库 checkout - 所有镜像类型都需要
+    - codehub:
+        path: .
+        url: ${{ CID_REPO_URL }}
+        branch: ${{ CID_REPO_BRANCH }}
+        submodule: true
+        submodule_with_remote: false
+    # compute 镜像专用依赖 - PG 扩展源码和构建产物
+    - when:
+        condition: IMAGE_TYPE == 'compute'
+        steps:
+          - when:
+              condition: PG_VERSION == 'v17'
+              steps:
+                - codehub:
+                    url: https://codehub-dg-g.huawei.com/y00847095/plv8.git
+                    tag: v3.2.3
+                    submodule: false
+                    submodule_with_remote: false
+                    path: ./code/plv8
+          - when:
+              condition: PG_VERSION != 'v17'
+              steps:
+                - codehub:
+                    url: https://codehub-dg-g.huawei.com/y00847095/plv8.git
+                    tag: v3.1.10
+                    submodule: false
+                    submodule_with_remote: false
+                    path: ./code/plv8
+          # v8-cmake: plv8's git submodule, pre-populated so `make v8` doesn't
+          # try to clone from GitHub (unreachable in CI)
+          # revision: exact commit referenced by plv8 v3.2.3
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/y00847095/v8-cmake.git
+              revision: 90d6634d820af06f14c642a9ef3a7bfa7ab4667a
+              submodule: false
+              submodule_with_remote: false
+              path: ./code/v8-cmake
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/pgvector/pgvector.git
+              tag: v0.8.0
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/pgvector
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/michelp/pgjwt.git
+              revision: f3d82fd30151e754e19ce5d6a06c71c20689ce3d
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/pgjwt
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/HypoPG/hypopg.git
+              tag: 1.4.1
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/hypopg
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/iCyberon/pg_hashids.git
+              tag: v1.2.1
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/pg_hashids
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/knizhnik/online_advisor.git
+              tag: '1.0'
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/online_advisor
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/theory/pgtap.git
+              tag: v1.3.3
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/pgtap
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/RhodiumToad/ip4r.git
+              tag: 2.4.2
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/ip4r
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/dimitri/prefix.git
+              tag: v1.2.10
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/prefix
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/citusdata/postgresql-hll.git
+              tag: v2.18
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/postgresql-hll
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/okbob/plpgsql_check.git
+              tag: v2.7.11
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/plpgsql_check
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/timescale/timescaledb.git
+              tag: 2.17.1
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/timescale
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/ossc-db/pg_hint_plan.git
+              tag: REL17_1_7_0
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/pg_hint_plan
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/citusdata/pg_cron.git
+              tag: v1.6.4
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/pg_cron
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/rdkit/rdkit.git
+              tag: Release_2024_09_1
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/rdkit_Release_2024_09_1
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/fboulnois/pg_uuidv7.git
+              tag: v1.6.0
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/pg_uuidv7
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/ChenHuajun/pg_roaringbitmap.git
+              tag: v0.5.4
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/pg_roaringbitmap
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/theory/pg-semver.git
+              tag: v0.40.0
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/pg-semver
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/supabase/pg_jsonschema.git
+              tag: v0.3.3
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/pg_jsonschema
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/supabase/pg_graphql.git
+              tag: v1.5.9
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/pg_graphql
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/kelvich/pg_tiktoken.git
+              revision: 9118dd4549b7d8c0bbc98e04322499f7bf2fa6f7
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/pg_tiktoken
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/y00847095/tiktoken-rs.git
+              branch: main
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/tiktoken-rs
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/pksunkara/pgx_ulid.git
+              tag: v0.2.0
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/pgx_ulid
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/neondatabase/pg_session_jwt.git
+              tag: v0.3.1
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/pg_session_jwt
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/protocolbuffers/protobuf.git
+              tag: v21.12
+              submodule: false
+              submodule_with_remote: false
+              path: ./code/protobuf_21.12
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/google/re2.git
+              tag: 2022-06-01
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/re2_20220601
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/microsoft/mimalloc.git
+              tag: v2.1.1
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/mimalloc
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/nlohmann/json.git
+              tag: v3.10.5
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/nlohmann_json
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/eigen-mirror/eigen.git
+              revision: e7248b26a1ed53fa030c5c459f7ea095dfd276ac
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/eign_e7248b26a1ed53fa030c5c459f7ea095dfd276ac
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/boostorg/mp11.git
+              tag: boost-1.82.0
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/mp11
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/dmlc/dlpack.git
+              tag: v0.6
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/dlpack
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/Maratyszcza/FP16.git
+              revision: 0a92994d729ff76a58f692d3028ca1b64b145d91
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/FP16
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/dalibo/postgresql_anonymizer.git
+              tag: 2.1.0
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/postgresql_anonymizer
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/eulerto/wal2json.git
+              tag: wal2json_2_6
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/wal2json
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/sraoss/pg_ivm.git
+              tag: v1.9
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/pg_ivm
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/pgpartman/pg_partman.git
+              tag: v5.1.0
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/pg_partman
+          # Rust git dependencies for offline cargo build
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/neondatabase/rust-postgres.git
+              branch: neon
+              submodule: true
+              submodule_with_remote: false
+              depth: 0
+              path: ./code/rust-postgres
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/neondatabase/tokio-epoll-uring.git
+              branch: main
+              submodule: true
+              submodule_with_remote: false
+              depth: 0
+              path: ./code/tokio-epoll-uring
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/y00847095/azure-sdk-for-rust.git
+              branch: neon
+              submodule: true
+              submodule_with_remote: false
+              depth: 0
+              path: ./code/azure-sdk-for-rust
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/neondatabase/framed-websockets.git
+              branch: main
+              submodule: true
+              submodule_with_remote: false
+              depth: 0
+              path: ./code/framed-websockets
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/reorg/pg_repack.git
+              tag: ver_1.5.2
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/pg_repack
+          - when:
+              condition: PG_VERSION == 'v14'
+              steps:
+                - codehub:
+                    url: https://codehub-dg-g.huawei.com/opensourcecenter/pgaudit/pgaudit.git
+                    tag: '1.6.3'
+                    submodule: true
+                    submodule_with_remote: false
+                    path: ./code/pgaudit
+          - when:
+              condition: PG_VERSION == 'v15'
+              steps:
+                - codehub:
+                    url: https://codehub-dg-g.huawei.com/opensourcecenter/pgaudit/pgaudit.git
+                    tag: '1.7.1'
+                    submodule: true
+                    submodule_with_remote: false
+                    path: ./code/pgaudit
+          - when:
+              condition: PG_VERSION == 'v16'
+              steps:
+                - codehub:
+                    url: https://codehub-dg-g.huawei.com/opensourcecenter/pgaudit/pgaudit.git
+                    tag: '16.1'
+                    submodule: true
+                    submodule_with_remote: false
+                    path: ./code/pgaudit
+          - when:
+              condition: PG_VERSION == 'v17'
+              steps:
+                - codehub:
+                    url: https://codehub-dg-g.huawei.com/opensourcecenter/pgaudit/pgaudit.git
+                    tag: '17.1'
+                    submodule: true
+                    submodule_with_remote: false
+                    path: ./code/pgaudit
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/fmbiete/pgauditlogtofile.git
+              tag: v1.6.4
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/pgauditlogtofile
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/duckdb/pg_duckdb.git
+              tag: v0.3.1
+              submodule: false
+              submodule_with_remote: false
+              path: ./code/pg_duckdb
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/y00847095/duckdb.git
+              revision: 5f5512b827df6397afd31daedb4bbdee76520019
+              submodule: false
+              submodule_with_remote: false
+              path: ./code/duckdb
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/y00847095/pgbouncer.git
+              branch: b_pgbouncer_1_24_1
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/pgbouncer
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/y00847095/pgvectorscale.git
+              branch: huawei/cbu/aidatalake/26.8.1
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/pgvectorscale
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/timescale/pg_textsearch.git
+              tag: v1.4.0
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/pg_textsearch
+          - hwcloud_artifact:
+              action: download
+          - artget:
+              artifact_type: cmcbinary
+              action: pull
+              version_name_space: DataArts Fabric Cache 26
+              agent: ./3rd
+              version_repo_path: "/3rd/sfcgal/SFCGAL-v1.4.1.tar.gz|/3rd/sfcgal/SFCGAL-v1.3.10.tar.gz|\
+                                /3rd/postgis/postgis-3.3.3.tar.gz|/3rd/postgis/postgis-3.5.0.tar.gz|\
+                                /3rd/pgrouting/pgrouting-3.6.2.tar.gz|/3rd/pgrouting/pgrouting-3.4.2.tar.gz|\
+                                /3rd/postgresql-unit/postgresql-unit-7.9.tar.gz|/3rd/rum/rum-cb1edffc57736cd2a4455f8d0feab0d69928da25.tar.gz|\
+                                /3rd/catch2/Catch2-3.4.0.tar.gz|/3rd/pgrag/pgrag-0.1.2.tar.gz|\
+                                /3rd/onnxruntime/onnxruntime-1.18.1.tar.gz|/3rd/abseil_cpp/abseil-cpp-20240116.0.zip|\
+                                /3rd/date/date-3.0.1.zip|/3rd/nsync/nsync-1.26.0.zip|\
+                                /3rd/flatbuffers/flatbuffers-23.5.26.zip|/3rd/onnx/onnx-1.16.0.zip|\
+                                /3rd/microsoft/gsl/GSL-4.0.0.zip|/3rd/microsoft/wil/wil-1.0.230629.1.zip|\
+                                /3rd/safeint/SafeInt-3.0.28.zip|/3rd/utf8-range/utf8_range-72c943dea2b9240cd09efde15191e144bc7c7d38.zip|\
+                                /3rd/fxdiv/FXdiv-63058eff77e11aa15bf531df5dd34395ec3017c8.zip|/3rd/psimd/psimd-072586a71b55b7f8c584153d223e95687148a900.zip|\
+                                /3rd/pthreadpool/pthreadpool-4fe0e1e183925bf8cfa6aae24237e724a96479b8.zip|/3rd/cpuinfo/cpuinfo-959002f82d7962a473d8bf301845f2af720e0aa4.zip|\
+                                /3rd/xnnpack/XNNPACK-0da379fc4808f9601faef392352018c741c0f297.zip|/3rd/protobuf/protoc-21.12-linux-x86_64.zip|/3rd/protobuf/protoc-21.12-linux-aarch_64.zip"
+    - when:
+        condition: IMAGE_TYPE == 'build_tool'
+        steps:
+          - artget:
+              artifact_type: cmcbinary
+              action: pull
+              version_name_space: DataArts Fabric Cache 26
+              agent: ./3rd
+              version_repo_path: /3rd/icu4c/icu4c-67_1-src.tgz
+    - when:
+        condition: IMAGE_TYPE == 'storage'
+        steps:
+          # Rust git dependencies for offline cargo build
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/neondatabase/rust-postgres.git
+              branch: neon
+              submodule: true
+              submodule_with_remote: false
+              depth: 0
+              path: ./code/rust-postgres
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/neondatabase/tokio-epoll-uring.git
+              branch: main
+              submodule: true
+              submodule_with_remote: false
+              depth: 0
+              path: ./code/tokio-epoll-uring
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/y00847095/azure-sdk-for-rust.git
+              branch: neon
+              submodule: true
+              submodule_with_remote: false
+              depth: 0
+              path: ./code/azure-sdk-for-rust
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/neondatabase/framed-websockets.git
+              branch: main
+              submodule: true
+              submodule_with_remote: false
+              depth: 0
+              path: ./code/framed-websockets
+          - artget:
+              artifact_type: cmcbinary
+              action: pull
+              version_name_space: DataArts Fabric Cache 26
+              agent: ./3rd
+              version_repo_path: /3rd/awscli/awscli-exe-linux-x86_64.zip|/3rd/awscli/awscli-exe-linux-aarch64.zip
+  BUILD:
+    - build_execute:
+        command: ARCH=x86_64 VERSION=${VERSION} BUILD_TYPE=${BUILD_TYPE} IMAGE_TYPE=${IMAGE_TYPE} PG_VERSION=${PG_VERSION} CACHE_FROM=${CACHE_FROM} BUILD_JOBS=${BUILD_JOBS} CARGO_JOBS=${CARGO_JOBS} BUILD_TOOLS_TAG=${BUILD_TOOLS_TAG} sh .build_config/lakebase-neon/build.sh
+        check:
+          auto: true
+          mode: sync
+          dangerouscmd:
+            command: set proxy,git clone,bin/scp,bin/curl,bin/wget,bin/ssh,bin/mount,bin/rsync
+  POST_BUILD:
+    # NOTE: when: conditions only reliably read IMAGE_TYPE (original pipeline param).
+    # PG_VERSION is a new param that CloudBuild when: context may not receive,
+    # causing conditions to fail and POST_BUILD to be silently skipped
+    # (metadataStatus: NO-RESULT). Keep IMAGE_TYPE-only conditions as original.
+    # Multi-version image name is handled by build.sh setting the tag, not here.
+    - when:
+        condition: IMAGE_TYPE == 'compute'
+        steps:
+          - when:
+              condition: not empty(BUILD_TYPE) and (BUILD_TYPE == 'release' or BUILD_TYPE == 'RELEASE')
+              steps:
+                - hwcloud_artifact:
+                    version: '1.0'
+                    image:
+                      - registry-cbu.huawei.com/lakebase/neondatabase/compute-node-v17:${VERSION}.x86_64
+          - when:
+              condition: empty(BUILD_TYPE) or (BUILD_TYPE != 'release' and BUILD_TYPE != 'RELEASE')
+              steps:
+                - hwcloud_artifact:
+                    version: '1.0'
+                    image:
+                      - registry-cbu.huawei.com/lakebase/neondatabase/compute-node-v17:${VERSION}.${CID_BUILD_TIME}.x86_64
+    - when:
+        condition: IMAGE_TYPE == 'storage'
+        steps:
+          - when:
+              condition: not empty(BUILD_TYPE) and (BUILD_TYPE == 'release' or BUILD_TYPE == 'RELEASE')
+              steps:
+                - hwcloud_artifact:
+                    version: '1.0'
+                    image:
+                      - registry-cbu.huawei.com/lakebase/neondatabase/neon:${VERSION}.x86_64
+          - when:
+              condition: empty(BUILD_TYPE) or (BUILD_TYPE != 'release' and BUILD_TYPE != 'RELEASE')
+              steps:
+                - hwcloud_artifact:
+                    version: '1.0'
+                    image:
+                      - registry-cbu.huawei.com/lakebase/neondatabase/neon:${VERSION}.${CID_BUILD_TIME}.x86_64
+    - when:
+        condition: IMAGE_TYPE == 'build_tool'
+        steps:
+          - when:
+              condition: not empty(BUILD_TYPE) and (BUILD_TYPE == 'release' or BUILD_TYPE == 'RELEASE')
+              steps:
+                - hwcloud_artifact:
+                    version: '1.0'
+                    image:
+                      - registry-cbu.huawei.com/lakebase/neondatabase/build-tools:${VERSION}.x86_64
+          - when:
+              condition: empty(BUILD_TYPE) or (BUILD_TYPE != 'release' and BUILD_TYPE != 'RELEASE')
+              steps:
+                - hwcloud_artifact:
+                    version: '1.0'
+                    image:
+                      - registry-cbu.huawei.com/lakebase/neondatabase/build-tools:${VERSION}.${CID_BUILD_TIME}.x86_64

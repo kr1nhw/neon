@@ -20,7 +20,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use fail::fail_point;
 use pageserver_api::key::{Key, rel_block_to_key};
 use pageserver_api::reltag::{RelTag, SlruKind};
-use postgres_ffi::pg_constants::{PG_HBA, PGDATA_SPECIAL_FILES};
+use postgres_ffi::pg_constants::{FIRST_NORMAL_OBJECT_ID, PG_HBA, PGDATA_SPECIAL_FILES};
 use postgres_ffi::{
     BLCKSZ, PG_TLI, PgMajorVersion, RELSEG_SIZE, WAL_SEGMENT_SIZE, XLogFileName,
     dispatch_pgversion, pg_constants,
@@ -445,8 +445,8 @@ where
                 if rel.forknum == INIT_FORKNUM {
                     // I doubt we need _init fork itself, but having it at least
                     // serves as a marker relation is unlogged.
-                    self.add_rel(rel, rel).await?;
-                    self.add_rel(rel, rel.with_forknum(MAIN_FORKNUM)).await?;
+                    self.add_rel(rel, rel, None).await?;
+                    self.add_rel(rel, rel.with_forknum(MAIN_FORKNUM), None).await?;
                     continue;
                 }
 
@@ -456,7 +456,28 @@ where
                         // skip this, will include it when we reach the init fork
                         continue;
                     }
-                    self.add_rel(rel, rel).await?;
+                    self.add_rel(rel, rel, None).await?;
+                } else if rel.forknum == MAIN_FORKNUM
+                    && !rels.contains(&rel.with_forknum(INIT_FORKNUM))
+                    && (rel.relnode >= FIRST_NORMAL_OBJECT_ID
+                        || rel.relnode == 2615  // pg_namespace: psql InitPostgres 找 namespace
+                        || rel.relnode == 2679)  // pg_index_indexrelid_index: PG 内部 backend InitPostgres 拉页
+                    && rel.relnode < 65536
+                {
+                    if rel.relnode == 2615 {
+                        // pg_namespace 只需首页(blkno=0), psql InitPostgres 找 namespace
+                        self.add_rel(rel, rel, Some(1)).await?;
+                        continue;
+                    }
+                    if rel.relnode == 2679 {
+                        // 打包 blkno=0+1，避免 PG 后端 InitPostgres 首次连 PS 拉页（省 ~30ms）
+                        self.add_rel(rel, rel, Some(2)).await?;
+                        continue;
+                    }
+                    // 打包 neon schema 表（relnode >= 16384）：打前 2 页（Some(2)）
+                    // last_applied_spec 的 hash 可能在首页或第二页，需要 2 页确保覆盖
+                    // 避免全量打包触发 wal-redo btree dedup bug + layer evict 问题
+                    self.add_rel(rel, rel, Some(2)).await?;
                 }
             }
         }
@@ -576,11 +597,23 @@ where
     }
 
     /// Add contents of relfilenode `src`, naming it as `dst`.
-    async fn add_rel(&mut self, src: RelTag, dst: RelTag) -> Result<(), BasebackupError> {
-        let nblocks = self
+    ///
+    /// `max_blocks`: None=打包整表；Some(n)=只打包前 n 页（用于只取 catalog 首页的场景）。
+    async fn add_rel(
+        &mut self,
+        src: RelTag,
+        dst: RelTag,
+        max_blocks: Option<u64>,
+    ) -> Result<(), BasebackupError> {
+        let full_nblocks = self
             .timeline
             .get_rel_size(src, Version::at(self.lsn), self.ctx)
             .await?;
+        // 只打前 N 页；缺失页 PG 会走 neon_read 从 PS 拉
+        let nblocks = match max_blocks {
+            Some(m) => std::cmp::min(m as u32, full_nblocks),
+            None => full_nblocks,
+        };
 
         // If the relation is empty, create an empty file
         if nblocks == 0 {

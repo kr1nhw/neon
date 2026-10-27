@@ -1,0 +1,41 @@
+# HCE 2.0 yum repo for the compute-node / storage / build-tools Docker builds.
+# mirrors.tools.huawei.com is the Huawei internal mirror (reachable from the
+# build network; the public repo.huaweicloud.com times out at port 443).
+# releasever is hardcoded to 2.0 (the HCE docker image may not resolve
+# $releasever), but $basearch is used so the same file works for both x86_64
+# and aarch64. $basearch is always resolved by yum/dnf from uname -m.
+# gpgcheck=0 avoids fetching the GPG key; sslverify=0 is a harmless no-op for http.
+[base]
+name=HCE 2.0 base
+baseurl=http://mirrors.tools.huawei.com/hce/2.0/os/$basearch/
+enabled=1
+gpgcheck=0
+sslverify=0
+
+[updates]
+name=HCE 2.0 updates
+baseurl=http://mirrors.tools.huawei.com/hce/2.0/updates/$basearch/
+enabled=1
+gpgcheck=0
+sslverify=0
+
+# openEuler 22.03 LTS repos (HCE 2.0 is based on openEuler 22.03, ABI-compatible).
+# These provide GIS/scientific libs (gdal, CGAL, OpenSceneGraph) and lld that
+# HCE's slim base/updates lack. Disabled by default; enabled via --enablerepo
+# only where needed (postgis-build-deps, build-tools lld install).
+# skip_if_unavailable so a wrong path/404 doesn't block yum makecache.
+[oe-everything]
+name=openEuler 22.03 LTS everything
+baseurl=http://mirrors.tools.huawei.com/openeuler/openEuler-22.03-LTS/everything/$basearch/
+enabled=0
+gpgcheck=0
+sslverify=0
+skip_if_unavailable=True
+
+[oe-epol]
+name=openEuler 22.03 LTS EPOL
+baseurl=http://mirrors.tools.huawei.com/openeuler/openEuler-22.03-LTS/EPOL/main/$basearch/
+enabled=0
+gpgcheck=0
+sslverify=0
+skip_if_unavailable=True

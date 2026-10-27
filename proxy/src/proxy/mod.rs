@@ -29,6 +29,7 @@ use crate::compute::{ComputeConnection, PostgresError, RustlsStream};
 use crate::config::ProxyConfig;
 use crate::context::RequestContext;
 use crate::control_plane::client::ControlPlaneClient;
+use crate::proxy::wake_compute::WakeComputeBackend;
 pub use crate::pglb::copy_bidirectional::{ErrorSource, copy_bidirectional_client_compute};
 use crate::pglb::{ClientMode, ClientRequestError};
 use crate::pqproto::{BeMessage, CancelKeyData, StartupMessageParams};
@@ -62,16 +63,47 @@ pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
     };
 
     let user = user_info.get_user().to_owned();
-    let user_info = match user_info
-        .authenticate(
+
+    // 方案L：在 SCRAM 认证之前提取 ComputeUserInfo，提前启动 wake_compute（与认证并行）
+    // wake_compute 只需 endpoint+user（来自 startup message），不需等 SCRAM 结果。
+    // 认证完成后 wake_compute 大概率已完成，省 ~7ms SCRAM 等待。
+    // 不能在 get_endpoint_access_control 之前就 wake（有 DoS 风险），但这里在
+    // authenticate() 之后才使用结果，且 authenticate() 会拒绝错误 endpoint。
+    let early_wake_info = match &user_info {
+        auth::Backend::ControlPlane(api, info) => {
+            std::convert::TryInto::<auth::backend::ComputeUserInfo>::try_into(info.clone())
+                .ok()
+                .map(|ci| (auth::backend::MaybeOwned::Owned((**api).clone()), ci))
+        }
+        auth::Backend::Local(_) => None,
+    };
+
+    // 方案L：提前启动 wake_compute，与 SCRAM 认证并行执行（tokio::join! 并发轮询）
+    let early_wake_fut = async {
+        match early_wake_info {
+            Some((api, ci)) => {
+                let backend = auth::Backend::ControlPlane(api, ci);
+                <auth::Backend<'_, auth::backend::ComputeUserInfo> as WakeComputeBackend>::wake_compute(&backend, ctx)
+                    .await
+                    .ok()
+            }
+            None => None,
+        }
+    };
+
+    // 方案L：使用 tokio::join! 并发执行认证和 wake_compute
+    let (auth_result, pre_fetched_node_info) = tokio::join!(
+        user_info.authenticate(
             ctx,
             client,
             mode.allow_cleartext(),
             &config.authentication_config,
             endpoint_rate_limiter,
-        )
-        .await
-    {
+        ),
+        early_wake_fut,
+    );
+
+    let user_info = match auth_result {
         Ok(auth_result) => auth_result,
         Err(e) => {
             let db = params.get("database");
@@ -102,6 +134,7 @@ pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
         &backend,
         auth_info,
         connect_compute::TlsNegotiation::Postgres,
+        pre_fetched_node_info,
     )
     .await;
 

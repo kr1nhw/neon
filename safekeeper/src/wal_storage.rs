@@ -792,9 +792,22 @@ impl Storage for PhysicalStorage {
         let to_write: Vec<u8> = match seg_crypto {
             Some(c) => {
                 let t_encrypt = Instant::now();
-                let out = c
-                    .encrypt(startpos.0, buf)
-                    .context("WAL encryption failed")?;
+                // 按段边界切分 buf，每段用各自的段内 LSN 加密。
+                // encrypt() 内部用 lsn 派生 keystream：counter = segment_id(含段号) +
+                // 段内 block_index。若 buf 跨段却沿用起始 LSN 加密，非首段部分会用错
+                // keystream，pageserver 按段解密后得到无效 xlog page header
+                // （invalid xlog page header: xlp_magic=..., expected 53526）。
+                let mut out = Vec::with_capacity(buf.len());
+                let mut cur_lsn = startpos;
+                let mut remaining = buf;
+                while !remaining.is_empty() {
+                    let seg_off = cur_lsn.segment_offset(self.wal_seg_size);
+                    let bytes_in_seg = self.wal_seg_size - seg_off;
+                    let bytes_this = remaining.len().min(bytes_in_seg);
+                    out.extend_from_slice(&c.encrypt(cur_lsn.0, &remaining[..bytes_this])?);
+                    cur_lsn = Lsn(cur_lsn.0 + bytes_this as u64);
+                    remaining = &remaining[bytes_this..];
+                }
                 WAL_OP_STAGE_SECONDS
                     .with_label_values(&["write_wal.encrypt"])
                     .observe(t_encrypt.elapsed().as_secs_f64());

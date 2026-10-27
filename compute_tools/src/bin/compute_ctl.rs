@@ -37,7 +37,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::process::exit;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -46,7 +46,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use compute_api::responses::ComputeConfig;
 use compute_tools::compute::{
-    BUILD_TAG, ComputeNode, ComputeNodeParams, forward_termination_signal,
+    BUILD_TAG, ComputeNode, ComputeNodeParams, PG_PID, forward_termination_signal,
 };
 use compute_tools::extension_server::get_pg_version_string;
 use compute_tools::params::*;
@@ -56,7 +56,7 @@ use compute_tools::{hadron_metrics, installed_extensions, logger::*};
 use rlimit::{Resource, setrlimit};
 use signal_hook::consts::{SIGINT, SIGQUIT, SIGTERM};
 use signal_hook::iterator::Signals;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use url::Url;
 use utils::failpoint_support;
 
@@ -356,13 +356,35 @@ fn deinit_and_exit(tracing_provider: Option<tracing_utils::Provider>, exit_code:
     exit(exit_code.unwrap_or(1))
 }
 
-/// When compute_ctl is killed, send also termination signal to sync-safekeepers
-/// to prevent leakage. TODO: it is better to convert compute_ctl to async and
-/// wait for termination which would be easy then.
+/// compute_ctl 被杀时向 PG 发 SIGINT 并等其完成 shutdown checkpoint +
+/// WAL sync（否则 K8s SIGKILL PG，无法生成 basebackup cache）。
+/// 轮询 postmaster.pid 删除（10s 超时）。
 fn handle_exit_signal(sig: i32, dev_mode: bool) {
     info!("received {sig} termination signal");
     forward_termination_signal(dev_mode);
-    exit(1);
+
+    // Wait for PG to complete shutdown checkpoint + WAL sync to safekeepers.
+    // Poll postmaster.pid: when PG exits, it removes the pid file.
+    let pg_pid = PG_PID.load(Ordering::SeqCst);
+    if pg_pid != 0 {
+        let pgdata = std::env::var("PGDATA").unwrap_or_else(|_| "/var/db/postgres/compute".to_string());
+        let pid_path = std::path::Path::new(&pgdata).join("postmaster.pid");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if !pid_path.exists() {
+                info!("Postgres exited (postmaster.pid removed), shutdown checkpoint completed");
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                warn!("Postgres did not exit within 10s, exiting anyway");
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    } else {
+        info!("No postgres pid, exiting immediately");
+    }
+    exit(0);
 }
 
 #[cfg(test)]

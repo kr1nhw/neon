@@ -88,6 +88,7 @@ pub(crate) async fn connect_to_compute<B: WakeComputeBackend>(
     config: &ProxyConfig,
     user_info: &B,
     tls: TlsNegotiation,
+    pre_fetched_node_info: Option<CachedNodeInfo>,
 ) -> Result<ComputeConnection, compute::ConnectionError> {
     connect_to_compute_inner(
         ctx,
@@ -98,6 +99,7 @@ pub(crate) async fn connect_to_compute<B: WakeComputeBackend>(
         user_info,
         config.wake_compute_retry_config,
         &config.connect_to_compute,
+        pre_fetched_node_info,
     )
     .await
 }
@@ -109,10 +111,15 @@ pub(crate) async fn connect_to_compute_inner<M: ConnectMechanism, B: WakeCompute
     user_info: &B,
     wake_compute_retry_config: RetryConfig,
     compute: &ComputeConfig,
+    pre_fetched_node_info: Option<CachedNodeInfo>,
 ) -> Result<M::Connection, compute::ConnectionError> {
     let mut num_retries = 0;
-    let node_info =
-        wake_compute(&mut num_retries, ctx, user_info, wake_compute_retry_config).await?;
+    // 方案L：如果已有预取的 node_info（与 SCRAM 认证并行获取），跳过 wake_compute 调用
+    let node_info = if let Some(info) = pre_fetched_node_info {
+        info
+    } else {
+        wake_compute(&mut num_retries, ctx, user_info, wake_compute_retry_config).await?
+    };
 
     // try once
     let err = match mechanism.connect_once(ctx, &node_info, compute).await {

@@ -682,9 +682,8 @@ impl BackgroundTask {
             None,
             false,
             false,
-            // Level::Best because compression is not on the hot path of basebackup requests.
-            // The decompression is almost not affected by the compression level.
-            Some(async_compression::Level::Best),
+            // Fastest 与 libpq 路径一致，解压更快（Best 解压慢）
+            Some(async_compression::Level::Fastest),
             &ctx,
         )
         .await?;
