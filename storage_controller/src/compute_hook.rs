@@ -876,21 +876,36 @@ impl ComputeHook {
         };
 
         let result = if !self.config.use_local_compute_notifications {
-            let compute_hook_url =
-                self.config
-                    .control_plane_url
+            // A3 routing (scheme C): attach is the AR001 critical path and must go to ops;
+            // everything else (notify-safekeepers + future notification types) defaults to jobserver.
+            // - notify-attach writes the PS assignment table (advance AR001 state machine) -> ops (hardcoded)
+            // - notify-safekeepers writes the SK assignment table + hot-push compute    -> jobserver (default)
+            // - any future notification type                                     -> jobserver (default)
+            // Because attach and other notifications write different tables, there is no double-write race.
+            // `control_plane_url` is the unified fallback for backwards compatibility.
+            let target_url = match M::API_PATH {
+                "notify-attach" => self
+                    .config
+                    .ops_url
                     .as_ref()
-                    .map(|control_plane_url| {
-                        format!(
-                            "{}/{}",
-                            control_plane_url.trim_end_matches('/'),
-                            M::API_PATH
-                        )
-                    });
+                    .or(self.config.control_plane_url.as_ref()),
+                _ => self
+                    .config
+                    .jobserver_url
+                    .as_ref()
+                    .or(self.config.control_plane_url.as_ref()),
+            };
 
-            // We validate this at startup
-            let notify_url = compute_hook_url.as_ref().unwrap();
-            self.do_notify(notify_url, &request, cancel).await
+            let notify_url = target_url
+                .map(|url| format!("{}/{}", url.trim_end_matches('/'), M::API_PATH))
+                // We validate at startup that ops_url or control_plane_url is set in strict mode,
+                // so this branch is unreachable in production. In dev mode without any URL configured,
+                // surface a fatal NotifyError rather than panicking.
+                .ok_or_else(|| {
+                    NotifyError::Fatal(StatusCode::SERVICE_UNAVAILABLE)
+                })?;
+
+            self.do_notify(&notify_url, &request, cancel).await
         } else {
             match self.do_notify_local::<M>(&request).await.map_err(|e| {
                 // This path is for testing only, so munge the error into our prod-style error type.
