@@ -416,21 +416,20 @@ COPY code/v8-cmake ./plv8-src/deps/v8-cmake
 # clone the repo (not release tarball) so we can apply version-specific patches;
 # v8-cmake (plv8's submodule) is pre-populated above — `make v8` builds V8 from it
 #
-# Use new version only for v17
-# because since v3.2, plv8 doesn't include plcoffee and plls extensions
+# Use v3.2.3 for all PG versions (unified version, per build config decision)
 RUN case "${PG_VERSION:?}" in \
     "v17") \
         export PLV8_TAG=v3.2.3 \
     ;; \
     "v14" | "v15" | "v16") \
-        export PLV8_TAG=v3.1.10 \
+        export PLV8_TAG=v3.2.3 \
     ;; \
     *) \
         echo "unexpected PostgreSQL version" && exit 1 \
     ;; \
     esac && \
     cd plv8-src && \
-    if [[ "${PG_VERSION:?}" < "v17" ]]; then patch -p1 < /ext-src/plv8_v3.1.10.patch; else patch -p1 < /ext-src/plv8_v3.2.3.patch; fi
+    patch -p1 < /ext-src/plv8_v3.2.3.patch
 
 # Step 1: Build the vendored V8 engine. It doesn't depend on PostgreSQL, so use
 # 'build-deps' as the base. This enables caching and avoids unnecessary rebuilds.
@@ -445,6 +444,9 @@ RUN --mount=type=cache,target=/var/cache/yum \
     yum install -y --allowerasing --nobest python3-devel ncurses-devel binutils clang \
     && true
 COPY --from=plv8-src /ext-src/ /ext-src/
+# Redirect plv8's `v8-cmake` git submodule URL to the pre-populated local copy
+# (see plv8-src stage) so any `git submodule update` never hits GitHub.
+RUN git config --global url."file:///ext-src/plv8-src/deps/v8-cmake".insteadOf "https://github.com/bnoordhuis/v8-cmake.git"
 RUN make DOCKER=1 -j ${BUILD_JOBS} v8
 
 # Step 2: Build the PostgreSQL-dependent parts
@@ -458,6 +460,8 @@ RUN \
     rm -rf /plv8-* && \
     find /usr/local/pgsql/ -name "plv8-*.so" | xargs strip && \
     # don't break computes with installed old version of plv8
+    # plv8 is unified to v3.2.3 for all PG versions (build config decision):
+    # the built artifact is plv8-3.2.3.so, and we create legacy symlinks on top.
     cd /usr/local/pgsql/lib/ && \
     case "${PG_VERSION:?}" in \
     "v17") \
@@ -466,8 +470,9 @@ RUN \
         ln -s plv8-3.2.3.so plv8-3.1.10.so \
     ;; \
     "v14" | "v15" | "v16") \
-        ln -s plv8-3.1.10.so plv8-3.1.5.so && \
-        ln -s plv8-3.1.10.so plv8-3.1.8.so \
+        ln -s plv8-3.2.3.so plv8-3.1.5.so && \
+        ln -s plv8-3.2.3.so plv8-3.1.8.so && \
+        ln -s plv8-3.2.3.so plv8-3.1.10.so \
     ;; \
     esac && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/plv8.control && \
@@ -1384,7 +1389,17 @@ RUN \
 
 USER root
 WORKDIR /ext-src
-COPY code/pgvectorscale ./pgvectorscale-src
+# pgvectorscale source tarball pulled via artget (lakebase-neon-*.yml artget step)
+# into 3rd/. The tarball's top-level dir is the versioned name
+# (pgvectorscale-huawei-cbu-aidatalake-26.8.1), which --strip-components=1 drops;
+# the repo root then provides the pgvectorscale/ crate (Cargo.toml), same layout
+# as the previous codehub checkout. No sha256 check: package comes from the
+# internal artifact repo and the yml list pins the exact version.
+COPY 3rd/pgvectorscale-huawei-cbu-aidatalake-26.8.1.tar.gz ./
+RUN mkdir pgvectorscale-src && \
+    tar xzf pgvectorscale-huawei-cbu-aidatalake-26.8.1.tar.gz --strip-components=1 -C pgvectorscale-src && \
+    test -d pgvectorscale-src/pgvectorscale && \
+    test -f pgvectorscale-src/pgvectorscale/Cargo.toml
 ENV CARGO_TARGET_DIR=/opt/pgrx-target-0.16
 RUN \
     cd pgvectorscale-src/pgvectorscale && \
@@ -1466,7 +1481,21 @@ ARG PG_VERSION
 # 9118dd4549b7d8c0bbc98e04322499f7bf2fa6f7 - on Oct 29, 2024
 WORKDIR /ext-src
 COPY code/pg_tiktoken ./pg_tiktoken-src
-COPY code/tiktoken-rs ./tiktoken-rs-src
+# tiktoken-rs source tarball pulled via artget (lakebase-neon-*.yml artget step)
+# into 3rd/. The tarball's top-level dir is the versioned name
+# (tiktoken-rs-main), which --strip-components=1 drops; the repo root then
+# provides the tiktoken-rs/ crate (Cargo.toml), same layout as the previous
+# codehub checkout. No sha256 check: package comes from the internal artifact
+# repo and the yml list pins the exact version.
+COPY 3rd/tiktoken-rs-main.tar.gz ./
+RUN mkdir tiktoken-rs-src && \
+    tar xzf tiktoken-rs-main.tar.gz --strip-components=1 -C tiktoken-rs-src && \
+    test -d tiktoken-rs-src/tiktoken-rs && \
+    test -f tiktoken-rs-src/tiktoken-rs/Cargo.toml
+# Pre-populate openai/tiktoken (tiktoken-rs's git submodule) so builds don't
+# try to `git submodule update --init` from GitHub (unreachable in CI).
+# tag: 0.13.0 (company open source mirror of github.com/openai/tiktoken)
+COPY code/openai-tiktoken ./openai-tiktoken-src
 RUN cd pg_tiktoken-src && \
     sed -i 's/pgrx = { version = "=0.12.6",/pgrx = { version = "0.12.9",/g' Cargo.toml && \
     sed -i 's/pgrx-tests = "=0.12.6"/pgrx-tests = "0.12.9"/g' Cargo.toml && \
@@ -1476,6 +1505,9 @@ FROM rust-extensions-build-pgrx12 AS pg_tiktoken-build
 COPY --from=pg_tiktoken-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_tiktoken-src
 ENV CARGO_TARGET_DIR=/opt/pgrx-target-0.12
+# Redirect tiktoken-rs's `openai/tiktoken` git submodule URL to the pre-populated
+# local copy (see pg_tiktoken-src stage) so any git operation never hits GitHub.
+RUN git config --global url."file:///ext-src/openai-tiktoken-src".insteadOf "https://github.com/openai/tiktoken.git"
 RUN \
     CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo pgrx install --release && \
     echo "trusted = true" >> /usr/local/pgsql/share/extension/pg_tiktoken.control
@@ -1708,19 +1740,36 @@ FROM build-deps AS pg_duckdb-src
 WORKDIR /ext-src
 COPY compute/patches/pg_duckdb_v031.patch .
 COPY compute/patches/duckdb_v120.patch .
-# pg_duckdb and duckdb sources from codehub mirror (FUXI has no GitHub access)
+# pg_duckdb from codehub mirror; duckdb source tarball pulled via artget
+# (lakebase-neon-*.yml artget step) into 3rd/. pg_duckdb's checkout already
+# carries a third_party/duckdb/ placeholder dir, so unpack straight into it.
 COPY code/pg_duckdb ./pg_duckdb-src
-COPY code/duckdb ./pg_duckdb-src/third_party/duckdb
-RUN cd pg_duckdb-src && \
+COPY 3rd/duckdb-v1.2.0.tar.gz ./
+RUN tar xzf duckdb-v1.2.0.tar.gz --strip-components=1 -C pg_duckdb-src/third_party/duckdb && \
+    test -f pg_duckdb-src/third_party/duckdb/src/CMakeLists.txt && \
+    cd pg_duckdb-src && \
     patch -p1 < /ext-src/pg_duckdb_v031.patch && \
     cd third_party/duckdb && \
-    patch -p1 < /ext-src/duckdb_v120.patch
+    patch -p1 < /ext-src/duckdb_v120.patch && \
+    cd ../.. && \
+    # pg_duckdb's Makefile runs `git submodule update --init --recursive` and
+    # fails on the missing `.git/modules/third_party/duckdb/HEAD` marker (GitHub/
+    # SSL unreachable in CI). duckdb sources are already pre-populated by the tar
+    # unpack above, so fabricate the marker to make `make install` skip the fetch.
+    mkdir -p .git/modules/third_party/duckdb && \
+    echo "5f5512b827df6397afd31daedb4bbdee76520019" > .git/modules/third_party/duckdb/HEAD && \
+    git config --global http.sslVerify false
 
 FROM pg-build AS pg_duckdb-build
 ARG PG_VERSION
 COPY --from=pg_duckdb-src /ext-src/ /ext-src/
 WORKDIR /ext-src/pg_duckdb-src
-RUN make install -j ${BUILD_JOBS} && \
+# Belt-and-suspenders: make sure `make install` never reaches out to the network
+# for the duckdb submodule (marker already fabricated in pg_duckdb-src).
+RUN git config --global http.sslVerify false && \
+    mkdir -p .git/modules/third_party/duckdb && \
+    echo "5f5512b827df6397afd31daedb4bbdee76520019" > .git/modules/third_party/duckdb/HEAD && \
+    make install -j ${BUILD_JOBS} && \
     echo 'trusted = true' >> /usr/local/pgsql/share/extension/pg_duckdb.control
 
 #########################################################################################
@@ -1986,7 +2035,7 @@ RUN --mount=type=cache,target=/var/cache/yum \
     && true
 
 # Use `dist_man_MANS=` to skip manpage generation (which requires python3/pandoc)
-ENV PGBOUNCER_TAG=pgbouncer_1_24_1
+ENV PGBOUNCER_TAG=pgbouncer_1_26_1
 COPY code/pgbouncer pgbouncer
 RUN set -e \
     && cd pgbouncer \

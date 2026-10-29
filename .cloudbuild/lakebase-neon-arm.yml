@@ -32,7 +32,7 @@ steps:
               condition: PG_VERSION == 'v17'
               steps:
                 - codehub:
-                    url: https://codehub-dg-g.huawei.com/y00847095/plv8.git
+                    url: https://codehub-dg-g.huawei.com/opensourcecenter/plv8/plv8.git
                     tag: v3.2.3
                     submodule: false
                     submodule_with_remote: false
@@ -41,17 +41,17 @@ steps:
               condition: PG_VERSION != 'v17'
               steps:
                 - codehub:
-                    url: https://codehub-dg-g.huawei.com/y00847095/plv8.git
-                    tag: v3.1.10
+                    url: https://codehub-dg-g.huawei.com/opensourcecenter/plv8/plv8.git
+                    tag: v3.2.3
                     submodule: false
                     submodule_with_remote: false
                     path: ./code/plv8
           # v8-cmake: plv8's git submodule, pre-populated so `make v8` doesn't
           # try to clone from GitHub (unreachable in CI)
-          # revision: exact commit referenced by plv8 v3.2.3
+          # tag: 11.6.189.4 (company open source mirror of github.com/bnoordhuis/v8-cmake)
           - codehub:
-              url: https://codehub-dg-g.huawei.com/y00847095/v8-cmake.git
-              revision: 90d6634d820af06f14c642a9ef3a7bfa7ab4667a
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/bnoordhuis/v8-cmake.git
+              tag: 11.6.189.4
               submodule: false
               submodule_with_remote: false
               path: ./code/v8-cmake
@@ -175,12 +175,15 @@ steps:
               submodule: true
               submodule_with_remote: false
               path: ./code/pg_tiktoken
+          # openai/tiktoken: tiktoken-rs's git submodule, pre-populated so builds
+          # don't try to clone from GitHub (unreachable in CI).
+          # tag: 0.13.0 (company open source mirror of github.com/openai/tiktoken)
           - codehub:
-              url: https://codehub-dg-g.huawei.com/y00847095/tiktoken-rs.git
-              branch: main
-              submodule: true
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/openai/tiktoken.git
+              tag: 0.13.0
+              submodule: false
               submodule_with_remote: false
-              path: ./code/tiktoken-rs
+              path: ./code/openai-tiktoken
           - codehub:
               url: https://codehub-dg-g.huawei.com/opensourcecenter/pksunkara/pgx_ulid.git
               tag: v0.2.0
@@ -281,7 +284,7 @@ steps:
               depth: 0
               path: ./code/tokio-epoll-uring
           - codehub:
-              url: https://codehub-dg-g.huawei.com/y00847095/azure-sdk-for-rust.git
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/neondatabase/azure-sdk-for-rust.git
               branch: neon
               submodule: true
               submodule_with_remote: false
@@ -350,23 +353,11 @@ steps:
               submodule_with_remote: false
               path: ./code/pg_duckdb
           - codehub:
-              url: https://codehub-dg-g.huawei.com/y00847095/duckdb.git
-              revision: 5f5512b827df6397afd31daedb4bbdee76520019
-              submodule: false
-              submodule_with_remote: false
-              path: ./code/duckdb
-          - codehub:
-              url: https://codehub-dg-g.huawei.com/y00847095/pgbouncer.git
-              branch: b_pgbouncer_1_24_1
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/pgbouncer/pgbouncer.git
+              tag: pgbouncer_1_26_1
               submodule: true
               submodule_with_remote: false
               path: ./code/pgbouncer
-          - codehub:
-              url: https://codehub-dg-g.huawei.com/y00847095/pgvectorscale.git
-              branch: huawei/cbu/aidatalake/26.8.1
-              submodule: true
-              submodule_with_remote: false
-              path: ./code/pgvectorscale
           - codehub:
               url: https://codehub-dg-g.huawei.com/opensourcecenter/timescale/pg_textsearch.git
               tag: v1.4.0
@@ -392,7 +383,8 @@ steps:
                                 /3rd/safeint/SafeInt-3.0.28.zip|/3rd/utf8-range/utf8_range-72c943dea2b9240cd09efde15191e144bc7c7d38.zip|\
                                 /3rd/fxdiv/FXdiv-63058eff77e11aa15bf531df5dd34395ec3017c8.zip|/3rd/psimd/psimd-072586a71b55b7f8c584153d223e95687148a900.zip|\
                                 /3rd/pthreadpool/pthreadpool-4fe0e1e183925bf8cfa6aae24237e724a96479b8.zip|/3rd/cpuinfo/cpuinfo-959002f82d7962a473d8bf301845f2af720e0aa4.zip|\
-                                /3rd/xnnpack/XNNPACK-0da379fc4808f9601faef392352018c741c0f297.zip|/3rd/protobuf/protoc-21.12-linux-x86_64.zip|/3rd/protobuf/protoc-21.12-linux-aarch_64.zip"
+                                /3rd/xnnpack/XNNPACK-0da379fc4808f9601faef392352018c741c0f297.zip|/3rd/protobuf/protoc-21.12-linux-x86_64.zip|/3rd/protobuf/protoc-21.12-linux-aarch_64.zip|\
+                                /3rd/neon/tiktoken-rs-main.tar.gz|/3rd/neon/duckdb-v1.2.0.tar.gz|/3rd/neon/pgvectorscale-huawei-cbu-aidatalake-26.8.1.tar.gz"
     - when:
         condition: IMAGE_TYPE == 'build_tool'
         steps:
@@ -421,7 +413,7 @@ steps:
               depth: 0
               path: ./code/tokio-epoll-uring
           - codehub:
-              url: https://codehub-dg-g.huawei.com/y00847095/azure-sdk-for-rust.git
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/neondatabase/azure-sdk-for-rust.git
               branch: neon
               submodule: true
               submodule_with_remote: false
