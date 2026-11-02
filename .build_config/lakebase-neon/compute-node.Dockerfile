@@ -1740,12 +1740,13 @@ FROM build-deps AS pg_duckdb-src
 WORKDIR /ext-src
 COPY compute/patches/pg_duckdb_v031.patch .
 COPY compute/patches/duckdb_v120.patch .
-# pg_duckdb from codehub mirror; duckdb source tarball pulled via artget
-# (lakebase-neon-*.yml artget step) into 3rd/. pg_duckdb's checkout already
-# carries a third_party/duckdb/ placeholder dir, so unpack straight into it.
+# pg_duckdb from codehub mirror; duckdb source tarball pulled directly from the
+# internal artifact repo (opensource_general/duckdb/1.2.0) — no artget step, no
+# GitHub access needed. pg_duckdb's checkout already carries a
+# third_party/duckdb/ placeholder dir, so unpack straight into it.
 COPY code/pg_duckdb ./pg_duckdb-src
-COPY 3rd/duckdb-v1.2.0.tar.gz ./
-RUN tar xzf duckdb-v1.2.0.tar.gz --strip-components=1 -C pg_duckdb-src/third_party/duckdb && \
+RUN wget --no-check-certificate https://cmc.cloudartifact.szv.dragon.tools.huawei.com/artifactory/opensource_general/duckdb/1.2.0/package/duckdb-1.2.0.tar.gz -O duckdb-1.2.0.tar.gz && \
+    tar xzf duckdb-1.2.0.tar.gz --strip-components=1 -C pg_duckdb-src/third_party/duckdb && \
     test -f pg_duckdb-src/third_party/duckdb/src/CMakeLists.txt && \
     cd pg_duckdb-src && \
     patch -p1 < /ext-src/pg_duckdb_v031.patch && \
