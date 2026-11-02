@@ -1469,51 +1469,6 @@ RUN \
 
 #########################################################################################
 #
-# Layer "pg_tiktoken-build"
-# Compile "pg_tiktoken" extension
-#
-#########################################################################################
-
-FROM build-deps AS pg_tiktoken-src
-ARG PG_VERSION
-
-# doesn't use releases
-# 9118dd4549b7d8c0bbc98e04322499f7bf2fa6f7 - on Oct 29, 2024
-WORKDIR /ext-src
-COPY code/pg_tiktoken ./pg_tiktoken-src
-# tiktoken-rs source tarball pulled via artget (lakebase-neon-*.yml artget step)
-# into 3rd/. The tarball's top-level dir is the versioned name
-# (tiktoken-rs-main), which --strip-components=1 drops; the repo root then
-# provides the tiktoken-rs/ crate (Cargo.toml), same layout as the previous
-# codehub checkout. No sha256 check: package comes from the internal artifact
-# repo and the yml list pins the exact version.
-COPY 3rd/tiktoken-rs-main.tar.gz ./
-RUN mkdir tiktoken-rs-src && \
-    tar xzf tiktoken-rs-main.tar.gz --strip-components=1 -C tiktoken-rs-src && \
-    test -d tiktoken-rs-src/tiktoken-rs && \
-    test -f tiktoken-rs-src/tiktoken-rs/Cargo.toml
-# Pre-populate openai/tiktoken (tiktoken-rs's git submodule) so builds don't
-# try to `git submodule update --init` from GitHub (unreachable in CI).
-# tag: 0.13.0 (company open source mirror of github.com/openai/tiktoken)
-COPY code/openai-tiktoken ./openai-tiktoken-src
-RUN cd pg_tiktoken-src && \
-    sed -i 's/pgrx = { version = "=0.12.6",/pgrx = { version = "0.12.9",/g' Cargo.toml && \
-    sed -i 's/pgrx-tests = "=0.12.6"/pgrx-tests = "0.12.9"/g' Cargo.toml && \
-    sed -i 's|tiktoken-rs = { git = "https://github.com/kelvich/tiktoken-rs" }|tiktoken-rs = { path = "/ext-src/tiktoken-rs-src/tiktoken-rs" }|g' Cargo.toml
-
-FROM rust-extensions-build-pgrx12 AS pg_tiktoken-build
-COPY --from=pg_tiktoken-src /ext-src/ /ext-src/
-WORKDIR /ext-src/pg_tiktoken-src
-ENV CARGO_TARGET_DIR=/opt/pgrx-target-0.12
-# Redirect tiktoken-rs's `openai/tiktoken` git submodule URL to the pre-populated
-# local copy (see pg_tiktoken-src stage) so any git operation never hits GitHub.
-RUN git config --global url."file:///ext-src/openai-tiktoken-src".insteadOf "https://github.com/openai/tiktoken.git"
-RUN \
-    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo pgrx install --release && \
-    echo "trusted = true" >> /usr/local/pgsql/share/extension/pg_tiktoken.control
-
-#################################################################################### #####
-#
 # Layer "pgx_ulid-build"
 # Compile "pgx_ulid" extension for v16 and below
 #
@@ -1929,7 +1884,6 @@ COPY --from=pgjwt-build /usr/local/pgsql/ /usr/local/pgsql/
 COPY --from=pgrag-build /usr/local/pgsql/ /usr/local/pgsql/
 COPY --from=pg_jsonschema-build /usr/local/pgsql/ /usr/local/pgsql/
 COPY --from=pg_graphql-build /usr/local/pgsql/ /usr/local/pgsql/
-COPY --from=pg_tiktoken-build /usr/local/pgsql/ /usr/local/pgsql/
 COPY --from=hypopg-build /usr/local/pgsql/ /usr/local/pgsql/
 COPY --from=online_advisor-build /usr/local/pgsql/ /usr/local/pgsql/
 COPY --from=pg_hashids-build /usr/local/pgsql/ /usr/local/pgsql/
@@ -2140,7 +2094,6 @@ COPY --from=pgjwt-src /ext-src/ /ext-src/
 #COPY --from=pgrag-src /ext-src/ /ext-src/
 #COPY --from=pg_jsonschema-src /ext-src/ /ext-src/
 COPY --from=pg_graphql-src /ext-src/ /ext-src/
-#COPY --from=pg_tiktoken-src /ext-src/ /ext-src/
 COPY --from=hypopg-src /ext-src/ /ext-src/
 COPY --from=online_advisor-src /ext-src/ /ext-src/
 COPY --from=pg_hashids-src /ext-src/ /ext-src/
