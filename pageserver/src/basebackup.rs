@@ -463,7 +463,6 @@ where
                     && (rel.relnode >= FIRST_NORMAL_OBJECT_ID
                         || rel.relnode == 2615  // pg_namespace: psql InitPostgres 找 namespace
                         || rel.relnode == 2679)  // pg_index_indexrelid_index: PG 内部 backend InitPostgres 拉页
-                    && rel.relnode < 65536
                 {
                     if rel.relnode == 2615 {
                         // pg_namespace 只需首页(blkno=0), psql InitPostgres 找 namespace
@@ -475,27 +474,55 @@ where
                         self.add_rel(rel, rel, Some(2)).await?;
                         continue;
                     }
-                    // relnode >= 16384 的表（含 neon.last_applied_spec 等 neon schema 表）：
-                    // 先查表大小，小表走 Some(2) 保留 hash cache 优化，
-                    // 大表（>= 1GB / RELSEG_SIZE blocks）走 None 全量打包，避免段截断。
+                    // 按 get_rel_size 精准判断表大小，仅缓存真正的小表。
                     //
-                    // 根因：之前对 relnode >= 16384 的表一律用 Some(2) 只打前 2 页，
-                    // 对 < 1GB 的小表无影响，但对 >= 1GB（131072 blocks）的大表会导致段截断：
-                    //   .0 段只有 2 blocks，PG mdextend 扩展到一半（~130924 blocks）时
-                    //   checkpoint 介入尝试写 .1 段，md.c 段链检查 .0 不满 131072 blocks 直接报错。
-                    // 修复：大表走 None 全量打包，.0 段直接满段 131072 blocks，PG 启动后
-                    // 不需要 mdextend 扩展段，checkpoint 不会段链检查失败。
-                    let full_nblocks = self
+                    // 背景：原实现对 relnode >= 16384 的表一律用 Some(2) 只打前 2 页，
+                    // 对 < 1GB 的小表无影响，但对 >= 1GB 的大表会导致段截断：
+                    //   .0 段只有 2 blocks，PG mdextend 扩展到一半时 checkpoint 介入，
+                    //   md.c 段链检查 .0 不满 131072 blocks 直接报错（见贵阳一线故障）。
+                    //
+                    // 修复策略：
+                    //   - 小表（≤ MAX_CACHE_PAGES 页）：全量打包，hash 100% 命中，不跨段不会段截断。
+                    //   - 大表/中表（> MAX_CACHE_PAGES 页）：不打包，走 neon_read 惰性拉取。
+                    //     neon smgr 永久表不依赖本地文件（read/write/extend/nblocks 全走 PS），
+                    //     不会段截断，不会阻塞业务，不影响 SK 写入 PS。
+                    //
+                    // 降级保护：
+                    //   - get_rel_size 失败：continue 跳过，走 neon_read（hash cache 降级 +45ms）。
+                    //   - get_rel_size 返回过期小值：Some(过期值) 打包，不跨段不会段截断。
+                    //   - get_rel_size 返回过期大值：不打包，走 neon_read。
+                    //   所有降级路径都不阻塞业务。
+                    //
+                    // 阈值 MAX_CACHE_PAGES=2：
+                    //   neon.last_applied_spec（spec_hash TEXT PK，ON CONFLICT 去重）通常 1~2 页。
+                    //   选 2 而非更大的原因：严格控制打包范围，避免业务库大量小字典表膨胀 basebackup。
+                    //   若 last_applied_spec 累积超过 2 页，hash cache 降级走 PG check（+45ms），不阻塞。
+                    //
+                    // relnode 上限（原 < 65536）已去掉：relfilenode 全局递增，业务繁忙库可涨到
+                    // 几万~十几万，neon.last_applied_spec 的 relnode 可能 >= 65536。去掉后所有
+                    // relnode >= 16384 的表都走 get_rel_size 判断，有 PS 侧 rel_size_latest_cache，
+                    // 开销 <1ms/表。
+                    const MAX_CACHE_PAGES: u32 = 2;
+
+                    let full_nblocks = match self
                         .timeline
                         .get_rel_size(rel, Version::at(self.lsn), self.ctx)
-                        .await?;
-                    if full_nblocks > RELSEG_SIZE {
-                        // 大表全量打包，避免段截断
-                        self.add_rel(rel, rel, None).await?;
-                    } else {
-                        // 小表打前 2 页（Some(2)），保留 hash cache 优化
-                        self.add_rel(rel, rel, Some(2)).await?;
+                        .await
+                    {
+                        Ok(n) => n,
+                        Err(e) => {
+                            warn!(
+                                "get_rel_size failed for rel {}, skipping cache: {}",
+                                rel.relnode, e
+                            );
+                            continue;
+                        }
+                    };
+
+                    if full_nblocks > 0 && full_nblocks <= MAX_CACHE_PAGES {
+                        self.add_rel(rel, rel, Some(full_nblocks as u64)).await?;
                     }
+                    // 空表或 > MAX_CACHE_PAGES 页的中/大表：不打包，PG 启动后走 neon_read
                 }
             }
         }
