@@ -475,10 +475,27 @@ where
                         self.add_rel(rel, rel, Some(2)).await?;
                         continue;
                     }
-                    // 打包 neon schema 表（relnode >= 16384）：打前 2 页（Some(2)）
-                    // last_applied_spec 的 hash 可能在首页或第二页，需要 2 页确保覆盖
-                    // 避免全量打包触发 wal-redo btree dedup bug + layer evict 问题
-                    self.add_rel(rel, rel, Some(2)).await?;
+                    // relnode >= 16384 的表（含 neon.last_applied_spec 等 neon schema 表）：
+                    // 先查表大小，小表走 Some(2) 保留 hash cache 优化，
+                    // 大表（>= 1GB / RELSEG_SIZE blocks）走 None 全量打包，避免段截断。
+                    //
+                    // 根因：之前对 relnode >= 16384 的表一律用 Some(2) 只打前 2 页，
+                    // 对 < 1GB 的小表无影响，但对 >= 1GB（131072 blocks）的大表会导致段截断：
+                    //   .0 段只有 2 blocks，PG mdextend 扩展到一半（~130924 blocks）时
+                    //   checkpoint 介入尝试写 .1 段，md.c 段链检查 .0 不满 131072 blocks 直接报错。
+                    // 修复：大表走 None 全量打包，.0 段直接满段 131072 blocks，PG 启动后
+                    // 不需要 mdextend 扩展段，checkpoint 不会段链检查失败。
+                    let full_nblocks = self
+                        .timeline
+                        .get_rel_size(rel, Version::at(self.lsn), self.ctx)
+                        .await?;
+                    if full_nblocks > RELSEG_SIZE {
+                        // 大表全量打包，避免段截断
+                        self.add_rel(rel, rel, None).await?;
+                    } else {
+                        // 小表打前 2 页（Some(2)），保留 hash cache 优化
+                        self.add_rel(rel, rel, Some(2)).await?;
+                    }
                 }
             }
         }
