@@ -21,7 +21,10 @@ use fail::fail_point;
 use pageserver_api::key::{Key, rel_block_to_key};
 use pageserver_api::reltag::{RelTag, SlruKind};
 use pageserver_api::shard::ShardCount;
-use postgres_ffi::pg_constants::{FIRST_NORMAL_OBJECT_ID, PG_HBA, PGDATA_SPECIAL_FILES};
+use postgres_ffi::pg_constants::{
+    FIRST_NORMAL_OBJECT_ID, INDEX_RELID_INDEX_ID, NAMESPACE_RELATION_ID, PG_HBA,
+    PGDATA_SPECIAL_FILES,
+};
 use postgres_ffi::{
     BLCKSZ, PG_TLI, PgMajorVersion, RELSEG_SIZE, WAL_SEGMENT_SIZE, XLogFileName,
     dispatch_pgversion, pg_constants,
@@ -461,24 +464,74 @@ where
                 } else if rel.forknum == MAIN_FORKNUM
                     && !rels.contains(&rel.with_forknum(INIT_FORKNUM))
                     && (rel.relnode >= FIRST_NORMAL_OBJECT_ID
-                        || rel.relnode == 2615  // pg_namespace: psql InitPostgres 找 namespace
-                        || rel.relnode == 2679)  // pg_index_indexrelid_index: PG 内部 backend InitPostgres 拉页
-                    && rel.relnode < 65536
+                        || rel.relnode == NAMESPACE_RELATION_ID // pg_namespace: psql InitPostgres 找 namespace
+                        || rel.relnode == INDEX_RELID_INDEX_ID) // pg_index_indexrelid_index: PG 内部 backend InitPostgres 拉页
                 {
-                    if rel.relnode == 2615 {
+                    if rel.relnode == NAMESPACE_RELATION_ID {
                         // pg_namespace 只需首页(blkno=0), psql InitPostgres 找 namespace
                         self.add_rel(rel, rel, Some(1)).await?;
                         continue;
                     }
-                    if rel.relnode == 2679 {
+                    if rel.relnode == INDEX_RELID_INDEX_ID {
                         // 打包 blkno=0+1，避免 PG 后端 InitPostgres 首次连 PS 拉页（省 ~30ms）
                         self.add_rel(rel, rel, Some(2)).await?;
                         continue;
                     }
-                    // 打包 neon schema 表（relnode >= 16384）：打前 2 页（Some(2)）
-                    // last_applied_spec 的 hash 可能在首页或第二页，需要 2 页确保覆盖
-                    // 避免全量打包触发 wal-redo btree dedup bug + layer evict 问题
-                    self.add_rel(rel, rel, Some(2)).await?;
+                    // 按 get_rel_size 精准判断表大小，仅缓存真正的小表。
+                    //
+                    // 背景：原实现对 relnode >= 16384 的表一律用 Some(2) 只打前 2 页，
+                    // 对 < 1GB 的小表无影响，但对 >= 1GB 的大表会导致段截断：
+                    //   .0 段只有 2 blocks，PG mdextend 扩展到一半时 checkpoint 介入，
+                    //   md.c 段链检查 .0 不满 131072 blocks 直接报错（见贵阳一线故障）。
+                    //
+                    // 修复策略：
+                    //   - 小表（≤ MAX_CACHE_PAGES 页）：全量打包，hash 100% 命中，不跨段不会段截断。
+                    //   - 大表/中表（> MAX_CACHE_PAGES 页）：不打包，走 neon_read 惰性拉取。
+                    //     neon smgr 永久表不依赖本地文件（read/write/extend/nblocks 全走 PS），
+                    //     不会段截断，不会阻塞业务，不影响 SK 写入 PS。
+                    //
+                    // 降级保护：
+                    //   - get_rel_size 失败：continue 跳过，走 neon_read（hash cache 降级 +45ms）。
+                    //   - get_rel_size 返回过期小值：Some(过期值) 打包，不跨段不会段截断。
+                    //   - get_rel_size 返回过期大值：不打包，走 neon_read。
+                    //   所有降级路径都不阻塞业务。
+                    //
+                    // 阈值 MAX_CACHE_PAGES=2：
+                    //   neon.last_applied_spec（spec_hash TEXT PK，ON CONFLICT 去重）通常 1~2 页。
+                    //   选 2 而非更大的原因：严格控制打包范围，避免业务库大量小字典表膨胀 basebackup。
+                    //   若 last_applied_spec 累积超过 2 页，hash cache 降级走 PG check（+45ms），不阻塞。
+                    //
+                    // relnode 上限（原 < 65536）已去掉：relfilenode 全局递增，业务繁忙库可涨到
+                    // 几万~十几万，neon.last_applied_spec 的 relnode 可能 >= 65536。去掉后所有
+                    // relnode >= 16384 的表都走 get_rel_size 判断，有 PS 侧 rel_size_latest_cache，
+                    // 开销 <1ms/表。
+                    const MAX_CACHE_PAGES: u32 = 2;
+
+                    let full_nblocks = match self
+                        .timeline
+                        .get_rel_size(rel, Version::at(self.lsn), self.ctx)
+                        .await
+                    {
+                        Ok(n) => n,
+                        Err(e) => {
+                            warn!(
+                                "get_rel_size failed for rel {}, skipping cache: {}",
+                                rel.relnode, e
+                            );
+                            continue;
+                        }
+                    };
+
+                    if full_nblocks > 0 && full_nblocks <= MAX_CACHE_PAGES {
+                        // 用 None 全量打包，而非 Some(full_nblocks)。
+                        // 理由：庞大系统表多并发高，rel_size_latest_cache 过期窗口可能被放大。
+                        //   Some(过期小值) → 打 2 页 → 大表段截断（16844 故障同款）。
+                        //   None → add_rel 内层重新 get_rel_size 取最新值全量打包 → 永不段截断。
+                        // 代价：外层过期返回小值时 None 会打整个大表（极少发生，basebackup 慢一次）。
+                        // 小表（<=2 页）正常情况两者行为完全一致。
+                        self.add_rel(rel, rel, None).await?;
+                    }
+                    // 空表或 > MAX_CACHE_PAGES 页的中/大表：不打包，PG 启动后走 neon_read
                 }
             }
         }
