@@ -21,7 +21,10 @@ use fail::fail_point;
 use pageserver_api::key::{Key, rel_block_to_key};
 use pageserver_api::reltag::{RelTag, SlruKind};
 use pageserver_api::shard::ShardCount;
-use postgres_ffi::pg_constants::{FIRST_NORMAL_OBJECT_ID, PG_HBA, PGDATA_SPECIAL_FILES};
+use postgres_ffi::pg_constants::{
+    FIRST_NORMAL_OBJECT_ID, INDEX_RELID_INDEX_ID, NAMESPACE_RELATION_ID, PG_HBA,
+    PGDATA_SPECIAL_FILES,
+};
 use postgres_ffi::{
     BLCKSZ, PG_TLI, PgMajorVersion, RELSEG_SIZE, WAL_SEGMENT_SIZE, XLogFileName,
     dispatch_pgversion, pg_constants,
@@ -461,15 +464,15 @@ where
                 } else if rel.forknum == MAIN_FORKNUM
                     && !rels.contains(&rel.with_forknum(INIT_FORKNUM))
                     && (rel.relnode >= FIRST_NORMAL_OBJECT_ID
-                        || rel.relnode == 2615  // pg_namespace: psql InitPostgres 找 namespace
-                        || rel.relnode == 2679)  // pg_index_indexrelid_index: PG 内部 backend InitPostgres 拉页
+                        || rel.relnode == NAMESPACE_RELATION_ID // pg_namespace: psql InitPostgres 找 namespace
+                        || rel.relnode == INDEX_RELID_INDEX_ID) // pg_index_indexrelid_index: PG 内部 backend InitPostgres 拉页
                 {
-                    if rel.relnode == 2615 {
+                    if rel.relnode == NAMESPACE_RELATION_ID {
                         // pg_namespace 只需首页(blkno=0), psql InitPostgres 找 namespace
                         self.add_rel(rel, rel, Some(1)).await?;
                         continue;
                     }
-                    if rel.relnode == 2679 {
+                    if rel.relnode == INDEX_RELID_INDEX_ID {
                         // 打包 blkno=0+1，避免 PG 后端 InitPostgres 首次连 PS 拉页（省 ~30ms）
                         self.add_rel(rel, rel, Some(2)).await?;
                         continue;
@@ -520,7 +523,13 @@ where
                     };
 
                     if full_nblocks > 0 && full_nblocks <= MAX_CACHE_PAGES {
-                        self.add_rel(rel, rel, Some(full_nblocks as u64)).await?;
+                        // 用 None 全量打包，而非 Some(full_nblocks)。
+                        // 理由：庞大系统表多并发高，rel_size_latest_cache 过期窗口可能被放大。
+                        //   Some(过期小值) → 打 2 页 → 大表段截断（16844 故障同款）。
+                        //   None → add_rel 内层重新 get_rel_size 取最新值全量打包 → 永不段截断。
+                        // 代价：外层过期返回小值时 None 会打整个大表（极少发生，basebackup 慢一次）。
+                        // 小表（<=2 页）正常情况两者行为完全一致。
+                        self.add_rel(rel, rel, None).await?;
                     }
                     // 空表或 > MAX_CACHE_PAGES 页的中/大表：不打包，PG 启动后走 neon_read
                 }

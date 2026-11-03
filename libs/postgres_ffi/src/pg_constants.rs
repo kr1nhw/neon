@@ -49,6 +49,16 @@ pub const CLOG_TRUNCATE: u8 = 0x10;
 // this threshold; user tables/relations start at or above it.
 pub const FIRST_NORMAL_OBJECT_ID: u32 = 16384;
 
+// From catalog/pg_namespace.h: NamespaceRelationId — pg_namespace catalog table.
+// psql InitPostgres looks up the namespace by reading this table's first page,
+// so basebackup packs it to avoid the first round-trip to pageserver.
+pub const NAMESPACE_RELATION_ID: u32 = 2615;
+
+// From catalog/pg_index.h: IndexRelidIndexId — pg_index_indexrelid_index.
+// PG internal backend InitPostgres pulls this index, so basebackup packs its
+// first two pages to save ~30ms on cold start.
+pub const INDEX_RELID_INDEX_ID: u32 = 2679;
+
 //
 // Constants from visibilitymap.h, visibilitymapdefs.h and visibilitymap.c
 //
