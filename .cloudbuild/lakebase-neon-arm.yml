@@ -170,21 +170,6 @@ steps:
               submodule_with_remote: false
               path: ./code/pg_graphql
           - codehub:
-              url: https://codehub-dg-g.huawei.com/opensourcecenter/kelvich/pg_tiktoken.git
-              revision: 9118dd4549b7d8c0bbc98e04322499f7bf2fa6f7
-              submodule: true
-              submodule_with_remote: false
-              path: ./code/pg_tiktoken
-          # openai/tiktoken: tiktoken-rs's git submodule, pre-populated so builds
-          # don't try to clone from GitHub (unreachable in CI).
-          # tag: 0.13.0 (company open source mirror of github.com/openai/tiktoken)
-          - codehub:
-              url: https://codehub-dg-g.huawei.com/opensourcecenter/openai/tiktoken.git
-              tag: 0.13.0
-              submodule: false
-              submodule_with_remote: false
-              path: ./code/openai-tiktoken
-          - codehub:
               url: https://codehub-dg-g.huawei.com/opensourcecenter/pksunkara/pgx_ulid.git
               tag: v0.2.0
               submodule: true
@@ -384,7 +369,7 @@ steps:
                                 /3rd/fxdiv/FXdiv-63058eff77e11aa15bf531df5dd34395ec3017c8.zip|/3rd/psimd/psimd-072586a71b55b7f8c584153d223e95687148a900.zip|\
                                 /3rd/pthreadpool/pthreadpool-4fe0e1e183925bf8cfa6aae24237e724a96479b8.zip|/3rd/cpuinfo/cpuinfo-959002f82d7962a473d8bf301845f2af720e0aa4.zip|\
                                 /3rd/xnnpack/XNNPACK-0da379fc4808f9601faef392352018c741c0f297.zip|/3rd/protobuf/protoc-21.12-linux-x86_64.zip|/3rd/protobuf/protoc-21.12-linux-aarch_64.zip|\
-                                /3rd/neon/tiktoken-rs-main.tar.gz|/3rd/neon/duckdb-v1.2.0.tar.gz|/3rd/neon/pgvectorscale-huawei-cbu-aidatalake-26.8.1.tar.gz"
+                                /3rd/neon/pgvectorscale-huawei-cbu-aidatalake-26.8.1.tar.gz"
     - when:
         condition: IMAGE_TYPE == 'build_tool'
         steps:
