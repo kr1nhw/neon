@@ -239,6 +239,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::auth::backend::ComputeUserInfo;
 
     #[test]
     fn parse_bare_minimum() -> anyhow::Result<()> {
@@ -279,7 +280,9 @@ mod tests {
             ComputeUserInfoMaybeEndpoint::parse(&ctx, &options, sni, common_names.as_ref())?;
         assert_eq!(user_info.user, "john_doe");
         assert_eq!(user_info.endpoint_id.as_deref(), Some("foo"));
-        assert_eq!(user_info.options.get_cache_key("foo"), "foo");
+        // Tenant disambiguation: the derived cache key carries the startup user.
+        let info = ComputeUserInfo::try_from(user_info).expect("endpoint must be set");
+        assert_eq!(info.endpoint_cache_key(), "foo#john_doe");
 
         Ok(())
     }
@@ -448,9 +451,10 @@ mod tests {
         let user_info =
             ComputeUserInfoMaybeEndpoint::parse(&ctx, &options, sni, common_names.as_ref())?;
         assert_eq!(user_info.endpoint_id.as_deref(), Some("project"));
+        let info = ComputeUserInfo::try_from(user_info).expect("endpoint must be set");
         assert_eq!(
-            user_info.options.get_cache_key("project"),
-            "project endpoint_type:read_write lsn:0/2"
+            info.endpoint_cache_key(),
+            "project#john_doe endpoint_type:read_write lsn:0/2"
         );
 
         Ok(())

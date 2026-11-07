@@ -24,11 +24,27 @@ use crate::types::{EndpointId, RoleName};
 /// On the cplane side updates are done per project (or per branch), so it's easier to invalidate the whole project cache.
 pub struct ProjectInfoCache {
     role_controls: Cache<(EndpointIdInt, RoleNameInt), ControlPlaneResult<RoleAccessControl>>,
-    ep_controls: Cache<EndpointIdInt, ControlPlaneResult<EndpointAccessControl>>,
+    /// Endpoint-level auth controls (`allowed_ips`, access blocker flags, rate limits).
+    ///
+    /// Keyed by `(endpoint, role)`: a LakeBase database name is only unique **per
+    /// tenant**, so two tenants can use the same endpointish string with different
+    /// startup users. Sharing one entry per endpoint would serve tenant A's allow
+    /// list / access flags to tenant B for up to `ttl` (wrongly accepting or
+    /// rejecting connections).
+    ep_controls: Cache<(EndpointIdInt, RoleNameInt), ControlPlaneResult<EndpointAccessControl>>,
 
     project2ep: ClashMap<ProjectIdInt, HashSet<EndpointIdInt>>,
     // FIXME(stefan): we need a way to GC the account2ep map.
     account2ep: ClashMap<AccountIdInt, HashSet<EndpointIdInt>>,
+    /// `endpoint -> roles currently present in `ep_controls``, used to invalidate
+    /// every role of an endpoint (console notifications only carry the endpoint).
+    ///
+    /// moka's `invalidate_entries_if` runs asynchronously (a `get` may still observe
+    /// the old value until the invalidation task completes), which is not acceptable
+    /// for auth-policy invalidation, so we keep this index and invalidate each
+    /// `(endpoint, role)` key explicitly (single-key invalidation is immediate).
+    /// Stale roles are pruned in `gc_worker`.
+    endpoint2roles: ClashMap<EndpointIdInt, HashSet<RoleNameInt>>,
 
     config: ProjectInfoCacheOptions,
 }
@@ -36,7 +52,17 @@ pub struct ProjectInfoCache {
 impl ProjectInfoCache {
     pub fn invalidate_endpoint_access(&self, endpoint_id: EndpointIdInt) {
         info!("invalidating endpoint access for `{endpoint_id}`");
-        self.ep_controls.invalidate(&endpoint_id);
+        // `ep_controls` is keyed by (endpoint, role): every role of this endpoint
+        // has to be dropped, otherwise another tenant's policy would survive the
+        // invalidation for up to `ttl`.
+        let roles = self
+            .endpoint2roles
+            .remove(&endpoint_id)
+            .map(|kv| kv.1)
+            .unwrap_or_default();
+        for role_name in roles {
+            self.ep_controls.invalidate(&(endpoint_id, role_name));
+        }
     }
 
     pub fn invalidate_endpoint_access_for_project(&self, project_id: ProjectIdInt) {
@@ -47,7 +73,7 @@ impl ProjectInfoCache {
             .map(|kv| kv.value().clone())
             .unwrap_or_default();
         for endpoint_id in endpoints {
-            self.ep_controls.invalidate(&endpoint_id);
+            self.invalidate_endpoint_access(endpoint_id);
         }
     }
 
@@ -59,7 +85,7 @@ impl ProjectInfoCache {
             .map(|kv| kv.value().clone())
             .unwrap_or_default();
         for endpoint_id in endpoints {
-            self.ep_controls.invalidate(&endpoint_id);
+            self.invalidate_endpoint_access(endpoint_id);
         }
     }
 
@@ -89,10 +115,13 @@ impl ProjectInfoCache {
             CacheKind::ProjectInfoRoles,
             (config.size * config.max_roles) as i64,
         );
-        Metrics::get()
-            .cache
-            .capacity
-            .set(CacheKind::ProjectInfoEndpoints, config.size as i64);
+        // `ep_controls` is keyed by (endpoint, role), same cardinality as the role
+        // cache: one endpoint can be used by up to `max_roles` startup users
+        // (different tenants may share the same endpointish).
+        Metrics::get().cache.capacity.set(
+            CacheKind::ProjectInfoEndpoints,
+            (config.size * config.max_roles) as i64,
+        );
 
         // we cache errors for 30 seconds, unless retry_at is set.
         let expiry = CplaneExpiry::default();
@@ -111,12 +140,13 @@ impl ProjectInfoCache {
                 .eviction_listener(|_k, _v, cause| {
                     eviction_listener(CacheKind::ProjectInfoEndpoints, cause);
                 })
-                .max_capacity(config.size)
+                .max_capacity(config.size * config.max_roles)
                 .time_to_live(config.ttl)
                 .expire_after(expiry)
                 .build(),
             project2ep: ClashMap::new(),
             account2ep: ClashMap::new(),
+            endpoint2roles: ClashMap::new(),
             config,
         }
     }
@@ -138,12 +168,14 @@ impl ProjectInfoCache {
     pub(crate) fn get_endpoint_access(
         &self,
         endpoint_id: &EndpointId,
+        role_name: &RoleName,
     ) -> Option<ControlPlaneResult<EndpointAccessControl>> {
         let endpoint_id = EndpointIdInt::get(endpoint_id)?;
+        let role_name = RoleNameInt::get(role_name)?;
 
         count_cache_outcome(
             CacheKind::ProjectInfoEndpoints,
-            self.ep_controls.get(&endpoint_id),
+            self.ep_controls.get(&(endpoint_id, role_name)),
         )
     }
 
@@ -165,13 +197,16 @@ impl ProjectInfoCache {
 
         debug!(
             key = &*endpoint_id,
+            role = &*role_name,
             "created a cache entry for endpoint access"
         );
 
         count_cache_insert(CacheKind::ProjectInfoEndpoints);
         count_cache_insert(CacheKind::ProjectInfoRoles);
 
-        self.ep_controls.insert(endpoint_id, Ok(controls));
+        self.remember_endpoint_role(endpoint_id, role_name);
+        self.ep_controls
+            .insert((endpoint_id, role_name), Ok(controls));
         self.role_controls
             .insert((endpoint_id, role_name), Ok(role_controls));
     }
@@ -184,6 +219,7 @@ impl ProjectInfoCache {
     ) {
         debug!(
             key = &*endpoint_id,
+            role = &*role_name,
             "created a cache entry for an endpoint access error"
         );
 
@@ -191,10 +227,11 @@ impl ProjectInfoCache {
         // If a given role name does not exist, it still returns a successful response,
         // just with an empty secret.
         if msg.get_reason() != Reason::RoleProtected {
-            // We can cache all the other errors in ep_controls because they don't
-            // depend on what role name we pass to control plane.
+            // Any other error also applies to the endpoint-level policy, but the entry
+            // is still scoped by role: endpointish is only unique per tenant.
+            self.remember_endpoint_role(endpoint_id, role_name);
             self.ep_controls
-                .entry(endpoint_id)
+                .entry((endpoint_id, role_name))
                 .and_compute_with(|entry| match entry {
                     // leave the entry alone if it's already Ok
                     Some(entry) if entry.value().is_ok() => moka::ops::compute::Op::Nop,
@@ -209,6 +246,17 @@ impl ProjectInfoCache {
         count_cache_insert(CacheKind::ProjectInfoRoles);
         self.role_controls
             .insert((endpoint_id, role_name), Err(msg));
+    }
+
+    /// Record that `endpoint_id` has an `ep_controls` entry for `role_name`, so that
+    /// `invalidate_endpoint_access` can drop every role of that endpoint.
+    fn remember_endpoint_role(&self, endpoint_id: EndpointIdInt, role_name: RoleNameInt) {
+        if let Some(mut roles) = self.endpoint2roles.get_mut(&endpoint_id) {
+            roles.insert(role_name);
+        } else {
+            self.endpoint2roles
+                .insert(endpoint_id, HashSet::from([role_name]));
+        }
     }
 
     fn insert_project2endpoint(&self, project_id: ProjectIdInt, endpoint_id: EndpointIdInt) {
@@ -240,6 +288,14 @@ impl ProjectInfoCache {
             interval.tick().await;
             self.ep_controls.run_pending_tasks();
             self.role_controls.run_pending_tasks();
+
+            // Drop roles whose `ep_controls` entry has expired/evicted, otherwise the
+            // invalidation index would grow for long-lived endpoints with role churn.
+            self.endpoint2roles.retain(|endpoint_id, roles| {
+                roles
+                    .retain(|role_name| self.ep_controls.contains_key(&(*endpoint_id, *role_name)));
+                !roles.is_empty()
+            });
         }
     }
 }
@@ -387,7 +443,7 @@ mod tests {
 
         let get_role_secret =
             |endpoint_id, role_name| cache.get_role_secret(endpoint_id, role_name).unwrap();
-        let get_endpoint_access = |endpoint_id| cache.get_endpoint_access(endpoint_id).unwrap();
+        // `ep_controls` is keyed by (endpoint, role): callers pass both.
 
         // stores role-specific errors only for get_role_secret
         cache.insert_endpoint_access_err((&endpoint_id).into(), (&user1).into(), role_msg.clone());
@@ -395,7 +451,8 @@ mod tests {
             get_role_secret(&endpoint_id, &user1).unwrap_err().error,
             role_msg.error
         );
-        assert!(cache.get_endpoint_access(&endpoint_id).is_none());
+        // RoleProtected errors stay role-specific: no endpoint-level entry is created.
+        assert!(cache.get_endpoint_access(&endpoint_id, &user1).is_none());
 
         // stores non-role specific errors for both get_role_secret and get_endpoint_access
         cache.insert_endpoint_access_err(
@@ -408,12 +465,14 @@ mod tests {
             generic_msg.error
         );
         assert_eq!(
-            get_endpoint_access(&endpoint_id).unwrap_err().error,
+            cache.get_endpoint_access(&endpoint_id, &user1).unwrap().unwrap_err().error,
             generic_msg.error
         );
 
-        // error isn't returned for other roles in the same endpoint
+        // error isn't returned for other roles in the same endpoint, neither for the
+        // role secret nor for the endpoint-level controls (per-role key).
         assert!(cache.get_role_secret(&endpoint_id, &user2).is_none());
+        assert!(cache.get_endpoint_access(&endpoint_id, &user2).is_none());
 
         // success for a role does not overwrite errors for other roles
         cache.insert_endpoint_access(
@@ -433,8 +492,9 @@ mod tests {
         );
         assert!(get_role_secret(&endpoint_id, &user1).is_err());
         assert!(get_role_secret(&endpoint_id, &user2).is_ok());
-        // ...but does clear the access control error
-        assert!(get_endpoint_access(&endpoint_id).is_ok());
+        // ...but does clear the access control error for that role only
+        assert!(cache.get_endpoint_access(&endpoint_id, &user2).unwrap().is_ok());
+        assert!(cache.get_endpoint_access(&endpoint_id, &user1).unwrap().is_err());
 
         // storing an error does not overwrite successful access control response
         cache.insert_endpoint_access_err(
@@ -443,6 +503,141 @@ mod tests {
             generic_msg.clone(),
         );
         assert!(get_role_secret(&endpoint_id, &user2).is_err());
-        assert!(get_endpoint_access(&endpoint_id).is_ok());
+        assert!(cache.get_endpoint_access(&endpoint_id, &user2).unwrap().is_ok());
+    }
+
+    fn cache_options() -> ProjectInfoCacheOptions {
+        ProjectInfoCacheOptions {
+            size: 10,
+            max_roles: 10,
+            ttl: Duration::from_secs(60),
+            gc_interval: Duration::from_secs(600),
+        }
+    }
+
+    fn access_control_with_ips(ips: &[&str]) -> EndpointAccessControl {
+        EndpointAccessControl {
+            allowed_ips: Arc::new(ips.iter().map(|ip| ip.parse().unwrap()).collect()),
+            allowed_vpce: Arc::new(vec![]),
+            flags: AccessBlockerFlags::default(),
+            rate_limits: EndpointRateLimitConfig::default(),
+        }
+    }
+
+    fn role_secret(seed: u8) -> RoleAccessControl {
+        RoleAccessControl {
+            secret: Some(AuthSecret::Scram(ServerSecret::mock([seed; 32]))),
+        }
+    }
+
+    /// Cross-tenant same-named database: the same endpointish used by two tenants
+    /// (different startup users) must not share `EndpointAccessControl`.
+    #[tokio::test]
+    async fn endpoint_access_control_is_scoped_by_role() {
+        let cache = ProjectInfoCache::new(cache_options());
+        let endpoint_id: EndpointId = "db1".into();
+        let user1: RoleName = "tenant_a_user".into();
+        let user2: RoleName = "tenant_b_user".into();
+        let project_id = Some(ProjectIdInt::from(&"project".into()));
+
+        cache.insert_endpoint_access(
+            None,
+            project_id,
+            (&endpoint_id).into(),
+            (&user1).into(),
+            access_control_with_ips(&["10.0.0.1"]),
+            role_secret(1),
+        );
+        cache.insert_endpoint_access(
+            None,
+            project_id,
+            (&endpoint_id).into(),
+            (&user2).into(),
+            access_control_with_ips(&["10.0.0.2"]),
+            role_secret(2),
+        );
+
+        let a = cache
+            .get_endpoint_access(&endpoint_id, &user1)
+            .unwrap()
+            .unwrap();
+        let b = cache
+            .get_endpoint_access(&endpoint_id, &user2)
+            .unwrap()
+            .unwrap();
+        let expected_a: Vec<crate::auth::IpPattern> = vec!["10.0.0.1".parse().unwrap()];
+        let expected_b: Vec<crate::auth::IpPattern> = vec!["10.0.0.2".parse().unwrap()];
+        assert_eq!(*a.allowed_ips, expected_a);
+        assert_eq!(*b.allowed_ips, expected_b);
+
+        // A third tenant using the same endpointish gets neither entry.
+        let user3: RoleName = "tenant_c_user".into();
+        assert!(cache.get_endpoint_access(&endpoint_id, &user3).is_none());
+    }
+
+    /// Console notifications only carry the endpoint id, so invalidating an endpoint
+    /// must drop every role of it (otherwise a tenant policy would survive the event).
+    #[tokio::test]
+    async fn invalidate_endpoint_access_clears_every_role() {
+        let cache = ProjectInfoCache::new(cache_options());
+        let endpoint_id: EndpointId = "db1".into();
+        let user1: RoleName = "tenant_a_user".into();
+        let user2: RoleName = "tenant_b_user".into();
+
+        for (user, ips, seed) in [
+            (&user1, &["10.0.0.1"][..], 1u8),
+            (&user2, &["10.0.0.2"][..], 2u8),
+        ] {
+            cache.insert_endpoint_access(
+                None,
+                None,
+                (&endpoint_id).into(),
+                user.into(),
+                access_control_with_ips(ips),
+                role_secret(seed),
+            );
+        }
+        assert!(cache.get_endpoint_access(&endpoint_id, &user1).is_some());
+        assert!(cache.get_endpoint_access(&endpoint_id, &user2).is_some());
+
+        cache.invalidate_endpoint_access((&endpoint_id).into());
+
+        assert!(cache.get_endpoint_access(&endpoint_id, &user1).is_none());
+        assert!(cache.get_endpoint_access(&endpoint_id, &user2).is_none());
+        // Role secrets are invalidated by their own (project, role) notification.
+        assert!(cache.get_role_secret(&endpoint_id, &user1).is_some());
+        assert!(cache.get_role_secret(&endpoint_id, &user2).is_some());
+        // The invalidation index is drained as well.
+        let endpoint_int = EndpointIdInt::from(&endpoint_id);
+        assert!(cache.endpoint2roles.get(&endpoint_int).is_none());
+    }
+
+    /// Unchanged pre-existing behaviour: role-secret invalidation stays precise.
+    #[tokio::test]
+    async fn invalidate_role_secret_for_project_only_drops_that_role() {
+        let cache = ProjectInfoCache::new(cache_options());
+        let endpoint_id: EndpointId = "db1".into();
+        let user1: RoleName = "tenant_a_user".into();
+        let user2: RoleName = "tenant_b_user".into();
+        let project_id = ProjectIdInt::from(&"project".into());
+
+        for (user, seed) in [(&user1, 1u8), (&user2, 2u8)] {
+            cache.insert_endpoint_access(
+                None,
+                Some(project_id),
+                (&endpoint_id).into(),
+                user.into(),
+                access_control_with_ips(&["10.0.0.1"]),
+                role_secret(seed),
+            );
+        }
+
+        cache.invalidate_role_secret_for_project(project_id, (&user2).into());
+
+        assert!(cache.get_role_secret(&endpoint_id, &user2).is_none());
+        assert!(cache.get_role_secret(&endpoint_id, &user1).is_some());
+        // Endpoint-level entries are only dropped by endpoint-level invalidation.
+        assert!(cache.get_endpoint_access(&endpoint_id, &user1).is_some());
+        assert!(cache.get_endpoint_access(&endpoint_id, &user2).is_some());
     }
 }

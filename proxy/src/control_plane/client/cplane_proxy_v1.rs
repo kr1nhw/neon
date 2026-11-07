@@ -294,11 +294,11 @@ impl NeonControlPlaneClient {
                 .get_path("wake_compute")
                 .header("X-Request-ID", &request_id)
                 .header("Authorization", format!("Bearer {}", &self.jwt))
-                .query(&[("session_id", ctx.session_id())])
-                .query(&[
-                    ("application_name", application_name.as_str()),
-                    ("endpointish", user_info.endpoint.as_str()),
-                ]);
+                .query(&wake_compute_query_pairs(
+                    &request_id,
+                    application_name.as_str(),
+                    user_info,
+                ));
 
             let options = user_info.options.to_deep_object();
             if !options.is_empty() {
@@ -398,6 +398,31 @@ impl NeonControlPlaneClient {
     }
 }
 
+/// Query parameters for the control-plane `wake_compute` endpoint.
+///
+/// `db_user` is the value of the PostgreSQL **startup packet** `user` parameter
+/// (i.e. the database user name the client asked to log in as) - it is NOT an
+/// authorization role of the proxy control plane. It is required for cross-tenant
+/// disambiguation: LakeBase database names are only unique per tenant, so
+/// `endpointish` alone is ambiguous. The control plane resolves the actual database
+/// with (`endpointish`, `db_user`) and answers 409 when the name is still ambiguous
+/// (that policy lives in the control plane; the proxy only forwards the identity).
+///
+/// reqwest percent-encodes the values, so callers pass raw strings here.
+fn wake_compute_query_pairs<'a>(
+    session_id: &'a str,
+    application_name: &'a str,
+    user_info: &'a ComputeUserInfo,
+) -> Vec<(&'a str, &'a str)> {
+    vec![
+        ("session_id", session_id),
+        ("application_name", application_name),
+        ("endpointish", user_info.endpoint.as_str()),
+        // Startup-packet `user` (database user), not an auth role. See fn docs.
+        ("db_user", user_info.user.as_str()),
+    ]
+}
+
 impl super::ControlPlaneApi for NeonControlPlaneClient {
     #[tracing::instrument(skip_all)]
     async fn get_role_access_control(
@@ -437,7 +462,9 @@ impl super::ControlPlaneApi for NeonControlPlaneClient {
     ) -> Result<EndpointAccessControl, GetAuthInfoError> {
         let key = endpoint.normalize();
 
-        if let Some(control) = self.caches.project_info.get_endpoint_access(&key) {
+        // `ep_controls` is keyed by (endpoint, role): the same endpointish may be
+        // used by different tenants, so the cache lookup must be role-scoped too.
+        if let Some(control) = self.caches.project_info.get_endpoint_access(&key, role) {
             return match control {
                 Err(msg) => {
                     info!(
@@ -599,6 +626,7 @@ fn parse_host_port(input: &str) -> Option<(&str, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy::NeonOptions;
 
     #[test]
     fn lakebase_keys_refresh_request_url_and_method() {
@@ -662,6 +690,34 @@ mod tests {
         assert_eq!(body["tenant_id"], "tenant_1");
         assert_eq!(body["trigger"], "proxy");
         assert_eq!(body["reason"], "direct connection");
+    }
+
+    #[test]
+    fn wake_compute_query_carries_db_user_for_tenant_disambiguation() {
+        let user_info = ComputeUserInfo {
+            endpoint: "db1".into(),
+            user: "tenant_a_user".into(),
+            options: NeonOptions::default(),
+        };
+        let pairs = wake_compute_query_pairs("session-1", "console-app", &user_info);
+        assert!(pairs.contains(&("session_id", "session-1")));
+        assert!(pairs.contains(&("application_name", "console-app")));
+        assert!(pairs.contains(&("endpointish", "db1")));
+        // The new, security-relevant parameter (startup-packet `user`).
+        assert!(pairs.contains(&("db_user", "tenant_a_user")));
+        // No legacy `role` key: it would be confused with an auth role.
+        assert!(!pairs.iter().any(|(k, _)| *k == "role"));
+        assert_eq!(pairs.len(), 4);
+
+        // Same endpointish from another tenant: same ambiguous name, other role.
+        let other = ComputeUserInfo {
+            endpoint: "db1".into(),
+            user: "tenant_b_user".into(),
+            options: NeonOptions::default(),
+        };
+        let other_pairs = wake_compute_query_pairs("session-2", "console-app", &other);
+        assert!(other_pairs.contains(&("endpointish", "db1")));
+        assert!(other_pairs.contains(&("db_user", "tenant_b_user")));
     }
 
     #[test]
