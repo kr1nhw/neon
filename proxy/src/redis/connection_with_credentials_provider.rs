@@ -243,6 +243,10 @@ impl ConnectionWithCredentialsProvider {
         !self.cluster
     }
 
+    pub(crate) fn is_cluster(&self) -> bool {
+        self.cluster
+    }
+
     // PubSub does not support credentials refresh.
     // Requires manual reconnection every 12h.
     pub(crate) async fn get_async_pubsub(&self) -> anyhow::Result<redis::aio::PubSub> {

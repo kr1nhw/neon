@@ -54,6 +54,10 @@ impl RedisKVClient {
         self.client.credentials_refreshed()
     }
 
+    pub(crate) fn is_cluster(&self) -> bool {
+        self.client.is_cluster()
+    }
+
     pub(crate) async fn query<T: FromRedisValue>(
         &mut self,
         q: &impl Queryable,

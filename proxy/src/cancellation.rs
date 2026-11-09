@@ -107,6 +107,24 @@ impl Pipeline {
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
 
+        // Redis Cluster cannot execute a single pipeline that spans multiple
+        // hash slots (`route_for_pipeline` rejects it). Execute one command at a
+        // time and let the cluster client route each key to its slot.
+        if client.is_cluster() {
+            let mut values = Vec::with_capacity(responses);
+            for cmd in self.inner.cmd_iter() {
+                match client.query(cmd).await {
+                    Ok(value) => values.push(value),
+                    Err(err) => return Err(PipelineError::RedisKVClient(Arc::new(err))),
+                }
+            }
+            debug!(
+                batch_size,
+                responses, "successfully completed cancellation jobs (cluster)"
+            );
+            return Ok(values);
+        }
+
         match client.query(&self.inner).await {
             // for each reply, we expect that many values.
             Ok(Value::Array(values)) if values.len() == responses => {
