@@ -29,6 +29,10 @@ pub const CSMS_PROJECT_ID_ENV: &str = "LAKEBASE_CSMS_PROJECT_ID";
 /// the `csms.` subdomain does not exist in all environments (203 intranet
 /// only resolves `kms.`; both KMS and CSMS APIs are served under it).
 pub const CSMS_ENDPOINT_ENV: &str = "LAKEBASE_CSMS_ENDPOINT";
+/// Optional key inside a key/value (JSON) CSMS secret. When set, the secret
+/// value is parsed as a JSON object and this key is used as the password.
+/// Needed for CSMS "key/value" secrets such as `{"lakebase-redis-pwd":"..."}`.
+pub const CSMS_SECRET_KEY_ENV: &str = "LAKEBASE_CSMS_SECRET_KEY";
 
 /// How long a cached password is considered fresh before re-fetching from CSMS.
 /// RDS passwords rotate on the order of hours to days; 5 minutes balances CSMS
@@ -117,6 +121,39 @@ pub struct ExtractedCredentials {
 ///     as the password with `username = None` (the caller's URL template
 ///     keeps its literal username in that case).
 fn extract_credentials(secret_value: &str) -> anyhow::Result<ExtractedCredentials> {
+    extract_credentials_with_key(secret_value, None)
+}
+
+/// Extract credentials from a CSMS secret value, optionally selecting a key
+/// inside a key/value (JSON) secret.
+///
+/// * `key = Some(k)`: the value is a JSON object; `k` must exist and be a string.
+///   This is the shape produced by CSMS key/value secrets, e.g.
+///   `{"lakebase-redis-pwd":"..."}`.
+/// * `key = None`: legacy behavior (rotation-style `username`/`password` JSON,
+///   or a bare password string).
+fn extract_credentials_with_key(
+    secret_value: &str,
+    key: Option<&str>,
+) -> anyhow::Result<ExtractedCredentials> {
+    if let Some(key) = key {
+        let parsed: serde_json::Value = serde_json::from_str(secret_value)
+            .with_context(|| format!("CSMS secret is not a JSON object (expected key '{key}')"))?;
+        let selected = parsed
+            .get(key)
+            .ok_or_else(|| anyhow!("CSMS secret does not contain key '{key}'"))?;
+        let password = selected
+            .as_str()
+            .ok_or_else(|| anyhow!("CSMS secret key '{key}' is not a string"))?;
+        if password.is_empty() {
+            return Err(anyhow!("CSMS secret key '{key}' is empty"));
+        }
+        return Ok(ExtractedCredentials {
+            username: None,
+            password: password.to_string(),
+        });
+    }
+
     // Try to parse as JSON first (rotation / RDS-instance credentials).
     if let Ok(parsed) = serde_json::from_str::<RotationCredentialJson>(secret_value) {
         if let Some(password) = parsed.password {
@@ -526,7 +563,11 @@ pub async fn fetch_credentials_cached() -> anyhow::Result<ExtractedCredentials> 
 
     let creds = fetch_pod_identity_credentials(&client).await?;
     let secret_text = fetch_csms_secret(&client, &creds, &secret_name).await?;
-    let extracted = extract_credentials(&secret_text)?;
+    let secret_key = std::env::var(CSMS_SECRET_KEY_ENV).ok();
+    let extracted = match secret_key.as_deref() {
+        Some(key) => extract_credentials_with_key(&secret_text, Some(key))?,
+        None => extract_credentials(&secret_text)?,
+    };
 
     // Second check + write under the lock.
     let mut guard = cache.lock().await;
@@ -657,6 +698,16 @@ mod tests {
     }
 
     /// `extract_credentials` handles both plain-password and JSON formats.
+    #[test]
+    fn extract_credentials_handles_keyed_json() {
+        let value = r#"{"lakebase-redis-pwd":"s3cret-test-value","other":"x"}"#;
+        let parsed = extract_credentials_with_key(value, Some("lakebase-redis-pwd")).unwrap();
+        assert_eq!(parsed.password, "s3cret-test-value");
+        assert!(parsed.username.is_none());
+        assert!(extract_credentials_with_key(value, Some("missing")).is_err());
+        assert!(extract_credentials_with_key("not-json", Some("k")).is_err());
+    }
+
     #[test]
     fn extract_credentials_handles_formats() {
         let plain = extract_credentials("s3cret-test-value").unwrap();
