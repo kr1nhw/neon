@@ -88,13 +88,16 @@ pub struct ConnectionWithCredentialsProvider {
 
 impl Clone for ConnectionWithCredentialsProvider {
     fn clone(&self) -> Self {
+        // Static credentials are usable immediately; dynamic (IRSA) credentials
+        // become usable only after the first successful token fetch/connect.
+        let refreshed = matches!(&self.credentials, Credentials::Static(_));
         Self {
             credentials: self.credentials.clone(),
             cluster: self.cluster,
             con: None,
             refresh_token_task: None,
             mutex: tokio::sync::Mutex::new(()),
-            credentials_refreshed: Arc::new(AtomicBool::new(false)),
+            credentials_refreshed: Arc::new(AtomicBool::new(refreshed)),
         }
     }
 }
@@ -184,6 +187,7 @@ impl ConnectionWithCredentialsProvider {
                 Ok(()) => info!("Connection successfully established (Redis Cluster)"),
                 Err(e) => warn!("Redis Cluster connection is broken. Error during PING: {e:?}"),
             }
+            self.credentials_refreshed.store(true, Ordering::Relaxed);
             self.con = Some(RedisConnection::Cluster(con));
             return Ok(());
         }
