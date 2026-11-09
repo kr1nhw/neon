@@ -340,16 +340,6 @@ impl NeonOptions {
     /// `ENDPOINT_TYPE` allows configuring an ephemeral compute to be read_only or read_write.
     const ENDPOINT_TYPE: &'static str = "endpoint_type";
 
-    /// `READ_ONLY` 是客户端可见的只读路由意图标记，形如 `options='read_only=true'`。
-    ///
-    /// 与 `neon_*` 选项不同，它不带 `neon_` 前缀（面向用户不暴露实现细节），
-    /// 因此需要在解析时显式识别为 proxy 专有选项：既要在转发 PostgreSQL 前剥离，
-    /// 又要以 `options[read_only]=true` 透传给控制面。
-    ///
-    /// 注意：`read_only` 不是 PostgreSQL 的 GUC（`pg_settings` 中不存在该名称），
-    /// 若不剥离会直接导致 PG 报 `invalid command-line argument`。
-    pub const READ_ONLY: &'static str = "read_only";
-
     pub(crate) fn parse_params(params: &StartupMessageParams) -> Self {
         params
             .options_raw()
@@ -372,8 +362,6 @@ impl NeonOptions {
         self.0.iter().any(|(k, _)| match &**k {
             // This is not a cplane option, we know it does not create ephemeral computes.
             Self::PARAMS_COMPAT => false,
-            // 只读路由意图不创建 ephemeral compute：它只是让控制面在既有副本中选址。
-            Self::READ_ONLY => false,
             Self::LSN => true,
             Self::TIMESTAMP => true,
             Self::ENDPOINT_TYPE => true,
@@ -385,7 +373,7 @@ impl NeonOptions {
 
     fn parse_from_iter<'a>(options: impl Iterator<Item = &'a str>) -> Self {
         let mut options = options
-            .filter_map(proxy_option)
+            .filter_map(neon_option)
             .map(|(k, v)| (k.into(), v.into()))
             .collect_vec();
         options.sort();
@@ -418,30 +406,4 @@ pub(crate) fn neon_option(bytes: &str) -> Option<(&str, &str)> {
     let cap = re.captures(bytes)?;
     let (_, [k, v]) = cap.extract();
     Some((k, v))
-}
-
-/// 识别客户端可见的 `read_only=<bool>` 选项，返回 `("read_only", "<value>")`。
-///
-/// 与 `neon_*` 选项的差异：
-/// - 使用 `=` 分隔（PostgreSQL startup `options` 的常规写法），不是 `:`
-/// - 不带 `neon_` 前缀，因为它是面向用户的公开参数
-///
-/// 只接受 `true` / `false`（大小写不敏感）。其他取值返回 `None`，
-/// 由调用方决定是拒绝还是当作普通参数透传——当前选择在鉴权阶段显式拒绝，
-/// 避免非法值被静默忽略后按"非只读"路由到主库。
-pub(crate) fn read_only_option(bytes: &str) -> Option<(&'static str, &str)> {
-    let value = bytes
-        .strip_prefix("read_only=")
-        .map(str::trim)?;
-    Some((NeonOptions::READ_ONLY, value))
-}
-
-/// 所有 proxy 专有选项的统一识别入口（`neon_*` 与裸 `read_only`）。
-///
-/// 用于两处：
-/// 1. `NeonOptions::parse_from_iter` —— 提取后透传控制面
-/// 2. `filtered_options` —— 转发 PostgreSQL 前剥离，避免 PG 报
-///    `invalid command-line argument`
-pub(crate) fn proxy_option(bytes: &str) -> Option<(&str, &str)> {
-    neon_option(bytes).or_else(|| read_only_option(bytes))
 }
