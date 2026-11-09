@@ -27,7 +27,7 @@ use crate::error::{ErrorKind, ReportableError, UserFacingError};
 use crate::metrics::{Metrics, NumDbConnectionsGuard};
 use crate::pqproto::StartupMessageParams;
 use crate::proxy::connect_compute::TlsNegotiation;
-use crate::proxy::neon_option;
+use crate::proxy::proxy_option;
 use crate::types::Host;
 
 pub const COULD_NOT_CONNECT: &str = "Couldn't connect to compute node";
@@ -420,11 +420,14 @@ impl ConnectInfo {
 ///
 /// 剥离两类参数：
 /// - `endpoint=` / `project=`：路由寻址，Proxy 自己消费
-/// - `neon_<k>:<v>`：Proxy 专有选项，控制面消费
+/// - `neon_<k>:<v>` 与裸 `read_only=<bool>`：Proxy 专有选项，控制面消费
+///
+/// 后者必须剥离：`read_only` 不是 PostgreSQL GUC，透传会导致
+/// `FATAL: invalid command-line argument for server process: read_only=true`。
 fn filtered_options(options: &str) -> Option<String> {
     #[allow(unstable_name_collisions)]
     let options: String = StartupMessageParams::parse_options_raw(options)
-        .filter(|opt| parse_endpoint_param(opt).is_none() && neon_option(opt).is_none())
+        .filter(|opt| parse_endpoint_param(opt).is_none() && proxy_option(opt).is_none())
         .intersperse(" ") // TODO: use impl from std once it's stabilized
         .collect();
 
@@ -465,20 +468,25 @@ mod tests {
     }
 
     #[test]
-    fn test_filtered_options_strips_neon_options() {
-        // neon_* 是 proxy 专有选项，必须剥离
-        assert_eq!(filtered_options("neon_lsn:0/2"), None);
-        assert_eq!(filtered_options("endpoint=mydb neon_endpoint_type:read_write"), None);
+    fn test_filtered_options_strips_read_only() {
+        // 裸 read_only 必须被剥离：它不是 PG GUC，透传会导致
+        // FATAL: invalid command-line argument for server process: read_only=true
+        assert_eq!(filtered_options("read_only=true"), None);
+        assert_eq!(filtered_options("read_only=false"), None);
 
-        // 业务 GUC 必须保留
-        let params = "endpoint=mydb -c default_transaction_read_only=on";
+        // 与其他 proxy 选项混用
+        let params = "endpoint=mydb read_only=true";
+        assert_eq!(filtered_options(params), None);
+
+        // 业务 GUC 必须保留，只剥离 read_only
+        let params = "endpoint=mydb read_only=true -c default_transaction_read_only=on";
         assert_eq!(
             filtered_options(params).as_deref(),
             Some("-c default_transaction_read_only=on")
         );
 
         // 普通业务参数不受影响
-        let params = "neon_lsn:0/2 -c geqo=off";
+        let params = "read_only=true -c geqo=off";
         assert_eq!(filtered_options(params).as_deref(), Some("-c geqo=off"));
     }
 

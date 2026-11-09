@@ -9,6 +9,7 @@ use thiserror::Error;
 use tracing::{debug, warn};
 
 use crate::auth::password_hack::parse_endpoint_param;
+use crate::proxy::read_only_option;
 use crate::context::RequestContext;
 use crate::error::{ReportableError, UserFacingError};
 use crate::metrics::{Metrics, SniGroup, SniKind};
@@ -34,6 +35,12 @@ pub(crate) enum ComputeUserInfoParseError {
 
     #[error("Project name ('{0}') must contain only alphanumeric characters and hyphen.")]
     MalformedProjectName(EndpointId),
+
+    #[error("Option 'read_only' must be 'true' or 'false', got '{0}'.")]
+    MalformedReadOnly(String),
+
+    #[error("Option 'read_only' is specified more than once.")]
+    DuplicateReadOnly,
 }
 
 impl UserFacingError for ComputeUserInfoParseError {}
@@ -147,6 +154,7 @@ impl ComputeUserInfoMaybeEndpoint {
             .inc(SniGroup { protocol, kind });
 
         let options = NeonOptions::parse_params(params);
+        validate_read_only(params, &options)?;
 
         Ok(Self {
             user,
@@ -156,6 +164,43 @@ impl ComputeUserInfoMaybeEndpoint {
     }
 }
 
+/// 校验客户端传入的 `read_only` 选项。
+///
+/// 规则（与产品约定一致）：
+/// - 取值只接受 `true` / `false`（大小写不敏感），其他值报错，不静默当作 false；
+/// - 不允许重复指定，避免"后者覆盖前者"造成语义歧义。
+///
+/// 未传 `read_only` 视为普通读写连接，不报错。
+fn validate_read_only(
+    params: &StartupMessageParams,
+    options: &NeonOptions,
+) -> Result<(), ComputeUserInfoParseError> {
+    let raw_values: Vec<&str> = params
+        .options_raw()
+        .map(|iter| {
+            iter.filter_map(read_only_option)
+                .map(|(_, value)| value)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if raw_values.is_empty() {
+        return Ok(());
+    }
+    if raw_values.len() > 1 {
+        return Err(ComputeUserInfoParseError::DuplicateReadOnly);
+    }
+    let value = raw_values[0];
+    if !value.eq_ignore_ascii_case("true") && !value.eq_ignore_ascii_case("false") {
+        return Err(ComputeUserInfoParseError::MalformedReadOnly(
+            value.to_owned(),
+        ));
+    }
+
+    // 双保险：解析结果里应当恰好有 read_only 一项
+    debug_assert!(options.get(NeonOptions::READ_ONLY).is_some());
+    Ok(())
+}
 
 pub(crate) fn check_peer_addr_is_in_list(peer_addr: &IpAddr, ip_list: &[IpPattern]) -> bool {
     ip_list.is_empty() || ip_list.iter().any(|pattern| check_ip(peer_addr, pattern))
@@ -405,6 +450,66 @@ mod tests {
         }
     }
 
+    #[test]
+    fn parse_read_only_option() -> anyhow::Result<()> {
+        let options = StartupMessageParams::new([
+            ("user", "john_doe"),
+            ("options", "endpoint=mydb read_only=true"),
+        ]);
+        let ctx = RequestContext::test();
+        let info = ComputeUserInfoMaybeEndpoint::parse(&ctx, &options, None, None)?;
+
+        assert_eq!(info.endpoint_id.as_deref(), Some("mydb"));
+        assert_eq!(info.options.get(NeonOptions::READ_ONLY).as_deref(), Some("true"));
+        Ok(())
+    }
+
+    #[test]
+    fn parse_read_only_option_accepts_case_insensitive() -> anyhow::Result<()> {
+        for value in ["true", "TRUE", "True", "false", "FALSE"] {
+            let opts = format!("endpoint=mydb read_only={value}");
+            let options = StartupMessageParams::new([("user", "john_doe"), ("options", &opts)]);
+            let ctx = RequestContext::test();
+            ComputeUserInfoMaybeEndpoint::parse(&ctx, &options, None, None)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_read_only_option_rejects_invalid_value() {
+        let options = StartupMessageParams::new([
+            ("user", "john_doe"),
+            ("options", "endpoint=mydb read_only=yes"),
+        ]);
+        let ctx = RequestContext::test();
+        let err = ComputeUserInfoMaybeEndpoint::parse(&ctx, &options, None, None)
+            .expect_err("invalid value should be rejected");
+        assert!(matches!(err, MalformedReadOnly(v) if v == "yes"));
+    }
+
+    #[test]
+    fn parse_read_only_option_rejects_duplicates() {
+        let options = StartupMessageParams::new([
+            ("user", "john_doe"),
+            ("options", "endpoint=mydb read_only=true read_only=false"),
+        ]);
+        let ctx = RequestContext::test();
+        let err = ComputeUserInfoMaybeEndpoint::parse(&ctx, &options, None, None)
+            .expect_err("duplicate read_only should be rejected");
+        assert!(matches!(err, DuplicateReadOnly));
+    }
+
+    #[test]
+    fn parse_without_read_only_option_is_fine() -> anyhow::Result<()> {
+        let options = StartupMessageParams::new([
+            ("user", "john_doe"),
+            ("options", "endpoint=mydb"),
+        ]);
+        let ctx = RequestContext::test();
+        let info = ComputeUserInfoMaybeEndpoint::parse(&ctx, &options, None, None)?;
+        assert!(info.options.get(NeonOptions::READ_ONLY).is_none());
+        Ok(())
+    }
 
     #[test]
     fn parse_unknown_sni() {
