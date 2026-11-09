@@ -13,6 +13,9 @@ requests = "^2.32.4"
 # CVE-2026-45409: idna < 3.15 is vulnerable to ReDoS via valid_contexto backtracking.
 # Pinned explicitly to enforce the minimum secure version (transitive dep of requests).
 idna = ">=3.15"
+# CVE-2026-59890: setuptools < 83.0.0 FileList lacks Unicode normalization, allowing
+# NFD-formatted filenames to bypass NFC exclusion rules on macOS (APFS/HFS+).
+setuptools = ">=83.0.0"
 pytest-xdist = "^3.3.1"
 asyncpg = "^0.30.0"
 aiopg = "^1.4.0"
