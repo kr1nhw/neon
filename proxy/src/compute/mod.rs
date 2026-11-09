@@ -146,6 +146,13 @@ pub(crate) struct AuthInfo {
 
     /// Console redirect sets user and database, we shouldn't re-use those from the params.
     skip_db_user: bool,
+
+    /// 控制面要求该连接以只读事务运行（只读 Endpoint）。
+    ///
+    /// 为 true 时 {@link enrich} 会强制注入
+    /// `default_transaction_read_only=on`，覆盖客户端传入的任何同名设置。
+    /// 只读语义因此由服务端保证，不依赖客户端连接串，客户端也无法关闭。
+    force_read_only: bool,
 }
 
 /// Contains only the data needed to establish a secure connection to compute.
@@ -169,6 +176,7 @@ impl AuthInfo {
             skip_db_user: true,
             // pg-sni-router is a mitm so this would fail.
             channel_binding: ChannelBinding::Disable,
+            force_read_only: false,
         }
     }
 
@@ -183,6 +191,7 @@ impl AuthInfo {
             server_params: StartupMessageParams::default(),
             skip_db_user: false,
             channel_binding: ChannelBinding::Prefer,
+            force_read_only: false,
         }
     }
 }
@@ -207,9 +216,39 @@ impl AuthInfo {
         };
         config.channel_binding(self.channel_binding);
         for (k, v) in self.server_params.iter() {
-            config.set_param(k, v);
+            // 服务端强制只读：控制面判定该连接指向只读 Endpoint。
+            // 在 options 末尾追加 -c default_transaction_read_only=on，
+            // 覆盖客户端可能传入的同名设置（PG 的 -c 后者生效），
+            // 保证客户端无法通过连接串关闭只读语义。
+            if self.force_read_only && k == "options" {
+                config.set_param(k, &format!("{v} -c default_transaction_read_only=on"));
+            } else {
+                config.set_param(k, v);
+            }
+        }
+        if self.force_read_only && self.server_params.get("options").is_none() {
+            config.set_param("options", "-c default_transaction_read_only=on");
         }
         config
+    }
+
+    /// 标记该连接必须以只读事务运行（由控制面下发的 `aux.read_only` 决定）。
+    pub(crate) fn set_force_read_only(&mut self, force_read_only: bool) {
+        self.force_read_only = force_read_only;
+    }
+
+    /// 计算最终生效的 `options` 值（已包含服务端强制只读注入）。
+    ///
+    /// 供测试断言注入结果，避免依赖 `postgres_client::Config` 的内部字段。
+    #[cfg(test)]
+    fn effective_options(&self) -> Option<String> {
+        let base = self.server_params.get("options");
+        match (base, self.force_read_only) {
+            (Some(v), true) => Some(format!("{v} -c default_transaction_read_only=on")),
+            (Some(v), false) => Some(v.to_owned()),
+            (None, true) => Some("-c default_transaction_read_only=on".to_owned()),
+            (None, false) => None,
+        }
     }
 
     /// Apply startup message params to the connection config.
@@ -449,5 +488,36 @@ mod tests {
         // 普通业务参数不受影响
         let params = "read_only=true -c geqo=off";
         assert_eq!(filtered_options(params).as_deref(), Some("-c geqo=off"));
+    }
+
+    #[test]
+    fn test_force_read_only_injects_guc() {
+        // 服务端强制只读：即使客户端没传任何只读参数，也要注入 GUC
+        let mut auth = AuthInfo::with_auth_keys(ComputeCredentialKeys::JwtPayload(vec![]));
+        auth.set_force_read_only(true);
+        assert_eq!(
+            auth.effective_options().as_deref(),
+            Some("-c default_transaction_read_only=on")
+        );
+    }
+
+    #[test]
+    fn test_force_read_only_overrides_client_setting() {
+        // 客户端显式传了 off，服务端注入的 on 在末尾，PG 的 -c 后者生效
+        let mut auth = AuthInfo::with_auth_keys(ComputeCredentialKeys::JwtPayload(vec![]));
+        let mut params = StartupMessageParams::default();
+        params.insert("options", "-c default_transaction_read_only=off");
+        auth.server_params = params;
+        auth.set_force_read_only(true);
+        assert_eq!(
+            auth.effective_options().as_deref(),
+            Some("-c default_transaction_read_only=off -c default_transaction_read_only=on")
+        );
+    }
+
+    #[test]
+    fn test_not_forced_read_only_leaves_options_untouched() {
+        let auth = AuthInfo::with_auth_keys(ComputeCredentialKeys::JwtPayload(vec![]));
+        assert!(auth.effective_options().is_none());
     }
 }

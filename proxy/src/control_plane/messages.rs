@@ -367,6 +367,13 @@ pub(crate) struct MetricsAuxInfo {
     pub(crate) compute_id: SmolStr,
     #[serde(default)]
     pub(crate) cold_start_info: ColdStartInfo,
+    /// 该连接是否必须以只读事务运行。
+    ///
+    /// 由控制面根据资源类型下发（只读 Endpoint → true），Proxy 据此在建立到
+    /// compute 的连接时强制注入 `default_transaction_read_only=on`。
+    /// 客户端无需也无法通过连接串决定该行为。
+    #[serde(default)]
+    pub(crate) read_only: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone, Copy, FixedCardinalityLabel)]

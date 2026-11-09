@@ -541,6 +541,7 @@ fn helper_create_uncached_node_info() -> NodeInfo {
             branch_id: (&BranchId::from("branch")).into(),
             compute_id: "compute".into(),
             cold_start_info: crate::control_plane::messages::ColdStartInfo::Warm,
+                    read_only: false,
         },
     }
 }

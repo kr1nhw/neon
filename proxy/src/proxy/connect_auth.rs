@@ -44,7 +44,7 @@ pub(crate) async fn connect_to_compute_and_auth(
     ctx: &RequestContext,
     config: &ProxyConfig,
     user_info: &Backend<'_, ComputeUserInfo>,
-    auth_info: AuthInfo,
+    mut auth_info: AuthInfo,
     tls: TlsNegotiation,
     mut pre_fetched_node_info: Option<CachedNodeInfo>,
 ) -> Result<ComputeConnection, AuthError> {
@@ -63,6 +63,10 @@ pub(crate) async fn connect_to_compute_and_auth(
         // 方案L：首次尝试使用预取的 node_info（与 SCRAM 认证并行获取），重试时不使用
         let pre_info = if attempt == 1 { pre_fetched_node_info.take() } else { None };
         let mut node = connect_to_compute(ctx, config, user_info, tls, pre_info).await?;
+
+        // 控制面通过 aux.read_only 声明该连接必须以只读事务运行（只读 Endpoint）。
+        // 在此处注入，保证只读语义由服务端强制，客户端连接串无法关闭。
+        auth_info.set_force_read_only(node.aux.read_only);
 
         let res = auth_info.authenticate(ctx, &mut node).await;
         match res {
