@@ -983,14 +983,25 @@ async fn configure_redis(
 ) -> anyhow::Result<Option<ConnectionWithCredentialsProvider>> {
     // TODO: untangle the config args
     let redis_client = match &*args.redis_auth_type {
-        "plain" => match &args.redis_plain {
-            None => {
-                bail!("plain auth requires redis_plain to be set");
-            }
-            Some(url) => {
-                Some(ConnectionWithCredentialsProvider::new_with_static_credentials(url.clone()))
-            }
-        },
+        "plain" => {
+            let url = match &args.redis_plain {
+                Some(url) => url.clone(),
+                None => {
+                    let template = std::env::var("LAKEBASE_REDIS_URL_TEMPLATE").map_err(|_| {
+                        anyhow::anyhow!(
+                            "plain auth requires --redis-plain or LAKEBASE_REDIS_URL_TEMPLATE \
+                             (CSMS-resolved Redis URL template)"
+                        )
+                    })?;
+                    let resolved = lakebase_csms::resolve_url(&template).await.map_err(|e| {
+                        anyhow::anyhow!("failed to resolve Redis URL from CSMS: {e:#}")
+                    })?;
+                    info!("resolved Redis URL from CSMS");
+                    resolved
+                }
+            };
+            Some(ConnectionWithCredentialsProvider::new_with_static_credentials(url))
+        }
         "irsa" => match (&args.redis_host, args.redis_port) {
             (Some(host), Some(port)) => Some(
                 ConnectionWithCredentialsProvider::new_with_credentials_provider(
@@ -1065,8 +1076,8 @@ mod tests {
         );
 
         // Auth endpoint without the suffix: used as-is.
-        let url = super::lakebase_keys_endpoint_url(None, "https://jobserver.example.com:32005")
-            .unwrap();
+        let url =
+            super::lakebase_keys_endpoint_url(None, "https://jobserver.example.com:32005").unwrap();
         assert_eq!(url.as_str(), "https://jobserver.example.com:32005/");
 
         // Auth endpoint with the suffix under a nested base path.

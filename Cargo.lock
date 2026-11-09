@@ -3714,6 +3714,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "lakebase_csms"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chrono",
+ "hex",
+ "hmac",
+ "once_cell",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "lasso"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5627,6 +5646,7 @@ dependencies = [
  "jose-jwa",
  "jose-jwk",
  "json",
+ "lakebase_csms",
  "lasso",
  "measured",
  "metrics",
@@ -7276,6 +7296,7 @@ dependencies = [
  "hyper 0.14.30",
  "itertools 0.10.5",
  "json-structural-diff",
+ "lakebase_csms",
  "lasso",
  "lru",
  "measured",
