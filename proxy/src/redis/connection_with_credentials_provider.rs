@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use redis::aio::{ConnectionLike, MultiplexedConnection};
+use redis::cluster_async::ClusterConnection;
 use redis::{ConnectionInfo, IntoConnectionInfo, RedisConnectionInfo, RedisError, RedisResult};
 use tokio::task::AbortHandle;
 use tracing::{error, info, warn};
@@ -37,10 +38,49 @@ pub enum ConnectionProviderError {
 
 /// A wrapper around `redis::MultiplexedConnection` that automatically refreshes the token.
 /// Provides PubSub connection without credentials refresh.
+/// Either a single-node Redis connection or a Redis Cluster connection.
+enum RedisConnection {
+    Single(MultiplexedConnection),
+    Cluster(ClusterConnection),
+}
+
+impl ConnectionLike for RedisConnection {
+    fn req_packed_command<'a>(
+        &'a mut self,
+        cmd: &'a redis::Cmd,
+    ) -> redis::RedisFuture<'a, redis::Value> {
+        match self {
+            RedisConnection::Single(con) => con.req_packed_command(cmd),
+            RedisConnection::Cluster(con) => con.req_packed_command(cmd),
+        }
+    }
+
+    fn req_packed_commands<'a>(
+        &'a mut self,
+        cmd: &'a redis::Pipeline,
+        offset: usize,
+        count: usize,
+    ) -> redis::RedisFuture<'a, Vec<redis::Value>> {
+        match self {
+            RedisConnection::Single(con) => con.req_packed_commands(cmd, offset, count),
+            RedisConnection::Cluster(con) => con.req_packed_commands(cmd, offset, count),
+        }
+    }
+
+    fn get_db(&self) -> i64 {
+        match self {
+            RedisConnection::Single(con) => con.get_db(),
+            RedisConnection::Cluster(con) => con.get_db(),
+        }
+    }
+}
+
 pub struct ConnectionWithCredentialsProvider {
     credentials: Credentials,
+    /// When true, connect with `redis::cluster_async::ClusterClient` (handles MOVED).
+    cluster: bool,
     // TODO: with more load on the connection, we should consider using a connection pool
-    con: Option<MultiplexedConnection>,
+    con: Option<RedisConnection>,
     refresh_token_task: Option<AbortHandle>,
     mutex: tokio::sync::Mutex<()>,
     credentials_refreshed: Arc<AtomicBool>,
@@ -50,6 +90,7 @@ impl Clone for ConnectionWithCredentialsProvider {
     fn clone(&self) -> Self {
         Self {
             credentials: self.credentials.clone(),
+            cluster: self.cluster,
             con: None,
             refresh_token_task: None,
             mutex: tokio::sync::Mutex::new(()),
@@ -74,6 +115,7 @@ impl ConnectionWithCredentialsProvider {
                     tls_params: None,
                 },
             ),
+            cluster: false,
             con: None,
             refresh_token_task: None,
             mutex: tokio::sync::Mutex::new(()),
@@ -81,13 +123,16 @@ impl ConnectionWithCredentialsProvider {
         }
     }
 
-    pub fn new_with_static_credentials<T: IntoConnectionInfo>(params: T) -> Self {
+    /// `cluster = true` uses a Redis Cluster client (MOVED-aware); use it for
+    /// cluster endpoints such as the LakeBase Redis deployment.
+    pub fn new_with_static_credentials<T: IntoConnectionInfo>(params: T, cluster: bool) -> Self {
         Self {
             credentials: Credentials::Static(
                 params
                     .into_connection_info()
                     .expect("static configured redis credentials should be a valid format"),
             ),
+            cluster,
             con: None,
             refresh_token_task: None,
             mutex: tokio::sync::Mutex::new(()),
@@ -95,7 +140,7 @@ impl ConnectionWithCredentialsProvider {
         }
     }
 
-    async fn ping(con: &mut MultiplexedConnection) -> Result<(), ConnectionProviderError> {
+    async fn ping<C: ConnectionLike>(con: &mut C) -> Result<(), ConnectionProviderError> {
         redis::cmd("PING")
             .query_async(con)
             .await
@@ -125,6 +170,24 @@ impl ConnectionWithCredentialsProvider {
         if let Some(f) = self.refresh_token_task.take() {
             f.abort();
         }
+        if self.cluster {
+            let info = self.get_connection_info().await?;
+            let mut builder = redis::cluster::ClusterClient::builder(vec![info.clone()]);
+            if let Some(username) = info.redis.username.clone() {
+                builder = builder.username(username);
+            }
+            if let Some(password) = info.redis.password.clone() {
+                builder = builder.password(password);
+            }
+            let mut con = builder.build()?.get_async_connection().await?;
+            match Self::ping(&mut con).await {
+                Ok(()) => info!("Connection successfully established (Redis Cluster)"),
+                Err(e) => warn!("Redis Cluster connection is broken. Error during PING: {e:?}"),
+            }
+            self.con = Some(RedisConnection::Cluster(con));
+            return Ok(());
+        }
+
         let mut con = self
             .get_client()
             .await?
@@ -142,14 +205,10 @@ impl ConnectionWithCredentialsProvider {
             self.refresh_token_task = Some(f.abort_handle());
         }
         match Self::ping(&mut con).await {
-            Ok(()) => {
-                info!("Connection succesfully established");
-            }
-            Err(e) => {
-                warn!("Connection is broken. Error during PING: {e:?}");
-            }
+            Ok(()) => info!("Connection succesfully established"),
+            Err(e) => warn!("Connection is broken. Error during PING: {e:?}"),
         }
-        self.con = Some(con);
+        self.con = Some(RedisConnection::Single(con));
         Ok(())
     }
 
@@ -178,9 +237,18 @@ impl ConnectionWithCredentialsProvider {
         Ok(client)
     }
 
+    /// Redis Cluster connections do not expose a single PubSub stream; the
+    /// notification task must be disabled for cluster deployments.
+    pub(crate) fn supports_pubsub(&self) -> bool {
+        !self.cluster
+    }
+
     // PubSub does not support credentials refresh.
     // Requires manual reconnection every 12h.
     pub(crate) async fn get_async_pubsub(&self) -> anyhow::Result<redis::aio::PubSub> {
+        if self.cluster {
+            anyhow::bail!("PubSub is not supported with Redis Cluster connections");
+        }
         Ok(self.get_client().await?.get_async_pubsub().await?)
     }
 
@@ -230,7 +298,10 @@ impl ConnectionWithCredentialsProvider {
             redis::ErrorKind::IoError,
             "Connection not established",
         )))?;
-        con.send_packed_command(cmd).await
+        match con {
+            RedisConnection::Single(con) => con.send_packed_command(cmd).await,
+            RedisConnection::Cluster(con) => con.req_packed_command(cmd).await,
+        }
     }
 
     /// Sends multiple already encoded (packed) command into the TCP socket
@@ -247,7 +318,10 @@ impl ConnectionWithCredentialsProvider {
             redis::ErrorKind::IoError,
             "Connection not established",
         )))?;
-        con.send_packed_commands(cmd, offset, count).await
+        match con {
+            RedisConnection::Single(con) => con.send_packed_commands(cmd, offset, count).await,
+            RedisConnection::Cluster(con) => con.req_packed_commands(cmd, offset, count).await,
+        }
     }
 }
 
@@ -269,6 +343,10 @@ impl ConnectionLike for ConnectionWithCredentialsProvider {
     }
 
     fn get_db(&self) -> i64 {
-        self.con.as_ref().map_or(0, |c| c.get_db())
+        match self.con.as_ref() {
+            Some(RedisConnection::Single(c)) => c.get_db(),
+            Some(RedisConnection::Cluster(c)) => c.get_db(),
+            None => 0,
+        }
     }
 }

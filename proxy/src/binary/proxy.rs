@@ -195,6 +195,10 @@ struct ProxyCliArgs {
     /// what from the available authentications type to use for redis. Supported are "irsa" and "plain".
     #[clap(long, default_value = "irsa")]
     redis_auth_type: String,
+    /// Use the Redis Cluster client (handles MOVED redirects). Required for
+    /// cluster-mode Redis such as the LakeBase Redis deployment.
+    #[clap(long, default_value_t = false)]
+    redis_cluster: bool,
     /// redis host for irsa authentication
     #[clap(long)]
     redis_host: Option<String>,
@@ -596,7 +600,13 @@ pub async fn run() -> anyhow::Result<()> {
         {
             // project info cache and invalidation of that cache.
             let cache = api.caches.project_info.clone();
-            maintenance_tasks.spawn(notifications::task_main(client, cache.clone()));
+            if client.supports_pubsub() {
+                maintenance_tasks.spawn(notifications::task_main(client, cache.clone()));
+            } else {
+                warn!(
+                    "Redis Cluster: PubSub notifications are disabled (MOVED-aware cancellation is still enabled)"
+                );
+            }
             maintenance_tasks.spawn(async move { cache.gc_worker().await });
         }
     }
@@ -1000,7 +1010,12 @@ async fn configure_redis(
                     resolved
                 }
             };
-            Some(ConnectionWithCredentialsProvider::new_with_static_credentials(url))
+            Some(
+                ConnectionWithCredentialsProvider::new_with_static_credentials(
+                    url,
+                    args.redis_cluster,
+                ),
+            )
         }
         "irsa" => match (&args.redis_host, args.redis_port) {
             (Some(host), Some(port)) => Some(
