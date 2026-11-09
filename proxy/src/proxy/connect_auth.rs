@@ -9,6 +9,7 @@ use crate::config::ProxyConfig;
 use crate::context::RequestContext;
 use crate::control_plane::client::ControlPlaneClient;
 use crate::error::{ReportableError, UserFacingError};
+use crate::proxy::NeonOptions;
 use crate::proxy::connect_compute::{TlsNegotiation, connect_to_compute};
 use crate::proxy::retry::ShouldRetryWakeCompute;
 
@@ -44,7 +45,7 @@ pub(crate) async fn connect_to_compute_and_auth(
     ctx: &RequestContext,
     config: &ProxyConfig,
     user_info: &Backend<'_, ComputeUserInfo>,
-    auth_info: AuthInfo,
+    mut auth_info: AuthInfo,
     tls: TlsNegotiation,
     mut pre_fetched_node_info: Option<CachedNodeInfo>,
 ) -> Result<ComputeConnection, AuthError> {
@@ -63,6 +64,16 @@ pub(crate) async fn connect_to_compute_and_auth(
         // 方案L：首次尝试使用预取的 node_info（与 SCRAM 认证并行获取），重试时不使用
         let pre_info = if attempt == 1 { pre_fetched_node_info.take() } else { None };
         let mut node = connect_to_compute(ctx, config, user_info, tls, pre_info).await?;
+
+        // 只读语义有两个来源，任一为真即强制只读：
+        // 1. 控制面 aux.read_only —— 连接指向只读 Endpoint（副本），客户端无法关闭；
+        // 2. 客户端 read_only=true —— 用户主动要求本次会话只读，适用于 primary node
+        //    （同一连接串既可用于读写，也可按需切只读）。
+        // 两者都是"或"关系：只读 Endpoint 上客户端传 false 也不能解除只读。
+        let client_read_only = matches!(user_info, Backend::ControlPlane(_, info)
+            if info.options.get(NeonOptions::READ_ONLY)
+                .is_some_and(|v| v.eq_ignore_ascii_case("true")));
+        auth_info.set_force_read_only(node.aux.read_only || client_read_only);
 
         let res = auth_info.authenticate(ctx, &mut node).await;
         match res {
