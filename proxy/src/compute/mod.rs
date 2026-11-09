@@ -516,6 +516,33 @@ mod tests {
     }
 
     #[test]
+    fn test_read_only_effective_when_either_source_is_true() {
+        // 两个来源的"或"语义：
+        //   aux.read_only（只读 Endpoint） || 客户端 read_only=true
+        // 只读 Endpoint 上客户端传 false 也不能解除；primary 上客户端传 true 即生效。
+        let cases = [
+            (false, false, false), // 主库 + 未请求 → 可读写
+            (false, true, true),   // 主库 + 客户端请求只读 → 只读
+            (true, false, true),   // 只读 Endpoint + 客户端传 false → 仍只读
+            (true, true, true),    // 只读 Endpoint + 客户端请求 → 只读
+        ];
+        for (server_side, client_side, expected) in cases {
+            let mut auth = AuthInfo::with_auth_keys(ComputeCredentialKeys::JwtPayload(vec![]));
+            auth.set_force_read_only(server_side || client_side);
+            let opts = auth.effective_options();
+            if expected {
+                assert_eq!(
+                    opts.as_deref(),
+                    Some("-c default_transaction_read_only=on"),
+                    "server={server_side} client={client_side} should inject"
+                );
+            } else {
+                assert!(opts.is_none(), "server={server_side} client={client_side} should not inject");
+            }
+        }
+    }
+
+    #[test]
     fn test_not_forced_read_only_leaves_options_untouched() {
         let auth = AuthInfo::with_auth_keys(ComputeCredentialKeys::JwtPayload(vec![]));
         assert!(auth.effective_options().is_none());
