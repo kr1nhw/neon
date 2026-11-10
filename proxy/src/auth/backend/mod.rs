@@ -162,8 +162,27 @@ pub(crate) struct ComputeUserInfo {
 }
 
 impl ComputeUserInfo {
+    /// Cache key for everything derived from this endpoint: node info
+    /// (`wake_compute`), wake locks, serverless connection pools and the REST
+    /// schema cache.
+    ///
+    /// The `endpoint` here is the user-supplied endpointish string from the
+    /// startup packet (in LakeBase: the database name). Database names are only
+    /// unique **per tenant**, so two tenants may connect to a same-named database
+    /// through different proxy instances/connections using the same string. The
+    /// startup-package db user (`db_user`, the PostgreSQL `user` parameter) is part
+    /// of the pool key on the control-plane side (`endpointish` + `db_user`),
+    /// therefore it MUST also be part of every proxy cache key - otherwise tenant
+    /// A's cached compute address / pooled connection would be reused for tenant B's
+    /// same-named database (cross-tenant leak). Note: `db_user` is the database user
+    /// from the startup packet, not a proxy authorization role.
+    ///
+    /// Format: `<endpointish>#<user><options...>`; `#` cannot appear in a valid
+    /// endpointish (restricted to alphanumerics and hyphens) nor in a role name, so
+    /// the separator is unambiguous.
     pub(crate) fn endpoint_cache_key(&self) -> EndpointCacheKey {
-        self.options.get_cache_key(&self.endpoint)
+        self.options
+            .get_cache_key(&format!("{}#{}", self.endpoint, self.user))
     }
 }
 
@@ -432,6 +451,7 @@ mod tests {
     use postgres_protocol::message::frontend;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
+    use super::ComputeUserInfo;
     use super::auth_quirks;
     use super::jwt::JwkCache;
     use crate::auth::{ComputeUserInfoMaybeEndpoint, IpPattern};
@@ -447,6 +467,33 @@ mod tests {
     use crate::scram::ServerSecret;
     use crate::scram::threadpool::ThreadPool;
     use crate::stream::{PqStream, Stream};
+
+    /// Tenant-name disambiguation: the endpoint cache key must differ whenever the
+    /// startup user differs, because database names are only unique per tenant.
+    #[test]
+    fn endpoint_cache_key_is_scoped_by_user() {
+        let make = |user: &str| ComputeUserInfo {
+            endpoint: "db1".into(),
+            user: user.into(),
+            options: NeonOptions::default(),
+        };
+
+        let a = make("tenant_a_user");
+        let b = make("tenant_b_user");
+        let a_again = make("tenant_a_user");
+
+        assert_ne!(
+            a.endpoint_cache_key(),
+            b.endpoint_cache_key(),
+            "same endpointish from different tenants must not share a cache key"
+        );
+        assert_eq!(
+            a.endpoint_cache_key(),
+            a_again.endpoint_cache_key(),
+            "same tenant/user must keep a stable cache key"
+        );
+        assert_eq!(a.endpoint_cache_key(), "db1#tenant_a_user");
+    }
 
     struct Auth {
         ips: Vec<IpPattern>,

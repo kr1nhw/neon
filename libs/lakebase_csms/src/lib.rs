@@ -5,7 +5,7 @@
 //! Flow: Pod Identity → temporary AK/SK → CSMS REST API → password (in memory
 //! only) → substitute into `LAKEBASE_DB_URL_TEMPLATE`.
 
-use anyhow::{anyhow, Context};
+use anyhow::{Context, anyhow};
 use hmac::{Hmac, Mac};
 use once_cell::sync::OnceCell;
 use reqwest::header::AUTHORIZATION;
@@ -29,6 +29,10 @@ pub const CSMS_PROJECT_ID_ENV: &str = "LAKEBASE_CSMS_PROJECT_ID";
 /// the `csms.` subdomain does not exist in all environments (203 intranet
 /// only resolves `kms.`; both KMS and CSMS APIs are served under it).
 pub const CSMS_ENDPOINT_ENV: &str = "LAKEBASE_CSMS_ENDPOINT";
+/// Optional key inside a key/value (JSON) CSMS secret. When set, the secret
+/// value is parsed as a JSON object and this key is used as the password.
+/// Needed for CSMS "key/value" secrets such as `{"lakebase-redis-pwd":"..."}`.
+pub const CSMS_SECRET_KEY_ENV: &str = "LAKEBASE_CSMS_SECRET_KEY";
 
 /// How long a cached password is considered fresh before re-fetching from CSMS.
 /// RDS passwords rotate on the order of hours to days; 5 minutes balances CSMS
@@ -101,7 +105,7 @@ struct RotationCredentialJson {
 }
 
 /// Credentials extracted from a CSMS secret value.
-struct ExtractedCredentials {
+pub struct ExtractedCredentials {
     username: Option<String>,
     password: String,
 }
@@ -117,6 +121,39 @@ struct ExtractedCredentials {
 ///     as the password with `username = None` (the caller's URL template
 ///     keeps its literal username in that case).
 fn extract_credentials(secret_value: &str) -> anyhow::Result<ExtractedCredentials> {
+    extract_credentials_with_key(secret_value, None)
+}
+
+/// Extract credentials from a CSMS secret value, optionally selecting a key
+/// inside a key/value (JSON) secret.
+///
+/// * `key = Some(k)`: the value is a JSON object; `k` must exist and be a string.
+///   This is the shape produced by CSMS key/value secrets, e.g.
+///   `{"lakebase-redis-pwd":"..."}`.
+/// * `key = None`: legacy behavior (rotation-style `username`/`password` JSON,
+///   or a bare password string).
+fn extract_credentials_with_key(
+    secret_value: &str,
+    key: Option<&str>,
+) -> anyhow::Result<ExtractedCredentials> {
+    if let Some(key) = key {
+        let parsed: serde_json::Value = serde_json::from_str(secret_value)
+            .with_context(|| format!("CSMS secret is not a JSON object (expected key '{key}')"))?;
+        let selected = parsed
+            .get(key)
+            .ok_or_else(|| anyhow!("CSMS secret does not contain key '{key}'"))?;
+        let password = selected
+            .as_str()
+            .ok_or_else(|| anyhow!("CSMS secret key '{key}' is not a string"))?;
+        if password.is_empty() {
+            return Err(anyhow!("CSMS secret key '{key}' is empty"));
+        }
+        return Ok(ExtractedCredentials {
+            username: None,
+            password: password.to_string(),
+        });
+    }
+
     // Try to parse as JSON first (rotation / RDS-instance credentials).
     if let Ok(parsed) = serde_json::from_str::<RotationCredentialJson>(secret_value) {
         if let Some(password) = parsed.password {
@@ -143,12 +180,12 @@ fn extract_credentials(secret_value: &str) -> anyhow::Result<ExtractedCredential
 async fn fetch_pod_identity_credentials(
     client: &reqwest::Client,
 ) -> anyhow::Result<TempCredentials> {
-    let endpoint = std::env::var("HC_CONTAINER_CREDENTIALS_FULL_URI").with_context(|| {
-        "HC_CONTAINER_CREDENTIALS_FULL_URI env var is required for Pod Identity"
-    })?;
-    let token_file = std::env::var("HC_CONTAINER_AUTHORIZATION_TOKEN_FILE").with_context(|| {
-        "HC_CONTAINER_AUTHORIZATION_TOKEN_FILE env var is required for Pod Identity"
-    })?;
+    let endpoint = std::env::var("HC_CONTAINER_CREDENTIALS_FULL_URI").with_context(
+        || "HC_CONTAINER_CREDENTIALS_FULL_URI env var is required for Pod Identity",
+    )?;
+    let token_file = std::env::var("HC_CONTAINER_AUTHORIZATION_TOKEN_FILE").with_context(
+        || "HC_CONTAINER_AUTHORIZATION_TOKEN_FILE env var is required for Pod Identity",
+    )?;
 
     let token = tokio::fs::read_to_string(&token_file)
         .await
@@ -276,7 +313,8 @@ fn csms_region() -> String {
 ///
 /// Priority: `LAKEBASE_CSMS_ENDPOINT` > default `https://kms.{region}.myhuaweicloud.com`.
 fn csms_endpoint(region: &str) -> String {
-    std::env::var(CSMS_ENDPOINT_ENV).unwrap_or_else(|_| format!("https://kms.{region}.myhuaweicloud.com"))
+    std::env::var(CSMS_ENDPOINT_ENV)
+        .unwrap_or_else(|_| format!("https://kms.{region}.myhuaweicloud.com"))
 }
 
 fn csms_project_id() -> anyhow::Result<String> {
@@ -368,7 +406,9 @@ async fn fetch_project_id_from_iam(
         Err(e) => format!("<failed to decode response body: {e}>"),
     };
     if !status.is_success() {
-        return Err(anyhow!("IAM projects API returned {status}: {body} (url={url})"));
+        return Err(anyhow!(
+            "IAM projects API returned {status}: {body} (url={url})"
+        ));
     }
 
     let parsed: IamProjectsResponse = serde_json::from_str(&body)
@@ -394,9 +434,7 @@ async fn fetch_csms_secret(
     // in all environments (the 203 intranet deployment only resolves `kms.`).
     // Default to the `kms.` gateway, overridable via LAKEBASE_CSMS_ENDPOINT.
     let endpoint = csms_endpoint(&region);
-    let url = format!(
-        "{endpoint}/v1/{project_id}/secrets/{secret_name}/versions/latest"
-    );
+    let url = format!("{endpoint}/v1/{project_id}/secrets/{secret_name}/versions/latest");
 
     let (authorization, x_sdk_date) = sign_request("GET", &url, creds, &region, "csms")?;
 
@@ -427,10 +465,11 @@ async fn fetch_csms_secret(
     } else if let Some(binary) = parsed.version.secret_binary {
         let decoded = base64_decode(&binary)
             .with_context(|| "failed to base64-decode secret_binary value")?;
-        String::from_utf8(decoded)
-            .with_context(|| "secret_binary value is not valid UTF-8")?
+        String::from_utf8(decoded).with_context(|| "secret_binary value is not valid UTF-8")?
     } else {
-        return Err(anyhow!("CSMS response has no secret_string or secret_binary"));
+        return Err(anyhow!(
+            "CSMS response has no secret_string or secret_binary"
+        ));
     };
 
     tracing::debug!(
@@ -470,8 +509,7 @@ fn credentials_cache() -> &'static Arc<Mutex<Option<CachedCredentials>>> {
 /// set, so existing deployments that pass `--database-url` directly are
 /// unaffected.
 pub fn csms_enabled() -> bool {
-    std::env::var(CSMS_SECRET_NAME_ENV).is_ok()
-        && std::env::var(DB_URL_TEMPLATE_ENV).is_ok()
+    std::env::var(CSMS_SECRET_NAME_ENV).is_ok() && std::env::var(DB_URL_TEMPLATE_ENV).is_ok()
 }
 
 /// Fetch the RDS credentials from CSMS, with a short cache to avoid hitting
@@ -525,7 +563,11 @@ pub async fn fetch_credentials_cached() -> anyhow::Result<ExtractedCredentials> 
 
     let creds = fetch_pod_identity_credentials(&client).await?;
     let secret_text = fetch_csms_secret(&client, &creds, &secret_name).await?;
-    let extracted = extract_credentials(&secret_text)?;
+    let secret_key = std::env::var(CSMS_SECRET_KEY_ENV).ok();
+    let extracted = match secret_key.as_deref() {
+        Some(key) => extract_credentials_with_key(&secret_text, Some(key))?,
+        None => extract_credentials(&secret_text)?,
+    };
 
     // Second check + write under the lock.
     let mut guard = cache.lock().await;
@@ -581,27 +623,31 @@ pub fn invalidate_cache() {
 /// for dual-account rotation) rotation without restarting the
 /// storage-controller.
 pub async fn resolve_database_url() -> anyhow::Result<String> {
-    let extracted = fetch_credentials_cached().await?;
-    // URL-encode the password so that special characters (@, :, /, etc.) in
-    // the RDS password do not break the connection string when substituted
-    // into the template.
-    let encoded_password =
-        url::form_urlencoded::byte_serialize(extracted.password.as_bytes()).collect::<String>();
     let template = std::env::var(DB_URL_TEMPLATE_ENV).with_context(|| {
         format!(
             "{DB_URL_TEMPLATE_ENV} env var is required for CSMS credentials \
              (expected a __PASSWORD__ placeholder, optional __USERNAME__)"
         )
     })?;
+    resolve_url(&template).await
+}
+
+/// Resolve an arbitrary URL template using the cached CSMS credentials.
+///
+/// The template must contain `__PASSWORD__`; `__USERNAME__` may be used only
+/// when the CSMS secret carries a username (rotation-style JSON). This is the
+/// generic variant used by non-database consumers (e.g. the proxy Redis URL)
+/// while [`resolve_database_url`] keeps the original SC contract.
+pub async fn resolve_url(template: &str) -> anyhow::Result<String> {
+    let extracted = fetch_credentials_cached().await?;
+    let encoded_password =
+        url::form_urlencoded::byte_serialize(extracted.password.as_bytes()).collect::<String>();
     if !template.contains("__PASSWORD__") {
         return Err(anyhow!(
-            "{DB_URL_TEMPLATE_ENV} must contain a __PASSWORD__ placeholder"
+            "URL template must contain a __PASSWORD__ placeholder"
         ));
     }
 
-    // Replace __USERNAME__ only when CSMS provided one (rotation credentials).
-    // For generic credentials (bare password), the template's literal username
-    // stays as written by the deployer.
     let url = if let Some(username) = &extracted.username {
         let encoded_username =
             url::form_urlencoded::byte_serialize(username.as_bytes()).collect::<String>();
@@ -609,16 +655,10 @@ pub async fn resolve_database_url() -> anyhow::Result<String> {
             .replace("__USERNAME__", &encoded_username)
             .replace("__PASSWORD__", &encoded_password)
     } else {
-        // No username from CSMS (generic/pure-password secret): the template
-        // must not carry a __USERNAME__ placeholder, since substituting an
-        // unknown username would either leak the literal placeholder into the
-        // connection string or silently misparse the URL. Require the
-        // deployer to write a concrete username in the template instead.
         if template.contains("__USERNAME__") {
             return Err(anyhow!(
-                "{DB_URL_TEMPLATE_ENV} contains a __USERNAME__ placeholder but the CSMS \
-                 secret is a bare password without a username; write the concrete \
-                 username in the template (e.g. postgresql://root:__PASSWORD__@host/db) \
+                "URL template contains a __USERNAME__ placeholder but the CSMS secret is a \
+                 bare password without a username; write the concrete username in the template \
                  or use rotation-style credentials (JSON with username+password)"
             ));
         }
@@ -650,10 +690,7 @@ mod tests {
         let url = "https://kms.cn-north-7.myhuaweicloud.com/v1/0123456789abcdef0123456789abcdef/secrets/lakebase-test-secret/versions/latest";
         let auth = sign_request_with_time("GET", url, &creds, "20260101T000000Z").unwrap();
 
-        let sig = auth
-            .split("Signature=")
-            .nth(1)
-            .expect("signature present");
+        let sig = auth.split("Signature=").nth(1).expect("signature present");
         assert_eq!(
             sig,
             "b2c6c688adb579099c7bcf36d33ba969fb22ba9865a8d07bfde2d1d0e008175f"
@@ -662,13 +699,23 @@ mod tests {
 
     /// `extract_credentials` handles both plain-password and JSON formats.
     #[test]
+    fn extract_credentials_handles_keyed_json() {
+        let value = r#"{"lakebase-redis-pwd":"s3cret-test-value","other":"x"}"#;
+        let parsed = extract_credentials_with_key(value, Some("lakebase-redis-pwd")).unwrap();
+        assert_eq!(parsed.password, "s3cret-test-value");
+        assert!(parsed.username.is_none());
+        assert!(extract_credentials_with_key(value, Some("missing")).is_err());
+        assert!(extract_credentials_with_key("not-json", Some("k")).is_err());
+    }
+
+    #[test]
     fn extract_credentials_handles_formats() {
         let plain = extract_credentials("s3cret-test-value").unwrap();
         assert_eq!(plain.password, "s3cret-test-value");
         assert!(plain.username.is_none());
 
-        let json = extract_credentials(r#"{"username":"root","password":"s3cret-test-value"}"#)
-            .unwrap();
+        let json =
+            extract_credentials(r#"{"username":"root","password":"s3cret-test-value"}"#).unwrap();
         assert_eq!(json.password, "s3cret-test-value");
         assert_eq!(json.username.as_deref(), Some("root"));
     }

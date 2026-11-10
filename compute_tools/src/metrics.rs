@@ -1,8 +1,8 @@
 use metrics::core::{AtomicF64, AtomicU64, Collector, GenericCounter, GenericGauge};
 use metrics::proto::MetricFamily;
 use metrics::{
-    IntCounter, IntCounterVec, IntGaugeVec, UIntGaugeVec, register_gauge, register_int_counter,
-    register_int_counter_vec, register_int_gauge_vec, register_uint_gauge_vec,
+    IntCounter, IntCounterVec, IntGauge, IntGaugeVec, UIntGaugeVec, register_gauge, register_int_counter,
+    register_int_counter_vec, register_int_gauge, register_int_gauge_vec, register_uint_gauge_vec,
 };
 use once_cell::sync::Lazy;
 
@@ -129,6 +129,24 @@ pub(crate) static LFC_OFFLOAD_ERRORS: Lazy<IntCounter> = Lazy::new(|| {
     .expect("failed to define a metric")
 });
 
+/// Whether the in-pod PgBouncer pooler process is currently running (1) or not (0).
+pub(crate) static PGBOUNCER_UP: Lazy<IntGauge> = Lazy::new(|| {
+    register_int_gauge!(
+        "compute_ctl_pgbouncer_up",
+        "Whether the in-pod PgBouncer pooler process is running",
+    )
+    .expect("failed to define a metric")
+});
+
+/// Total number of unexpected PgBouncer exits restarted by compute_ctl.
+pub(crate) static PGBOUNCER_RESTARTS: Lazy<IntCounter> = Lazy::new(|| {
+    register_int_counter!(
+        "compute_ctl_pgbouncer_restarts_total",
+        "Total number of PgBouncer restarts performed by compute_ctl",
+    )
+    .expect("failed to define a metric")
+});
+
 pub fn collect() -> Vec<MetricFamily> {
     let mut metrics = COMPUTE_CTL_UP.collect();
     metrics.extend(INSTALLED_EXTENSIONS.collect());
@@ -142,5 +160,7 @@ pub fn collect() -> Vec<MetricFamily> {
     metrics.extend(LFC_PREWARM_ERRORS.collect());
     metrics.extend(LFC_OFFLOADS.collect());
     metrics.extend(LFC_OFFLOAD_ERRORS.collect());
+    metrics.extend(PGBOUNCER_UP.collect());
+    metrics.extend(PGBOUNCER_RESTARTS.collect());
     metrics
 }

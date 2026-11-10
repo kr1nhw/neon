@@ -11,7 +11,7 @@ mod heartbeater;
 pub mod http;
 mod id_lock_map;
 mod key_material;
-pub mod lakebase_csms;
+pub use lakebase_csms;
 mod leadership;
 pub mod metrics;
 mod node;

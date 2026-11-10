@@ -26,6 +26,8 @@ use tokio_postgres;
 use tokio_postgres::NoTls;
 use tracing::{debug, error, info, instrument};
 
+use crate::pgbouncer::{AdminCreds, PGBOUNCER_INI_PATH, PGBOUNCER_SHARED_INI_PATH};
+
 const POSTGRES_WAIT_TIMEOUT: Duration = Duration::from_millis(60 * 1000); // milliseconds
 
 /// Escape a string for including it in a SQL literal.
@@ -469,30 +471,55 @@ fn update_pgbouncer_ini(
 /// Tune pgbouncer.
 /// 1. Apply new config using pgbouncer admin console
 /// 2. Add new values to pgbouncer.ini to preserve them after restart
+///
+/// IMPORTANT: the admin console only exists while the PgBouncer process is
+/// running. In K8s the process is owned by `compute_ctl` (see
+/// `crate::pgbouncer::reconcile`), which starts it and waits for port 6432 before
+/// calling this function. Tuning a not-yet-started pooler would just fail.
+///
+/// `admin` carries the credentials to log into the admin console
+/// (`PGBOUNCER_ADMIN_USER`/`PGBOUNCER_PASSWORD` if the deployment sets them,
+/// otherwise the compute superuser identity derived from the connection string).
 pub async fn tune_pgbouncer(
     mut pgbouncer_config: IndexMap<String, String>,
     tls_config: Option<TlsConfig>,
+    admin: Option<&AdminCreds>,
 ) -> Result<()> {
-    let pgbouncer_connstr = if std::env::var_os("AUTOSCALING").is_some() {
+    let (pgbouncer_connstr, admin_label) = if std::env::var_os("AUTOSCALING").is_some() {
         // for VMs use pgbouncer specific way to connect to
         // pgbouncer admin console without password
         // when pgbouncer is running under the same user.
-        "host=/tmp port=6432 dbname=pgbouncer user=pgbouncer".to_string()
+        (
+            "host=/tmp port=6432 dbname=pgbouncer user=pgbouncer".to_string(),
+            "pgbouncer via unix socket".to_string(),
+        )
     } else {
-        // for k8s use normal connection string with password
-        // to connect to pgbouncer admin console
-        let mut pgbouncer_connstr =
-            "host=localhost port=6432 dbname=pgbouncer user=postgres sslmode=disable".to_string();
-        if let Ok(pass) = std::env::var("PGBOUNCER_PASSWORD") {
-            pgbouncer_connstr.push_str(format!(" password={pass}").as_str());
-        }
-        pgbouncer_connstr
+        // for k8s use normal connection string with password to connect to the
+        // pgbouncer admin console (loopback only, TLS disabled on purpose).
+        let admin_fragment = match admin {
+            Some(admin) => admin.connstr_fragment(),
+            None => {
+                // Backwards-compatible path: upstream `PGBOUNCER_PASSWORD` convention.
+                let mut fragment = "user=postgres sslmode=disable".to_string();
+                if let Ok(pass) = std::env::var("PGBOUNCER_PASSWORD") {
+                    fragment.push_str(" password=");
+                    fragment.push_str(&crate::pgbouncer::quote_connstr_value(&pass));
+                }
+                fragment
+            }
+        };
+        let label = match admin {
+            Some(admin) => admin.masked(),
+            None => "postgres via PGBOUNCER_PASSWORD".to_string(),
+        };
+        (
+            format!("host=127.0.0.1 port=6432 dbname=pgbouncer {admin_fragment}"),
+            label,
+        )
     };
 
-    info!(
-        "Connecting to pgbouncer with connection string: {}",
-        pgbouncer_connstr
-    );
+    // Never log the password: only the resolved identity is emitted.
+    info!("Connecting to pgbouncer admin console as {admin_label}");
 
     // connect to pgbouncer, retrying several times
     // because pgbouncer may not be ready yet
@@ -537,16 +564,23 @@ pub async fn tune_pgbouncer(
 
     // save values to pgbouncer.ini
     // so that they are preserved after pgbouncer restart
-    let pgbouncer_ini_path = if std::env::var_os("AUTOSCALING").is_some() {
-        // in VMs we use /etc/pgbouncer.ini
-        "/etc/pgbouncer.ini".to_string()
-    } else {
-        // in pods we use /var/db/postgres/pgbouncer/pgbouncer.ini
-        // this is a shared volume between pgbouncer and postgres containers
-        // FIXME: fix permissions for this file
-        "/var/db/postgres/pgbouncer/pgbouncer.ini".to_string()
-    };
+    // In pods compute_ctl starts PgBouncer with /etc/pgbouncer.ini, so that is the
+    // file a restart must read. The shared-volume copy is kept in sync on a
+    // best-effort basis for the upstream sidecar layout.
+    let pgbouncer_ini_path = PGBOUNCER_INI_PATH.to_string();
     update_pgbouncer_ini(pgbouncer_config, &pgbouncer_ini_path)?;
+    if std::env::var_os("AUTOSCALING").is_none() {
+        if let Some(parent) = std::path::Path::new(PGBOUNCER_SHARED_INI_PATH).parent() {
+            if parent.exists() {
+                if let Err(err) = std::fs::copy(&pgbouncer_ini_path, PGBOUNCER_SHARED_INI_PATH) {
+                    error!(
+                        "failed to mirror pgbouncer.ini to {}: {err}",
+                        PGBOUNCER_SHARED_INI_PATH
+                    );
+                }
+            }
+        }
+    }
 
     info!("Applying pgbouncer setting change");
 

@@ -54,7 +54,6 @@ use crate::lsn_lease::launch_lsn_lease_bg_task_for_static;
 use crate::metrics::COMPUTE_CTL_UP;
 use crate::monitor::launch_monitor;
 use crate::pg_helpers::*;
-use crate::pgbouncer::*;
 use crate::rsyslog::{
     PostgresLogsRsyslogConfig, configure_audit_rsyslog, configure_postgres_logs_export,
     launch_pgaudit_gc,
@@ -64,6 +63,12 @@ use crate::swap::resize_swap;
 use crate::sync_sk::{check_if_synced, ping_safekeeper};
 use crate::tls::watch_cert_for_changes;
 use crate::{config, extension_server, local_proxy};
+
+/// Whether `compute_ctl` owns the PgBouncer process in this environment.
+/// On neonvm computes sysvinit's `respawn` owns it, so we must not manage it.
+fn pg_is_managed_here() -> bool {
+    crate::pgbouncer::is_enabled()
+}
 
 pub static SYNC_SAFEKEEPERS_PID: AtomicU32 = AtomicU32::new(0);
 pub static PG_PID: AtomicU32 = AtomicU32::new(0);
@@ -708,6 +713,9 @@ impl ComputeNode {
         // PostgreSQL is now running. Wait until it exits.
         let exit_code = if let Some(pg_handle) = pg_process {
             let exit_status = this.wait_postgres(pg_handle);
+            // Postgres is gone: stop the pooler so it does not keep accepting
+            // clients that would then hang on a dead backend.
+            crate::pgbouncer::shutdown_gracefully();
             info!("Postgres exited with code {}, shutting down", exit_status);
             exit_status.code()
         } else {
@@ -917,23 +925,10 @@ impl ComputeNode {
             });
         }
 
-        // tune pgbouncer
-        if let Some(pgbouncer_settings) = &pspec.spec.pgbouncer_settings {
-            info!("tuning pgbouncer");
-
-            let pgbouncer_settings = pgbouncer_settings.clone();
-            let tls_config = tls_config.clone();
-
-            // Spawn a background task to do the tuning,
-            // so that we don't block the main thread that starts Postgres.
-            let _handle = tokio::spawn(async move {
-                let res = tune_pgbouncer(pgbouncer_settings, tls_config).await;
-                if let Err(err) = res {
-                    error!("error while tuning pgbouncer: {err:?}");
-                    // Continue with the startup anyway
-                }
-            });
-        }
+        // PgBouncer is NOT started here: it needs a ready Postgres (roles/databases
+        // exist, auth_query works). compute_ctl starts and supervises it at the end
+        // of `start_compute` via `pgbouncer::reconcile()`, which also performs the
+        // admin-console tuning once port 6432 is accepting connections.
 
         // configure local_proxy
         if let Some(local_proxy) = &pspec.spec.local_proxy_config {
@@ -1019,6 +1014,30 @@ impl ComputeNode {
             let conf = self.get_tokio_conn_conf(None);
             tokio::task::spawn(async {
                 let _ = installed_extensions(conf).await;
+            });
+        }
+
+        // Start PgBouncer (K8s only) now that Postgres is ready and the roles/
+        // databases exist. `reconcile` starts the process, waits for 6432 and only
+        // then tunes it via the admin console. A failure here degrades to direct
+        // connections; it must never fail compute startup.
+        if pg_is_managed_here() {
+            let settings = pspec.spec.pgbouncer_settings.clone();
+            let tls_config = self.tls_config(&pspec.spec).clone();
+            let (conn_user, conn_password, backend_port) =
+                crate::pgbouncer::endpoint_from_conn_conf(&self.tokio_conn_conf);
+            tokio::spawn(async move {
+                if let Err(err) = crate::pgbouncer::reconcile(
+                    &conn_user,
+                    conn_password.as_deref(),
+                    backend_port,
+                    settings.as_ref(),
+                    tls_config,
+                )
+                .await
+                {
+                    error!("failed to start/reconcile pgbouncer: {err:#}");
+                }
             });
         }
 
@@ -2228,18 +2247,25 @@ impl ComputeNode {
 
         self.update_installed_extensions_collection_interval(&spec);
 
-        if let Some(ref pgbouncer_settings) = spec.pgbouncer_settings {
-            info!("tuning pgbouncer");
-
-            let pgbouncer_settings = pgbouncer_settings.clone();
+        // Reconcile the pooler: start it when the spec enables pooling, apply the
+        // new settings, or shut it down gracefully when pooling was just disabled
+        // (rollback path, JS-07).
+        if pg_is_managed_here() {
+            let settings = spec.pgbouncer_settings.clone();
             let tls_config = tls_config.clone();
-
-            // Spawn a background task to do the tuning,
-            // so that we don't block the main thread that starts Postgres.
+            let (conn_user, conn_password, backend_port) =
+                crate::pgbouncer::endpoint_from_conn_conf(&self.tokio_conn_conf);
             tokio::spawn(async move {
-                let res = tune_pgbouncer(pgbouncer_settings, tls_config).await;
-                if let Err(err) = res {
-                    error!("error while tuning pgbouncer: {err:?}");
+                if let Err(err) = crate::pgbouncer::reconcile(
+                    &conn_user,
+                    conn_password.as_deref(),
+                    backend_port,
+                    settings.as_ref(),
+                    tls_config,
+                )
+                .await
+                {
+                    error!("failed to reconcile pgbouncer: {err:#}");
                 }
             });
         }
@@ -3044,37 +3070,10 @@ pub fn forward_termination_signal(dev_mode: bool) {
     }
 
     if !dev_mode {
-        //  Terminate pgbouncer with SIGKILL
-        match pid_file::read(PGBOUNCER_PIDFILE.into()) {
-            Ok(pid_file::PidFileRead::LockedByOtherProcess(pid)) => {
-                info!("sending SIGKILL to pgbouncer process pid: {}", pid);
-                if let Err(e) = kill(pid, Signal::SIGKILL) {
-                    error!("failed to terminate pgbouncer: {}", e);
-                }
-            }
-            // pgbouncer does not lock the pid file, so we read and kill the process directly
-            Ok(pid_file::PidFileRead::NotHeldByAnyProcess(_)) => {
-                if let Ok(pid_str) = std::fs::read_to_string(PGBOUNCER_PIDFILE) {
-                    if let Ok(pid) = pid_str.trim().parse::<i32>() {
-                        info!(
-                            "sending SIGKILL to pgbouncer process pid: {} (from unlocked pid file)",
-                            pid
-                        );
-                        if let Err(e) = kill(Pid::from_raw(pid), Signal::SIGKILL) {
-                            error!("failed to terminate pgbouncer: {}", e);
-                        }
-                    }
-                } else {
-                    info!("pgbouncer pid file exists but process not running");
-                }
-            }
-            Ok(pid_file::PidFileRead::NotExist) => {
-                info!("pgbouncer pid file not found, process may not be running");
-            }
-            Err(e) => {
-                error!("error reading pgbouncer pid file: {}", e);
-            }
-        }
+        // Graceful PgBouncer shutdown: SIGINT (safe shutdown) -> SIGTERM -> SIGKILL.
+        // The pooler has to drain before Postgres goes down, otherwise in-flight
+        // pooled transactions are cut by the Postgres shutdown.
+        crate::pgbouncer::shutdown_gracefully();
 
         // Terminate local_proxy
         match pid_file::read("/etc/local_proxy/pid".into()) {

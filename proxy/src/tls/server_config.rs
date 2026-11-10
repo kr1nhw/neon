@@ -5,11 +5,28 @@ use std::sync::Arc;
 use anyhow::{Context, bail};
 use itertools::Itertools;
 use rustls::crypto::ring::{self, sign};
+use rustls::server::ProducesTickets;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
 use x509_cert::der::{Reader, SliceReader};
 
 use super::{PG_ALPN_PROTOCOL, TlsServerEndPoint};
+
+/// Number of TLS sessions remembered per replica for stateful resumption
+/// (TLS 1.2 session IDs). FE2026110200188 asks for 10000 entries.
+pub const TLS_SESSION_CACHE_ENTRIES: usize = 10_000;
+
+/// Build the TLS session ticket producer (stateless resumption, the only
+/// resumption mechanism available for TLS 1.3 in rustls).
+///
+/// Without this, `rustls::ServerConfig` defaults to `NeverProducesTickets`, so
+/// every reconnect performs a full handshake: TLS 1.3 clients cannot resume at
+/// all. Tickets are encrypted with per-process random keys, so a ticket issued by
+/// one proxy replica is not honoured by another one - that only costs a full
+/// handshake, never a failure.
+pub fn new_session_ticketer() -> anyhow::Result<Arc<dyn ProducesTickets>> {
+    rustls::crypto::ring::Ticketer::new().context("failed to create TLS session ticketer")
+}
 
 pub struct TlsConfig {
     // unfortunate split since we cannot change the ALPN on demand.
@@ -59,6 +76,13 @@ pub fn configure_tls(
             .with_cert_resolver(cert_resolver.clone());
 
     config.alpn_protocols = vec![PG_ALPN_PROTOCOL.to_vec()];
+
+    // TLS session resumption (US3 item 6 in FE2026110200188): keeps the handshake
+    // cost off reconnects (Serverless wake-ups, pooler restarts, JDBC pools). The
+    // rustls defaults are "256 session IDs, no tickets", which makes TLS 1.3
+    // clients re-handshake every time, so both mechanisms are configured here.
+    config.session_storage = rustls::server::ServerSessionMemoryCache::new(TLS_SESSION_CACHE_ENTRIES);
+    config.ticketer = new_session_ticketer()?;
 
     if allow_tls_keylogfile {
         // KeyLogFile will check for the SSLKEYLOGFILE environment variable.
@@ -245,5 +269,20 @@ impl CertResolver {
             // b) Deploy separate proxy instances for extra domains.
             self.default.clone()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_ticketer_is_enabled_and_has_lifetime() {
+        let ticketer = new_session_ticketer().expect("ticketer must be created");
+        assert!(ticketer.enabled(), "session tickets must be produced");
+        assert!(
+            ticketer.lifetime() > 0,
+            "tickets must have a non-zero lifetime"
+        );
     }
 }
