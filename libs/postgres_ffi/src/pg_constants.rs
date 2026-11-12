@@ -44,21 +44,6 @@ pub const TRANSACTION_STATUS_SUB_COMMITTED: u8 = 0x03;
 pub const CLOG_ZEROPAGE: u8 = 0x00;
 pub const CLOG_TRUNCATE: u8 = 0x10;
 
-// From pg_type.h: FirstNormalObjectId — objects with OID < this are system catalog objects.
-// Catalog tables (pg_class, pg_namespace, pg_attribute, ...) all have relfilenode OIDs below
-// this threshold; user tables/relations start at or above it.
-pub const FIRST_NORMAL_OBJECT_ID: u32 = 16384;
-
-// From catalog/pg_namespace.h: NamespaceRelationId — pg_namespace catalog table.
-// psql InitPostgres looks up the namespace by reading this table's first page,
-// so basebackup packs it to avoid the first round-trip to pageserver.
-pub const NAMESPACE_RELATION_ID: u32 = 2615;
-
-// From catalog/pg_index.h: IndexRelidIndexId — pg_index_indexrelid_index.
-// PG internal backend InitPostgres pulls this index, so basebackup packs its
-// first two pages to save ~30ms on cold start.
-pub const INDEX_RELID_INDEX_ID: u32 = 2679;
-
 //
 // Constants from visibilitymap.h, visibilitymapdefs.h and visibilitymap.c
 //
