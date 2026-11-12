@@ -38,51 +38,22 @@ impl ComputeNode {
     /// The caller can decide to run with multiple clients in parallel, or
     /// single mode.  Either way, the commands executed will be the same, and
     /// only commands run in different databases are parallelized.
-    ///
-    /// 方案D（建连合并）：`ddl_hash` 非空时在同一个 maintenance 连接上先检查
-    /// `neon.last_applied_spec` 是否已记录该 hash——匹配则跳过 apply（省 ~109ms），
-    /// 不匹配则正常 apply 并记录 hash。返回 `true` 表示跳过 apply_spec_sql。
     #[instrument(skip_all)]
     pub fn apply_spec_sql(
         &self,
         spec: Arc<ComputeSpec>,
         conf: Arc<tokio_postgres::Config>,
         concurrency: usize,
-        ddl_hash: Option<&str>,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         info!("Applying config with max {} concurrency", concurrency);
         debug!("Config: {:?}", spec);
 
-        // 方案D-local：本地解析 raw heap 提取 hash（免连 PG + 免拉 catalog，省 ~40ms）
-        if let Some(hash) = ddl_hash {
-            if read_local_ddl_hash(&self.params.pgdata, hash) {
-                info!("local ddl_hash matches spec, skipping apply_spec_sql entirely (no PG connect)");
-                return Ok(true);
-            }
-            info!("local ddl_hash not matched, falling back to PG check");
-        }
-
         let rt = tokio::runtime::Handle::current();
-        let skipped = rt.block_on(async {
+        rt.block_on(async {
             // Proceed with post-startup configuration. Note, that order of operations is important.
-            // Single maintenance connection reused for: ddl_hash check → apply phases → ddl_hash record.
             let client = Self::get_maintenance_client(&conf).await?;
             let spec = spec.clone();
             let params = Arc::new(self.params.clone());
-
-            // 优化：调大 eic 加速 catalog 并行拉取（省 ~37ms）；失败仅告警（非正确性依赖）
-            if let Err(e) = client.simple_query("SET effective_io_concurrency = 20").await {
-                warn!("failed to SET effective_io_concurrency: {}, continuing with default", e);
-            }
-
-            // 方案D：spec ddl_hash 与 neon.last_applied_spec 匹配 → 跳过 apply_spec_sql。
-            // 不匹配或表不存在则走正常 apply_spec_sql 流程；任何 PG 错误 fallback 到 apply，保证安全性。
-            if let Some(hash) = ddl_hash {
-                if Self::check_applied_spec_hash(&client, hash).await? {
-                    info!("spec ddl_hash matches neon.last_applied_spec, skipping apply_spec_sql");
-                    return Ok(true);
-                }
-            }
 
             let databases = get_existing_dbs_async(&client).await?;
             let roles = get_existing_roles_async(&client)
@@ -362,70 +333,8 @@ impl ComputeNode {
                 .await?;
             }
 
-            // 方案D：apply 成功后在同一连接上记录 ddl_hash，供下次 claim 比对（失败仅告警）。
-            if let Some(hash) = ddl_hash {
-                if let Err(e) = Self::record_applied_spec_hash(&client, hash).await {
-                    warn!("failed to record ddl_hash in neon.last_applied_spec: {}", e);
-                }
-            }
-
-            Ok::<bool, anyhow::Error>(false)
+            Ok::<(), anyhow::Error>(())
         })?;
-
-        Ok(skipped)
-    }
-
-    /// 方案D：检查 spec ddl_hash 是否与 PG 中 neon.last_applied_spec 表的记录匹配。
-    /// 匹配返回 true（跳过 apply_spec_sql），不匹配或表不存在返回 false。
-    /// 任何 PG 错误都 fallback 到 false（执行 apply_spec_sql），保证安全性。
-    async fn check_applied_spec_hash(client: &Client, ddl_hash: &str) -> Result<bool> {
-        // Check if neon.last_applied_spec table exists and has matching hash
-        let result = client
-            .simple_query(&format!(
-                "SELECT 1 FROM neon.last_applied_spec WHERE spec_hash = '{}'",
-                ddl_hash.replace('\'', "''")
-            ))
-            .await;
-
-        match result {
-            Ok(msgs) => {
-                // If any Row messages were returned, the hash matches
-                let found = msgs
-                    .iter()
-                    .any(|m| matches!(m, postgres::SimpleQueryMessage::Row(_)));
-                Ok(found)
-            }
-            Err(e) => {
-                // 表不存在或其他错误 → 执行 apply_spec_sql（安全 fallback）
-                debug!("ddl_hash check: query failed: {}, falling back to apply_spec_sql", e);
-                Ok(false)
-            }
-        }
-    }
-
-    /// 方案D：apply_spec_sql 成功后，记录 ddl_hash 到 neon.last_applied_spec 表。
-    /// 表不存在时自动创建。失败仅告警，不影响启动流程。
-    async fn record_applied_spec_hash(client: &Client, ddl_hash: &str) -> Result<()> {
-        // Create table if not exists (idempotent)
-        client
-            .simple_query(
-                "CREATE TABLE IF NOT EXISTS neon.last_applied_spec (\
-                 spec_hash TEXT PRIMARY KEY,\
-                 applied_at TIMESTAMPTZ DEFAULT now()\
-                 )",
-            )
-            .await
-            .context("failed to create neon.last_applied_spec table")?;
-
-        // Insert hash (ON CONFLICT handles re-apply with same hash)
-        client
-            .simple_query(&format!(
-                "INSERT INTO neon.last_applied_spec (spec_hash) VALUES ('{}')\
-                 ON CONFLICT (spec_hash) DO UPDATE SET applied_at = now()",
-                ddl_hash.replace('\'', "''")
-            ))
-            .await
-            .context("failed to insert ddl_hash into neon.last_applied_spec")?;
 
         Ok(())
     }
@@ -1406,199 +1315,4 @@ async fn get_operations<'a>(
     }
 }
 
-// ===== 方案D-local: 本地 heap page 解析 =====
 
-/// 从 basebackup 解压后的 pgdata 本地文件查找 neon.last_applied_spec 表里是否有匹配的 hash。
-/// 遍历 base/<dbOid>/ 下 relfilenode >= 16384 的 raw heap 文件，
-/// 检查是否有 tuple 第一列（spec_hash TEXT）匹配 target_hash。
-/// 解析失败返回 false → 调用方走原 PG check 路径（安全回退）。
-pub(crate) fn read_local_ddl_hash(pgdata: &str, target_hash: &str) -> bool {
-    let pgdata_path = std::path::Path::new(pgdata);
-    let base_dir = pgdata_path.join("base");
-
-    let entries = match std::fs::read_dir(&base_dir) {
-        Ok(e) => e,
-        Err(_) => return false,
-    };
-    for entry in entries.flatten() {
-        let db_oid = match entry.file_name().to_str() {
-            Some(s) => s.to_string(),
-            None => continue,
-        };
-        let db_dir = base_dir.join(&db_oid);
-        let db_entries = match std::fs::read_dir(&db_dir) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        for file_entry in db_entries.flatten() {
-            let file_name = file_entry.file_name();
-            let fname = match file_name.to_str() {
-                Some(s) => s,
-                None => continue,
-            };
-            // 只检查 relfilenode >= 16384 的文件（neon schema 表，跳过系统 catalog）
-            let relnode: u32 = match fname.parse() {
-                Ok(n) => n,
-                Err(_) => continue,
-            };
-            if relnode < 16384 {
-                continue;
-            }
-            let file_path = db_dir.join(fname);
-            if check_hash_in_heap(&file_path, target_hash) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-// ===== PG heap page minimal parser =====
-//
-// PG heap page layout (PG 16/17):
-//   PageHeaderData (24 bytes):
-//     pd_lsn(8) + pd_checksum(2) + pd_flags(2) + pd_lower(2) + pd_upper(2)
-//     + pd_special(2) + pd_pagesize_version(2) + pd_prune_xid(4)
-//   ItemIdData array (4 bytes each, between pd_lower and pd_upper):
-//     lp_off(15 bits) + lp_flags(2 bits) + lp_len(15 bits)
-//   HeapTupleHeaderData (23 bytes, padded to 24):
-//     t_xmin(4) + t_xmax(4) + t_cid(4) + t_ctid(6) + t_infomask2(2)
-//     + t_infomask(2) + t_hoff(1) + [null bitmap]
-//   Data starts at t_hoff offset from tuple start.
-
-const PG_PAGE_HEADER_SIZE: usize = 24;
-const PG_ITEM_ID_SIZE: usize = 4;
-const PG_TUPLE_HEADER_SIZE: usize = 23;
-const PG_BLOCK_SIZE: usize = 8192;
-
-/// Read all 8KB pages from a heap file.
-fn read_all_pages(path: &std::path::Path) -> Option<Vec<Vec<u8>>> {
-    let data = std::fs::read(path).ok()?;
-    let n_pages = data.len() / PG_BLOCK_SIZE;
-    let mut pages = Vec::with_capacity(n_pages);
-    for p in 0..n_pages {
-        let start = p * PG_BLOCK_SIZE;
-        let end = std::cmp::min(start + PG_BLOCK_SIZE, data.len());
-        if end - start < PG_BLOCK_SIZE {
-            break;
-        }
-        pages.push(data[start..end].to_vec());
-    }
-    if pages.is_empty() {
-        None
-    } else {
-        Some(pages)
-    }
-}
-
-/// Extract item pointers from a heap page.
-/// Returns (lp_off, lp_len) pairs for normal (lp_flags == 1) items.
-fn extract_item_pointers(page: &[u8]) -> Vec<(u16, u16)> {
-    if page.len() < PG_PAGE_HEADER_SIZE {
-        return vec![];
-    }
-    let pd_lower = u16::from_le_bytes([page[4], page[5]]) as usize;
-    let pd_upper = u16::from_le_bytes([page[6], page[7]]) as usize;
-
-    // 校验 pd_lower/pd_upper 合法范围，防止异常页导致越界 panic
-    if pd_lower < PG_PAGE_HEADER_SIZE
-        || pd_lower > page.len()
-        || pd_upper > page.len()
-        || pd_upper < pd_lower
-    {
-        return vec![];
-    }
-
-    let mut result = vec![];
-    let mut offset = PG_PAGE_HEADER_SIZE;
-    while offset + PG_ITEM_ID_SIZE <= pd_lower
-        && offset < pd_upper
-        && offset + PG_ITEM_ID_SIZE <= page.len()
-    {
-        let item_raw = u32::from_le_bytes([
-            page[offset],
-            page[offset + 1],
-            page[offset + 2],
-            page[offset + 3],
-        ]);
-        // PG ItemIdData bitfield: lp_off(15) | lp_flags(2) | lp_len(15)
-        let lp_off = item_raw & 0x7FFF;
-        let lp_flags = (item_raw >> 15) & 0x3;
-        let lp_len = (item_raw >> 17) & 0x7FFF;
-        if lp_flags == 1 && lp_off > 0 && lp_len > 0 {
-            result.push((lp_off as u16, lp_len as u16));
-        }
-        offset += PG_ITEM_ID_SIZE;
-    }
-    result
-}
-
-/// 在 heap 文件的页字节流中直接搜索 target_hash（ASCII hex 字符串）。
-/// 不依赖 heap 页结构（pd_lower/pd_upper/tuple offset），避免异常页导致解析失败。
-/// hash 是 64 字符 hex ASCII，直接字节匹配即可。
-fn check_hash_in_heap(path: &std::path::Path, target_hash: &str) -> bool {
-    let pages = match read_all_pages(path) {
-        Some(p) => p,
-        None => return false,
-    };
-    let target = target_hash.as_bytes();
-    for page in pages.iter() {
-        if page.windows(target.len()).any(|w| w == target) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Parse pg_class heap file to find the relfilenode for a given relname.
-/// pg_class has OID column: data = oid(4) + relname(name, 64 bytes) + relnamespace(4) +
-///   reltype(4) + reloftype(4) + relowner(4) + relam(4) + relfilenode(4) + ...
-/// relfilenode offset from data_start = 4(oid) + 64(relname) + 4*5 = 88
-fn find_relname_in_pg_class(path: &std::path::Path, target_relname: &str) -> Option<String> {
-    let pages = read_all_pages(path)?;
-    for page in pages.iter() {
-        let items = extract_item_pointers(page);
-        for (lp_off, lp_len) in items {
-            let off = lp_off as usize;
-            let len = lp_len as usize;
-            if off + len > page.len() || len < PG_TUPLE_HEADER_SIZE {
-                continue;
-            }
-            let tuple = &page[off..off + len];
-            let t_hoff = tuple[22] as usize;
-            if t_hoff >= len {
-                continue;
-            }
-            // pg_class has OID: skip 4 bytes, then relname(64 bytes)
-            let relname_start = t_hoff + 4;
-            if relname_start + 64 > len {
-                continue;
-            }
-            let relname_bytes = &tuple[relname_start..relname_start + 64];
-            let relname_end = relname_bytes
-                .iter()
-                .position(|&b| b == 0)
-                .unwrap_or(64);
-            let relname = std::str::from_utf8(&relname_bytes[..relname_end]).ok()?;
-            if relname != target_relname {
-                continue;
-            }
-            // relfilenode at relname_start + 64 + 4*5 (skip relnamespace/type/oftype/owner/am)
-            let relfilenode_offset = relname_start + 64 + 4 * 5;
-            if relfilenode_offset + 4 > len {
-                continue;
-            }
-            let relfilenode = u32::from_le_bytes([
-                tuple[relfilenode_offset],
-                tuple[relfilenode_offset + 1],
-                tuple[relfilenode_offset + 2],
-                tuple[relfilenode_offset + 3],
-            ]);
-            if relfilenode == 0 {
-                continue;
-            }
-            return Some(relfilenode.to_string());
-        }
-    }
-    None
-}
