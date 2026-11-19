@@ -385,7 +385,8 @@ impl<'a> Backend<'a, ComputeUserInfoMaybeEndpoint> {
         };
 
         // TODO: replace with some metric
-        info!("user successfully authenticated");
+        info!("user authentication finished.");
+
         res
     }
 }

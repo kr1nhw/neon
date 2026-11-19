@@ -6,6 +6,7 @@ use crate::control_plane::client::ApiLockError;
 use crate::control_plane::messages::{self, ControlPlaneErrorMessage, Reason};
 use crate::error::{ErrorKind, ReportableError, UserFacingError};
 use crate::proxy::retry::CouldRetry;
+use crate::types::RoleName;
 
 /// A go-to error message which doesn't leak any detail.
 pub(crate) const REQUEST_FAILED: &str = "Control plane request failed";
@@ -104,6 +105,18 @@ pub(crate) enum GetAuthInfoError {
     #[error("Console responded with a malformed auth secret")]
     BadSecret,
 
+    /// Control plane explicitly refused this role (HTTP 401/403, CP-04 single-role allowlist).
+    ///
+    /// A dedicated variant (instead of degrading to `ApiError`) for two reasons:
+    /// 1. The message must name the role. The Wushan control-plane body
+    ///    (`{error_code,error_msg,solution_msg}`) has no Neon `error` field, so `parse_body`
+    ///    can only fall back to "reason unclear" and the 404 branch translates it into
+    ///    `endpoint cannot be found` (beta `probe_role` incident, 2026-11-19);
+    /// 2. It maps to `ErrorKind::User`: a role/user problem, not a control-plane failure, so
+    ///    it must not pollute control-plane error metrics or alerts.
+    #[error("role \"{0}\" is not allowed to connect to this endpoint")]
+    RoleNotAllowed(RoleName),
+
     #[error(transparent)]
     ApiError(ControlPlaneError),
 }
@@ -120,6 +133,11 @@ impl UserFacingError for GetAuthInfoError {
         match self {
             // We absolutely should not leak any secrets!
             Self::BadSecret => REQUEST_FAILED.to_owned(),
+            // Role rejected by the control plane: name the role and skip the REQUEST_FAILED
+            // prefix, because this is not a control-plane failure.
+            Self::RoleNotAllowed(role) => {
+                format!("role \"{role}\" is not allowed to connect to this endpoint")
+            }
             // However, API might return a meaningful error.
             Self::ApiError(e) => e.to_string_client(),
         }
@@ -130,6 +148,7 @@ impl ReportableError for GetAuthInfoError {
     fn get_error_kind(&self) -> ErrorKind {
         match self {
             Self::BadSecret => ErrorKind::ControlPlane,
+            Self::RoleNotAllowed(_) => ErrorKind::User,
             Self::ApiError(_) => ErrorKind::ControlPlane,
         }
     }
@@ -227,6 +246,22 @@ pub enum GetEndpointJwksError {
 /// This error is consumed by a best-effort background refresh task: it is only
 /// logged (never surfaced to the client, never mapped to an `ErrorKind`), so it
 /// does not implement `UserFacingError`/`ReportableError`.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// CP-04: the rejection message names the role and is classified as a user error.
+    #[test]
+    fn role_not_allowed_message_names_the_role() {
+        let err = GetAuthInfoError::RoleNotAllowed("probe_role".into());
+        assert_eq!(
+            err.to_string_client(),
+            "role \"probe_role\" is not allowed to connect to this endpoint"
+        );
+        assert_eq!(err.get_error_kind(), ErrorKind::User);
+    }
+}
+
 #[derive(Debug, Error)]
 pub(crate) enum LakebaseKeysRefreshError {
     #[error("failed to build refresh request: {0}")]
