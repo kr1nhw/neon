@@ -178,6 +178,14 @@ impl NeonControlPlaneClient {
                 // Error 404 is special: it's ok not to have a secret.
                 // TODO(anna): retry
                 Err(e) => {
+                    // 401/403: the control plane explicitly refused this role (CP-04
+                    // single-role allowlist). Previously it was handled as a generic
+                    // control-plane error and the 404 fallback turned it into
+                    // "endpoint cannot be found", so users could not tell a wrong endpoint
+                    // name from a disallowed role (incident 2026-11-19).
+                    if is_role_rejected(&e) {
+                        return Err(GetAuthInfoError::RoleNotAllowed(role.clone()));
+                    }
                     return if e.get_reason().is_not_found() {
                         // TODO: refactor this because it's weird
                         // this is a failure to authenticate but we return Ok.
@@ -587,6 +595,23 @@ impl super::ControlPlaneApi for NeonControlPlaneClient {
     }
 }
 
+/// Whether the control plane **explicitly refused** this role (HTTP 401/403).
+///
+/// Only the status code can be used: the Wushan body
+/// (`{error_code,error_msg,solution_msg}`) has no Neon `error` field, so `parse_body`
+/// degrades to "reason unclear (malformed error message)" with an empty `status`, which
+/// means reasons such as `Reason::RoleProtected` are not available here.
+fn is_role_rejected(err: &ControlPlaneError) -> bool {
+    matches!(
+        err,
+        ControlPlaneError::Message(msg)
+            if matches!(
+                msg.http_status_code,
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            )
+    )
+}
+
 /// Parse http response body, taking status code into account.
 fn parse_body<T: for<'a> serde::Deserialize<'a>>(
     status: StatusCode,
@@ -627,6 +652,32 @@ fn parse_host_port(input: &str) -> Option<(&str, u16)> {
 mod tests {
     use super::*;
     use crate::proxy::NeonOptions;
+
+    fn malformed_error_with_status(status: StatusCode) -> ControlPlaneError {
+        ControlPlaneError::Message(Box::new(ControlPlaneErrorMessage {
+            error: "reason unclear (malformed error message)".into(),
+            http_status_code: status,
+            status: None,
+        }))
+    }
+
+    /// CP-04: 401/403 must be recognized as "role not allowed" and must not fall into the
+    /// generic 404 message.
+    #[test]
+    fn cplane_401_403_recognized_as_role_rejection() {
+        assert!(is_role_rejected(&malformed_error_with_status(
+            StatusCode::FORBIDDEN
+        )));
+        assert!(is_role_rejected(&malformed_error_with_status(
+            StatusCode::UNAUTHORIZED
+        )));
+        assert!(!is_role_rejected(&malformed_error_with_status(
+            StatusCode::NOT_FOUND
+        )));
+        assert!(!is_role_rejected(&ControlPlaneError::Transport(
+            std::io::Error::other("boom")
+        )));
+    }
 
     #[test]
     fn lakebase_keys_refresh_request_url_and_method() {
