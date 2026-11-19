@@ -2,6 +2,10 @@
 #![allow(clippy::unimplemented)]
 
 mod mitm;
+mod project_info_test;
+mod read_only_test;
+mod redis_cluster_test;
+mod tls_resumption_test;
 
 use std::sync::Arc;
 use std::time::Duration;

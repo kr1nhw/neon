@@ -1,0 +1,243 @@
+//! project_info 缓存的独立测试类。
+//!
+//! 覆盖 US2026110700039（lakebase-proxy DFX 加固）对认证策略缓存的改动：
+//!
+//! LakeBase 的数据库名只在**租户内**唯一，两个租户可以用同一个 endpointish、
+//! 配不同的启动用户。因此 `ep_controls`（允许的 IP、访问阻断位、限流配置）
+//! 的键从 `endpoint` 改成了 `(endpoint, role)`，并且：
+//!
+//! 1. 控制台通知只带 endpoint，`invalidate_endpoint_access` 必须清掉该 endpoint
+//!    下**所有** role 的条目（靠 `endpoint2roles` 反查索引），否则另一租户的
+//!    IP 白名单/访问标志会存活到 TTL 到期；
+//! 2. `invalidate_endpoint_access_for_project` / `_for_org` 沿
+//!    project→endpoint、account→endpoint 关系扇出，同样走上面的逻辑；
+//! 3. 缓存容量按 `size * max_roles` 计（一个 endpoint 最多被 `max_roles` 个
+//!    启动用户使用）；
+//! 4. 缓存下来的 endpoint 级错误同样登记了反查索引，也会被失效清掉。
+//!
+//! 跨租户隔离本身（同 endpointish、不同 role 不共享策略）已由
+//! `cache::project_info` 的内联用例覆盖，这里关注失效扇出与容量。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::*;
+use crate::auth::IpPattern;
+use crate::cache::project_info::ProjectInfoCache;
+use crate::config::ProjectInfoCacheOptions;
+use crate::control_plane::messages::{ControlPlaneErrorMessage, EndpointRateLimitConfig};
+use crate::control_plane::{
+    AccessBlockerFlags, AuthSecret, EndpointAccessControl, RoleAccessControl,
+};
+use crate::intern::{AccountIdInt, EndpointIdInt, ProjectIdInt, RoleNameInt};
+use crate::scram::ServerSecret;
+use crate::types::{AccountId, EndpointId, ProjectId, RoleName};
+
+fn cache_options(size: u64, max_roles: u64) -> ProjectInfoCacheOptions {
+    ProjectInfoCacheOptions {
+        size,
+        max_roles,
+        ttl: Duration::from_secs(60),
+        gc_interval: Duration::from_secs(600),
+    }
+}
+
+fn access_control_with_ips(ips: &[&str]) -> EndpointAccessControl {
+    EndpointAccessControl {
+        allowed_ips: Arc::new(
+            ips.iter()
+                .map(|ip| ip.parse::<IpPattern>().expect("valid ip pattern"))
+                .collect(),
+        ),
+        allowed_vpce: Arc::new(vec![]),
+        flags: AccessBlockerFlags::default(),
+        rate_limits: EndpointRateLimitConfig::default(),
+    }
+}
+
+fn role_control(seed: u8) -> RoleAccessControl {
+    RoleAccessControl {
+        secret: Some(AuthSecret::Scram(ServerSecret::mock([seed; 32]))),
+    }
+}
+
+fn generic_cp_error() -> Box<ControlPlaneErrorMessage> {
+    Box::new(ControlPlaneErrorMessage {
+        error: "control plane is having a bad day"
+            .to_owned()
+            .into_boxed_str(),
+        http_status_code: http::StatusCode::INTERNAL_SERVER_ERROR,
+        status: None,
+    })
+}
+
+/// 在 `endpoint` 上为每个 `(role, seed)` 写入一条访问策略。
+fn seed_endpoint(
+    cache: &ProjectInfoCache,
+    endpoint: &EndpointId,
+    roles: &[(&RoleName, u8)],
+    project: Option<&ProjectId>,
+    account: Option<&AccountId>,
+) {
+    for (role, seed) in roles {
+        cache.insert_endpoint_access(
+            account.map(AccountIdInt::from),
+            project.map(ProjectIdInt::from),
+            EndpointIdInt::from(endpoint),
+            RoleNameInt::from(*role),
+            access_control_with_ips(&["10.0.0.1"]),
+            role_control(*seed),
+        );
+    }
+}
+
+fn endpoint_access_cached(
+    cache: &ProjectInfoCache,
+    endpoint: &EndpointId,
+    role: &RoleName,
+) -> bool {
+    cache.get_endpoint_access(endpoint, role).is_some()
+}
+
+#[test]
+fn invalidate_endpoint_access_for_project_drops_every_endpoint_and_role() {
+    let cache = ProjectInfoCache::new(cache_options(10, 10));
+    let project_a: ProjectId = "project-a".into();
+    let project_b: ProjectId = "project-b".into();
+
+    let db1: EndpointId = "db-a1".into();
+    let db2: EndpointId = "db-a2".into();
+    let db3: EndpointId = "db-b1".into();
+
+    let user1: RoleName = "tenant1_user".into();
+    let user2: RoleName = "tenant2_user".into();
+
+    seed_endpoint(
+        &cache,
+        &db1,
+        &[(&user1, 1), (&user2, 2)],
+        Some(&project_a),
+        None,
+    );
+    seed_endpoint(&cache, &db2, &[(&user1, 3)], Some(&project_a), None);
+    seed_endpoint(
+        &cache,
+        &db3,
+        &[(&user1, 4), (&user2, 5)],
+        Some(&project_b),
+        None,
+    );
+
+    cache.invalidate_endpoint_access_for_project(ProjectIdInt::from(&project_a));
+
+    // project-a 的两个 endpoint、每个角色都被清掉
+    assert!(!endpoint_access_cached(&cache, &db1, &user1));
+    assert!(!endpoint_access_cached(&cache, &db1, &user2));
+    assert!(!endpoint_access_cached(&cache, &db2, &user1));
+    // 另一个 project 不受影响
+    assert!(endpoint_access_cached(&cache, &db3, &user1));
+    assert!(endpoint_access_cached(&cache, &db3, &user2));
+    // role secret 走自己的失效通道，endpoint 级失效不动它
+    assert!(cache.get_role_secret(&db1, &user1).is_some());
+}
+
+#[test]
+fn invalidate_endpoint_access_for_org_drops_every_endpoint_and_role() {
+    let cache = ProjectInfoCache::new(cache_options(10, 10));
+    let account_a: AccountId = "account-a".into();
+    let account_b: AccountId = "account-b".into();
+
+    let db1: EndpointId = "db-a1".into();
+    let db2: EndpointId = "db-a2".into();
+    let db3: EndpointId = "db-b1".into();
+
+    let user1: RoleName = "tenant1_user".into();
+    let user2: RoleName = "tenant2_user".into();
+
+    seed_endpoint(
+        &cache,
+        &db1,
+        &[(&user1, 1), (&user2, 2)],
+        None,
+        Some(&account_a),
+    );
+    seed_endpoint(&cache, &db2, &[(&user2, 3)], None, Some(&account_a));
+    seed_endpoint(
+        &cache,
+        &db3,
+        &[(&user1, 4), (&user2, 5)],
+        None,
+        Some(&account_b),
+    );
+
+    cache.invalidate_endpoint_access_for_org(AccountIdInt::from(&account_a));
+
+    assert!(!endpoint_access_cached(&cache, &db1, &user1));
+    assert!(!endpoint_access_cached(&cache, &db1, &user2));
+    assert!(!endpoint_access_cached(&cache, &db2, &user2));
+    // 另一个组织不受影响
+    assert!(endpoint_access_cached(&cache, &db3, &user1));
+    assert!(endpoint_access_cached(&cache, &db3, &user2));
+}
+
+#[test]
+fn endpoint_access_entries_scale_with_max_roles() {
+    // 容量按 size * max_roles 计：size=1、max_roles=3 时必须能同时容纳
+    // 同一个 endpointish 上的 3 个租户，而不是互相挤掉（修复前的行为）。
+    let cache = ProjectInfoCache::new(cache_options(1, 3));
+    let endpoint: EndpointId = "shared-db-name".into();
+    let roles: Vec<RoleName> = (0..3).map(|i| format!("tenant{i}_user").into()).collect();
+
+    for (i, role) in roles.iter().enumerate() {
+        let ip = format!("10.0.0.{i}");
+        cache.insert_endpoint_access(
+            None,
+            None,
+            EndpointIdInt::from(&endpoint),
+            RoleNameInt::from(role),
+            access_control_with_ips(&[ip.as_str()]),
+            role_control(u8::try_from(i).expect("small index") + 1),
+        );
+    }
+
+    for role in &roles {
+        assert!(
+            endpoint_access_cached(&cache, &endpoint, role),
+            "同一 endpoint 上的多个租户必须同时驻留在缓存里: {role}"
+        );
+    }
+}
+
+#[test]
+fn invalidation_also_drops_cached_endpoint_errors() {
+    // 控制面错误被缓存后同样登记了反查索引，控制台通知到来时也要清掉，
+    // 否则一次控制面故障会把某个租户的失败结果留到 TTL 到期。
+    let cache = ProjectInfoCache::new(cache_options(10, 10));
+    let endpoint: EndpointId = "db1".into();
+    let user: RoleName = "tenant1_user".into();
+
+    cache.insert_endpoint_access_err(
+        EndpointIdInt::from(&endpoint),
+        RoleNameInt::from(&user),
+        generic_cp_error(),
+    );
+
+    // 非 RoleProtected 的错误会同时缓存到 endpoint 级
+    assert!(
+        cache.get_endpoint_access(&endpoint, &user).is_some(),
+        "endpoint 级错误必须被缓存"
+    );
+    assert!(
+        cache.get_role_secret(&endpoint, &user).is_some(),
+        "role 级错误必须被缓存"
+    );
+
+    cache.invalidate_endpoint_access(EndpointIdInt::from(&endpoint));
+
+    assert!(
+        cache.get_endpoint_access(&endpoint, &user).is_none(),
+        "失效必须同时清掉缓存的错误结果"
+    );
+    // endpoint 级失效只动 ep_controls，role secret 由 (project, role) 通知清理
+    assert!(cache.get_role_secret(&endpoint, &user).is_some());
+}
