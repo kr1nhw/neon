@@ -29,7 +29,9 @@ use crate::control_plane::errors::{
     WakeComputeError,
 };
 use crate::control_plane::locks::ApiLocks;
-use crate::control_plane::messages::{ColdStartInfo, EndpointJwksResponse};
+use crate::control_plane::messages::{
+    ColdStartInfo, Details, EndpointJwksResponse, ErrorInfo, Reason, Status,
+};
 use crate::control_plane::{
     AccessBlockerFlags, AuthInfo, AuthSecret, EndpointAccessControl, NodeInfo, RoleAccessControl,
 };
@@ -118,6 +120,11 @@ impl NeonControlPlaneClient {
             }
             Err(err) => match err {
                 GetAuthInfoError::ApiError(ControlPlaneError::Message(ref msg)) => {
+                    // BUG2026111910939: an auth 5xx must not be cached either, otherwise a single
+                    // control-plane hiccup denies every connection for the whole TTL.
+                    if msg.http_status_code.is_server_error() {
+                        return Err(err);
+                    }
                     let retry_info = msg.status.as_ref().and_then(|s| s.details.retry_info);
 
                     // If we can retry this error, do not cache it,
@@ -572,6 +579,18 @@ impl super::ControlPlaneApi for NeonControlPlaneClient {
             }
             Err(err) => match err {
                 WakeComputeError::ControlPlane(ControlPlaneError::Message(ref msg)) => {
+                    // BUG2026111910939: never cache a 5xx (invariant independent of could_retry).
+                    // With an unparsable body status was None => could_retry()=false => the 500
+                    // was cached for the error TTL (30s) under the same key as the successful
+                    // address, so a ready compute kept failing (beta: 155/200 connections).
+                    if msg.http_status_code.is_server_error() {
+                        debug!(
+                            key = &*key,
+                            status = %msg.http_status_code,
+                            "not caching a server-side wake_compute failure"
+                        );
+                        return Err(err);
+                    }
                     let retry_info = msg.status.as_ref().and_then(|s| s.details.retry_info);
 
                     // If we can retry this error, do not cache it,
@@ -633,13 +652,56 @@ fn parse_body<T: for<'a> serde::Deserialize<'a>>(
         Box::new(ControlPlaneErrorMessage {
             error: "reason unclear (malformed error message)".into(),
             http_status_code: status,
-            status: None,
+            status: fallback_status_for(status),
         })
     });
     body.http_status_code = status;
 
     warn!("console responded with an error ({status}): {body:?}");
     Err(ControlPlaneError::Message(body))
+}
+
+/// Classify an unparsable error body by HTTP status (BUG2026111910939).
+///
+/// The jobserver answers with its own body (`{error_code,error_msg,solution_msg}`), which does not
+/// deserialize into Neon's `{error,status:{...}}`. That used to leave `status: None`, so
+/// `could_retry()` returned false even for 5xx/503 and the error was written to the 30s cache -
+/// turning a millisecond-scale wake collision into a sticky outage.
+///
+/// Rules (review A-7 narrowed the retryable set):
+/// * 502 / 503 / 504 / 429 - the control plane is momentarily unavailable: classify as
+///   `ConcurrencyLimitReached` (control plane busy, retryable). No `retry_info` on purpose: the
+///   proxy's own backoff decides the pace, and `could_retry() && retry_info.is_none()` keeps the
+///   entry out of the cache.
+/// * a bare 500 - deliberately NOT retryable: it also covers real failures (for example the
+///   jobserver's wake-compute timeout `02000006`), which must not be amplified into retries.
+///   "never cache a 5xx" stays guaranteed separately by the `is_server_error()` guard.
+/// * any other 4xx - keep `None` so 404/401/400 never become a retry storm.
+fn fallback_status_for(status: StatusCode) -> Option<Status> {
+    let retryable = matches!(
+        status,
+        StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+            | StatusCode::TOO_MANY_REQUESTS
+    );
+    if !retryable {
+        return None;
+    }
+    Some(Status {
+        code: format!("HTTP_{}", status.as_u16()).into_boxed_str(),
+        message: status
+            .canonical_reason()
+            .unwrap_or("control plane temporarily unavailable")
+            .into(),
+        details: Details {
+            error_info: Some(ErrorInfo {
+                reason: Reason::ConcurrencyLimitReached,
+            }),
+            retry_info: None,
+            user_facing_message: None,
+        },
+    })
 }
 
 fn parse_host_port(input: &str) -> Option<(&str, u16)> {
@@ -659,6 +721,51 @@ mod tests {
             http_status_code: status,
             status: None,
         }))
+    }
+
+    /// BUG2026111910939: an unparsable 5xx/429 body must be classified as retryable, otherwise the
+    /// proxy caches it and keeps failing long after the control plane recovered.
+    #[test]
+    fn unparsable_server_errors_are_retryable() {
+        let body =
+            Bytes::from_static(br#"{"error_code":"common.00000500","error_msg":"internal error"}"#);
+        for status in [
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::GATEWAY_TIMEOUT,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            let err = match parse_body::<WakeCompute>(status, body.clone()) {
+                Ok(_) => panic!("expected an error for {status}"),
+                Err(err) => err,
+            };
+            let ControlPlaneError::Message(msg) = err else {
+                panic!("expected a control-plane message for {status}")
+            };
+            assert!(msg.could_retry(), "must be retryable: {status}");
+            assert_eq!(msg.http_status_code, status);
+        }
+    }
+
+    /// BUG2026111910939: 4xx and a bare 500 stay non-retryable (no retry storm, no amplification).
+    #[test]
+    fn unparsable_client_errors_stay_non_retryable() {
+        let body = Bytes::from_static(br#"{"error_code":"AIDataLake.02001005"}"#);
+        for status in [
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::NOT_FOUND,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::BAD_REQUEST,
+        ] {
+            let err = match parse_body::<WakeCompute>(status, body.clone()) {
+                Ok(_) => panic!("expected an error for {status}"),
+                Err(err) => err,
+            };
+            let ControlPlaneError::Message(msg) = err else {
+                panic!("expected a control-plane message for {status}")
+            };
+            assert!(!msg.could_retry(), "must not be retryable: {status}");
+        }
     }
 
     /// CP-04: 401/403 must be recognized as "role not allowed" and must not fall into the
