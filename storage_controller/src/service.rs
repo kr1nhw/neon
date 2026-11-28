@@ -216,6 +216,23 @@ pub const SAFEKEEPER_RECONCILER_CONCURRENCY_DEFAULT: usize = 32;
 // after which the shard is ignored when considering to run optimizations.
 const MAX_CONSECUTIVE_RECONCILES: usize = 10;
 
+// Period of the background reconcile loop (`Service::background_reconcile`).
+const BACKGROUND_RECONCILE_PERIOD: Duration = Duration::from_secs(20);
+
+// Number of consecutive unrecovered reconciles after which a shard's background
+// retries start backing off exponentially, to break the "reconcile fails -> SC stays
+// overloaded -> next reconcile fails" loop.
+const STUCK_BACKOFF_THRESHOLD: usize = MAX_CONSECUTIVE_RECONCILES;
+
+// Upper bound for the per-shard reconcile backoff period.
+const STUCK_BACKOFF_MAX_PERIOD: Duration = Duration::from_secs(300);
+
+// Consecutive reconciles at which stuck-shard logging escalates to `error!`.
+const RECONCILE_SEVERELY_STUCK_THRESHOLD: usize = 50;
+
+// Consecutive reconciles at which stuck-shard logging suggests manual intervention.
+const RECONCILE_CIRCUIT_BREAKER_THRESHOLD: usize = 100;
+
 // Depth of the channel used to enqueue shards for reconciliation when they can't do it immediately.
 // This channel is finite-size to avoid using excessive memory if we get into a state where reconciles are finishing more slowly
 // than they're being pushed onto the queue.
@@ -2010,7 +2027,6 @@ impl Service {
     async fn background_reconcile(self: &Arc<Self>) {
         self.startup_complete.clone().wait().await;
 
-        const BACKGROUND_RECONCILE_PERIOD: Duration = Duration::from_secs(20);
         let mut interval = tokio::time::interval(BACKGROUND_RECONCILE_PERIOD);
         while !self.reconcilers_cancel.is_cancelled() {
             tokio::select! {
@@ -9582,6 +9598,10 @@ impl Service {
             return None;
         };
 
+        // Record the launch instant for reconcile backoff in `reconcile_all`: stuck shards
+        // measure their retry interval from here.
+        shard.last_reconcile_launch_at = Some(Instant::now());
+
         shard.spawn_reconciler(
             reconcile_reason,
             &self.result_tx,
@@ -9645,33 +9665,99 @@ impl Service {
                 continue;
             }
 
-            // Eventual consistency: if an earlier reconcile job failed, and the shard is still
-            // dirty, spawn another one
-            if self
-                .maybe_reconcile_shard(shard, &pageservers, ReconcilerPriority::Normal)
-                .is_some()
-            {
-                spawned_reconciles += 1;
-
-                if shard.consecutive_reconciles_count >= MAX_CONSECUTIVE_RECONCILES {
-                    // Count shards that are stuck, butwe still want to reconcile them.
-                    // We don't want to consider them when deciding to run optimizations.
-                    tracing::warn!(
-                        tenant_id=%shard.tenant_shard_id.tenant_id,
-                        shard_id=%shard.tenant_shard_id.shard_slug(),
-                        "Shard reconciliation is stuck: {} consecutive launches",
-                        shard.consecutive_reconciles_count
-                    );
-                    stuck_reconciles += 1;
+            // Exponential backoff: a shard whose reconciles keep failing would otherwise be
+            // retried at the full BACKGROUND_RECONCILE_PERIOD cadence, keeping the storage
+            // controller overloaded in a self-reinforcing loop.  Skip launching a new
+            // reconciler while the shard is within its backoff window.  The counter is reset
+            // to zero as soon as the shard no longer needs reconciliation, so the backoff
+            // lifts automatically on recovery and cannot block self-healing.
+            let mut backoff_skipped = false;
+            if shard.consecutive_reconciles_count >= STUCK_BACKOFF_THRESHOLD {
+                let backoff_exp = u32::try_from(
+                    shard.consecutive_reconciles_count / STUCK_BACKOFF_THRESHOLD,
+                )
+                .unwrap_or(u32::MAX);
+                let backoff_period = std::cmp::min(
+                    BACKGROUND_RECONCILE_PERIOD * 2u32.saturating_pow(backoff_exp),
+                    STUCK_BACKOFF_MAX_PERIOD,
+                );
+                if let Some(last_launch) = shard.last_reconcile_launch_at {
+                    if last_launch.elapsed() < backoff_period {
+                        backoff_skipped = true;
+                        // Keep stuck shards observable while backing off: they still count
+                        // toward the stuck_reconciles metric.
+                        stuck_reconciles += 1;
+                    }
                 }
-            } else {
-                if shard.delayed_reconcile {
-                    // Shard wanted to reconcile but for some reason couldn't.
-                    pending_reconciles += 1;
-                }
+            }
 
-                // Reset the counter when we don't need to launch a reconcile.
-                shard.consecutive_reconciles_count = 0;
+            if !backoff_skipped {
+                // Eventual consistency: if an earlier reconcile job failed, and the shard is still
+                // dirty, spawn another one
+                if self
+                    .maybe_reconcile_shard(shard, &pageservers, ReconcilerPriority::Normal)
+                    .is_some()
+                {
+                    spawned_reconciles += 1;
+
+                    // Log only when the counter crosses a threshold, not on every pass:
+                    // this loop runs every BACKGROUND_RECONCILE_PERIOD, so a `>=` check would
+                    // emit one log line per stuck shard per pass (a log storm in its own right).
+                    let count = shard.consecutive_reconciles_count;
+                    if count == MAX_CONSECUTIVE_RECONCILES {
+                        // Count shards that are stuck, butwe still want to reconcile them.
+                        // We don't want to consider them when deciding to run optimizations.
+                        tracing::warn!(
+                            tenant_id=%shard.tenant_shard_id.tenant_id,
+                            shard_id=%shard.tenant_shard_id.shard_slug(),
+                            "Shard reconciliation is stuck: {} consecutive launches",
+                            count
+                        );
+                    } else if count == RECONCILE_SEVERELY_STUCK_THRESHOLD {
+                        tracing::error!(
+                            tenant_id=%shard.tenant_shard_id.tenant_id,
+                            shard_id=%shard.tenant_shard_id.shard_slug(),
+                            "Shard reconcile severely stuck: {} consecutive launches",
+                            count
+                        );
+                    } else if count == RECONCILE_CIRCUIT_BREAKER_THRESHOLD {
+                        tracing::error!(
+                            tenant_id=%shard.tenant_shard_id.tenant_id,
+                            shard_id=%shard.tenant_shard_id.shard_slug(),
+                            "CIRCUIT BREAKER: shard reconcile severely stuck after {} consecutive \
+                             launches, consider manual intervention (PUT /control/v1/tenant/{}/policy)",
+                            count,
+                            shard.tenant_shard_id.tenant_id
+                        );
+                    } else if count > RECONCILE_CIRCUIT_BREAKER_THRESHOLD && count % 1000 == 0 {
+                        tracing::error!(
+                            tenant_id=%shard.tenant_shard_id.tenant_id,
+                            shard_id=%shard.tenant_shard_id.shard_slug(),
+                            "Shard reconcile still stuck after {} consecutive launches",
+                            count
+                        );
+                    }
+                    if count >= MAX_CONSECUTIVE_RECONCILES {
+                        stuck_reconciles += 1;
+                    }
+                } else {
+                    if shard.delayed_reconcile {
+                        // Shard wanted to reconcile but for some reason couldn't.
+                        pending_reconciles += 1;
+                    }
+
+                    // Reset the counter when we don't need to launch a reconcile.
+                    let prev_count = shard.consecutive_reconciles_count;
+                    if prev_count >= MAX_CONSECUTIVE_RECONCILES {
+                        tracing::info!(
+                            tenant_id=%shard.tenant_shard_id.tenant_id,
+                            shard_id=%shard.tenant_shard_id.shard_slug(),
+                            "Shard reconcile recovered after {} consecutive launches",
+                            prev_count
+                        );
+                    }
+                    shard.consecutive_reconciles_count = 0;
+                }
             }
             // If this tenant is detached, try dropping it from memory. This is usually done
             // proactively in [`Self::process_results`], but we do it here to handle the edge
