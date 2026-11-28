@@ -249,6 +249,7 @@ async fn smoke_test() {
 async fn evict_and_wait_on_wanted_deleted() {
     // this is the runtime on which Layer spawns the blocking tasks on
     let handle = tokio::runtime::Handle::current();
+    let metrics = MetricsBaseline::new();
 
     let h = TenantHarness::create("evict_and_wait_on_wanted_deleted")
         .await
@@ -318,11 +319,11 @@ async fn evict_and_wait_on_wanted_deleted() {
 
     SpawnBlockingPoolHelper::consume_and_release_all_of_spawn_blocking_threads(&handle).await;
 
-    assert_eq!(1, LAYER_IMPL_METRICS.started_deletes.get());
-    assert_eq!(1, LAYER_IMPL_METRICS.completed_deletes.get());
-    assert_eq!(1, LAYER_IMPL_METRICS.started_evictions.get());
-    assert_eq!(1, LAYER_IMPL_METRICS.completed_evictions.get());
-    assert_eq!(0, LAYER_IMPL_METRICS.inits_cancelled.get())
+    metrics.started_deletes(1);
+    metrics.completed_deletes(1);
+    metrics.started_evictions(1);
+    metrics.completed_evictions(1);
+    metrics.inits_cancelled(0);
 }
 
 /// This test ensures we are able to read the layer while the layer eviction has been
@@ -339,6 +340,7 @@ fn read_wins_pending_eviction() {
     rt.block_on(async move {
         // this is the runtime on which Layer spawns the blocking tasks on
         let handle = tokio::runtime::Handle::current();
+        let metrics = MetricsBaseline::new();
         let h = TenantHarness::create("read_wins_pending_eviction")
             .await
             .unwrap();
@@ -378,7 +380,7 @@ fn read_wins_pending_eviction() {
         tokio::time::timeout(ADVANCE, &mut evict_and_wait)
             .await
             .expect_err("should had been a timeout since we are holding the layer resident");
-        assert_eq!(1, LAYER_IMPL_METRICS.started_evictions.get());
+        metrics.started_evictions(1);
 
         let (completion, barrier) = utils::completion::channel();
         let (arrival, arrived_at_barrier) = utils::completion::channel();
@@ -410,18 +412,11 @@ fn read_wins_pending_eviction() {
 
         // works as intended: evictions lose to "downloads"
         assert!(matches!(e, EvictionError::Downloaded), "{e:?}");
-        assert_eq!(0, LAYER_IMPL_METRICS.completed_evictions.get());
+        metrics.completed_evictions_unchanged();
 
         // this is not wrong: the eviction is technically still "on the way" as it's still queued
         // because of a failpoint
-        assert_eq!(
-            0,
-            LAYER_IMPL_METRICS
-                .cancelled_evictions
-                .values()
-                .map(|ctr| ctr.get())
-                .sum::<u64>()
-        );
+        metrics.cancelled_evictions_sum(0);
 
         drop(completion);
 
@@ -429,26 +424,16 @@ fn read_wins_pending_eviction() {
         SpawnBlockingPoolHelper::consume_and_release_all_of_spawn_blocking_threads0(&handle, 1)
             .await;
 
-        assert_eq!(0, LAYER_IMPL_METRICS.completed_evictions.get());
+        metrics.completed_evictions_unchanged();
 
         // now we finally can observe the original eviction failing
         // it would had been possible to observe it earlier, but here it is guaranteed to have
         // happened.
-        assert_eq!(
-            1,
-            LAYER_IMPL_METRICS
-                .cancelled_evictions
-                .values()
-                .map(|ctr| ctr.get())
-                .sum::<u64>()
-        );
+        metrics.cancelled_evictions_sum(1);
 
-        assert_eq!(
-            1,
-            LAYER_IMPL_METRICS.cancelled_evictions[EvictionCancelled::AlreadyReinitialized].get()
-        );
+        metrics.cancelled_evictions(EvictionCancelled::AlreadyReinitialized, 1);
 
-        assert_eq!(0, LAYER_IMPL_METRICS.inits_cancelled.get())
+        metrics.inits_cancelled(0)
     });
 }
 
@@ -479,6 +464,7 @@ fn multiple_pending_evictions_scenario(name: &'static str, in_order: bool) {
     rt.block_on(async move {
         // this is the runtime on which Layer spawns the blocking tasks on
         let handle = tokio::runtime::Handle::current();
+        let metrics = MetricsBaseline::new();
         let h = TenantHarness::create(name).await.unwrap();
         let (tenant, ctx) = h.load().await;
         let span = h.span();
@@ -516,7 +502,7 @@ fn multiple_pending_evictions_scenario(name: &'static str, in_order: bool) {
         tokio::time::timeout(ADVANCE, &mut evict_and_wait)
             .await
             .expect_err("should had been a timeout since we are holding the layer resident");
-        assert_eq!(1, LAYER_IMPL_METRICS.started_evictions.get());
+        metrics.started_evictions(1);
 
         let (completion1, barrier) = utils::completion::channel();
         let mut completion1 = Some(completion1);
@@ -551,20 +537,13 @@ fn multiple_pending_evictions_scenario(name: &'static str, in_order: bool) {
 
         // works as intended: evictions lose to "downloads"
         assert!(matches!(e, EvictionError::Downloaded), "{e:?}");
-        assert_eq!(0, LAYER_IMPL_METRICS.completed_evictions.get());
+        metrics.completed_evictions_unchanged();
 
         // this is not wrong: the eviction is technically still "on the way" as it's still queued
         // because of a failpoint
-        assert_eq!(
-            0,
-            LAYER_IMPL_METRICS
-                .cancelled_evictions
-                .values()
-                .map(|ctr| ctr.get())
-                .sum::<u64>()
-        );
+        metrics.cancelled_evictions_sum(0);
 
-        assert_eq!(0, LAYER_IMPL_METRICS.completed_evictions.get());
+        metrics.completed_evictions_unchanged();
 
         // configure another failpoint for the second eviction -- evictions are per initialization,
         // so now that we've reinitialized the inner, we get to run two of them at the same time.
@@ -584,13 +563,11 @@ fn multiple_pending_evictions_scenario(name: &'static str, in_order: bool) {
 
         arrived_at_barrier.wait().await;
 
-        assert_eq!(2, LAYER_IMPL_METRICS.started_evictions.get());
+        metrics.started_evictions(2);
 
         let mut release_earlier_eviction = |expected_reason| {
-            assert_eq!(
-                0,
-                LAYER_IMPL_METRICS.cancelled_evictions[expected_reason].get(),
-            );
+            let metrics = &metrics;
+            metrics.cancelled_evictions(expected_reason, 0);
 
             drop(completion1.take().unwrap());
 
@@ -603,10 +580,7 @@ fn multiple_pending_evictions_scenario(name: &'static str, in_order: bool) {
                 )
                 .await;
 
-                assert_eq!(
-                    1,
-                    LAYER_IMPL_METRICS.cancelled_evictions[expected_reason].get(),
-                );
+                metrics.cancelled_evictions(expected_reason, 1);
             }
         };
 
@@ -629,19 +603,12 @@ fn multiple_pending_evictions_scenario(name: &'static str, in_order: bool) {
             .expect("eviction goes through now that spawn_blocking is unclogged")
             .expect("eviction should succeed, because version matches");
 
-        assert_eq!(1, LAYER_IMPL_METRICS.completed_evictions.get());
+        metrics.completed_evictions(1);
 
         // ensure the cancelled are unchanged
-        assert_eq!(
-            1,
-            LAYER_IMPL_METRICS
-                .cancelled_evictions
-                .values()
-                .map(|ctr| ctr.get())
-                .sum::<u64>()
-        );
+        metrics.cancelled_evictions_sum(1);
 
-        assert_eq!(0, LAYER_IMPL_METRICS.inits_cancelled.get())
+        metrics.inits_cancelled(0)
     });
 }
 
@@ -854,6 +821,7 @@ async fn eviction_cancellation_on_drop() {
 
     // this is the runtime on which Layer spawns the blocking tasks on
     let handle = tokio::runtime::Handle::current();
+    let mut metrics = Some(MetricsBaseline::new());
 
     let h = TenantHarness::create("eviction_cancellation_on_drop")
         .await
@@ -924,8 +892,9 @@ async fn eviction_cancellation_on_drop() {
                 .expect_err("should had been a timeout since we are holding the layer resident");
         }
 
+        let m = metrics.take().unwrap();
         // 1 == we only evict one of the layers
-        assert_eq!(1, LAYER_IMPL_METRICS.started_evictions.get());
+        m.started_evictions(if evict { 1 } else { 0 });
 
         drop(resident);
 
@@ -934,10 +903,8 @@ async fn eviction_cancellation_on_drop() {
 
         SpawnBlockingPoolHelper::consume_and_release_all_of_spawn_blocking_threads(&handle).await;
 
-        assert_eq!(
-            1,
-            LAYER_IMPL_METRICS.cancelled_evictions[EvictionCancelled::LayerGone].get()
-        );
+        m.cancelled_evictions(EvictionCancelled::LayerGone, if evict { 1 } else { 0 });
+        metrics = Some(m);
     }
 }
 
@@ -950,6 +917,99 @@ fn layer_size() {
     assert_eq!(size_of::<PersistentLayerDesc>(), 104);
     assert_eq!(size_of::<LayerInner>(), 296);
     // it also has the utf8 path
+}
+
+/// `LAYER_IMPL_METRICS` is a process-global static: counters accumulate across tests, so
+/// absolute-value assertions are only correct in a fresh process. `MetricsBaseline` snapshots
+/// the relevant counters at test start and provides delta-based assertions so tests remain
+/// independent of execution order and of each other.
+struct MetricsBaseline {
+    started_evictions: u64,
+    completed_evictions: u64,
+    cancelled_evictions_sum: u64,
+    cancelled_evictions: enum_map::EnumMap<EvictionCancelled, u64>,
+    started_deletes: u64,
+    completed_deletes: u64,
+    inits_cancelled: u64,
+}
+
+impl MetricsBaseline {
+    fn new() -> Self {
+        let m = &LAYER_IMPL_METRICS;
+        MetricsBaseline {
+            started_evictions: m.started_evictions.get(),
+            completed_evictions: m.completed_evictions.get(),
+            cancelled_evictions_sum: m
+                .cancelled_evictions
+                .values()
+                .map(|ctr| ctr.get())
+                .sum(),
+            cancelled_evictions: m
+                .cancelled_evictions
+                .map(|ctr| ctr.get())
+                .collect(),
+            started_deletes: m.started_deletes.get(),
+            completed_deletes: m.completed_deletes.get(),
+            inits_cancelled: m.inits_cancelled.get(),
+        }
+    }
+
+    fn started_evictions(&self, expected: u64) {
+        assert_eq!(
+            self.started_evictions + expected,
+            LAYER_IMPL_METRICS.started_evictions.get()
+        );
+    }
+
+    fn completed_evictions(&self, expected: u64) {
+        assert_eq!(
+            self.completed_evictions + expected,
+            LAYER_IMPL_METRICS.completed_evictions.get()
+        );
+    }
+
+    fn completed_evictions_unchanged(&self) {
+        self.completed_evictions(0);
+    }
+
+    fn cancelled_evictions_sum(&self, expected: u64) {
+        assert_eq!(
+            self.cancelled_evictions_sum + expected,
+            LAYER_IMPL_METRICS
+                .cancelled_evictions
+                .values()
+                .map(|ctr| ctr.get())
+                .sum::<u64>()
+        );
+    }
+
+    fn cancelled_evictions(&self, reason: EvictionCancelled, expected: u64) {
+        assert_eq!(
+            self.cancelled_evictions[reason] + expected,
+            LAYER_IMPL_METRICS.cancelled_evictions[reason].get()
+        );
+    }
+
+    fn started_deletes(&self, expected: u64) {
+        assert_eq!(
+            self.started_deletes + expected,
+            LAYER_IMPL_METRICS.started_deletes.get()
+        );
+    }
+
+    fn completed_deletes(&self, expected: u64) {
+        assert_eq!(
+            self.completed_deletes + expected,
+            LAYER_IMPL_METRICS.completed_deletes.get()
+        );
+    }
+
+    fn inits_cancelled(&self, expected: u64) {
+        assert_eq!(
+            self.inits_cancelled + expected,
+            LAYER_IMPL_METRICS.inits_cancelled.get()
+        );
+    }
 }
 
 struct SpawnBlockingPoolHelper {

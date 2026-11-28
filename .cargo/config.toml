@@ -1,3 +1,14 @@
+[net]
+# Fetch git dependencies via the git CLI so git's credential.helper and
+# insteadOf rewrites apply (libgit2 ignores both).
+git-fetch-with-cli = true
+
+[source.crates-io]
+replace-with = "mirror"
+
+[source.mirror]
+registry = "sparse+http://mirrors.tools.huawei.com/cargo/"
+
 [build]
 # This is only present for local builds, as it will be overridden
 # by the RUSTDOCFLAGS env var in CI.

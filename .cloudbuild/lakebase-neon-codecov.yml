@@ -1,0 +1,100 @@
+version: '2.0'
+
+# CodeCov 独立流水线入口（与产品镜像构建 lakebase-neon.yml 完全分开，单独注册入口）。
+# 不区分架构：构建机是什么架构，就在上面直接跑 cargo test + grcov。
+# 仿照 RustGrcovDemo/build/build_codecov.yml 的结构（README 3.3 节同款模板）。
+
+params:
+  # 测试模式: inc=增量(只跑变更文件模块), full=全量(跑变更crate全部测试)
+  - name: CODECOV_TEST_MODE
+    value: inc
+
+env:
+  resource:
+    type: docker
+    image: kweecr05.his.huawei.com:80/ecr-build-green202/cbu_cloudbuild_euler2.10_x86_cs8.0:1.0.9
+    mode: toolbox
+    class: 16U32G
+    pool: cloudbuild-docker-public-cloud-gz-green-service-x86-32u128g
+  cache:
+    # 只用 workspace cache。binary cache 恢复 .cargo/registry/index/ 不完整，
+    # 导致每次 "Updating mirror index"（2 分钟）。workspace cache 恢复更完整。
+    - type: workspace
+
+steps:
+  PRE_BUILD:
+    # 主仓库 checkout。用普通 checkout（不带 ${{ CID_REPO_URL }} 变量），
+    # 因为 CodeCCP-DT 插件触发时不注入 CID_REPO_URL / CID_REPO_BRANCH，
+    # 用普通 checkout 让云龙自动用触发源的 repo/branch（push 用源分支，MR 用源分支）。
+    # 仿照 RustGrcovDemo/build/build_codecov.yml 的 PRE_BUILD 写法。
+    # submodule=false：跳过 4 个 PG vendor submodule（vendor/postgres-v14/v15/v16/v17）。
+    # 这 4 个 submodule 是 PG 完整仓库（每个几百 MB），全量拉取 16 分钟，但 CodeCov
+    # 不需要它们——PG 头文件由 build_codecov.sh 用 docker run 从 build-tools 镜像提取。
+    # vendor submodule 只被 Makefile/pgindent/postgres.mk/test_runner 引用（产品构建用），
+    # cargo test 的 build_codecov.sh 不依赖 vendor/。
+    - checkout:
+        depth: 0
+        path: .
+        submodule: false
+    # 4 个 neon fork 仓库（cargo test 的 git 依赖），用 codehub checkout 到 ./code/
+    # （与产品构建流水线 lakebase-neon-x86.yml 同款做法）。build_codecov.sh 里用
+    # file:// insteadOf 重定向，避免 cargo 直接从 GitHub clone（构建机无公网/无 GitHub 认证）。
+    - codehub:
+        url: https://codehub-dg-g.huawei.com/opensourcecenter/neondatabase/rust-postgres.git
+        branch: neon
+        path: ./code/rust-postgres
+    - codehub:
+        url: https://codehub-dg-g.huawei.com/opensourcecenter/neondatabase/azure-sdk-for-rust.git
+        branch: neon
+        path: ./code/azure-sdk-for-rust
+    - codehub:
+        url: https://codehub-dg-g.huawei.com/opensourcecenter/neondatabase/tokio-epoll-uring.git
+        branch: main
+        path: ./code/tokio-epoll-uring
+    - codehub:
+        url: https://codehub-dg-g.huawei.com/opensourcecenter/neondatabase/framed-websockets.git
+        branch: main
+        path: ./code/framed-websockets
+    # PG v17 源码（浅克隆，只需 catalog/pg_control.h 等头文件定义正确的 CheckPoint 结构）
+    # build-tools 镜像的 postgresql-devel RPM 版本可能不是 v17，CheckPoint 缺 wal_level 字段
+    - codehub:
+        url: https://codehub-dg-g.huawei.com/opensourcecenter/neondatabase/postgres.git
+        branch: huawei/cbu/aidatalake/REL_17_STABLE_neon
+        path: ./vendor/postgres-v17
+
+  BUILD:
+    # 只跑 build_codecov.sh：复用构建机预装 Rust + 装 grcov，跑 cargo test + grcov。
+    # 仿照 RustGrcovDemo/build_codecov.sh 的做法（不用 Docker 容器，构建机当前用户天然有写权限）。
+    # 不跑 .build_config/lakebase-neon/build.sh（产品镜像构建），节省几十分钟到一小时。
+    - build_execute:
+        command: |-
+          export CODECOV_TEST_MODE=${CODECOV_TEST_MODE}
+          bash build_codecov.sh
+        check:
+          auto: true
+          mode: sync
+          dangerouscmd:
+            command: set proxy,git clone,bin/scp,bin/curl,bin/wget,bin/ssh,bin/mount,bin/rsync
+
+  POST_BUILD:
+    # curl 拉取 codecov.sh（配置 ID 2115712406494642178）并执行上传。
+    # 仿照 RustGrcovDemo/.cloudbuild/build.yml 的 POST_BUILD 段。
+    - sh:
+        command: |-
+          echo "[codecov] will exec test and upload to codeCov ENV_SERVICE_NAME is ${ENV_SERVICE_NAME}"
+          cd ${WORKSPACE}
+          ls Coverage-Report target/debug/coverage 2>/dev/null || true
+          curl -k "https://codecov.rnd.huawei.com/rest/codecov/freeExecShell/getShContent/2115712406494642178" -o codecov.sh
+          # 修复 branchDiffCoverReport 数据全 0 问题：
+          # codecov.sh 的 branchDiffReportHandle 函数里 --compare-branch=${codecov_diff_compare_branch}，
+          # 而 codecov_diff_compare_branch 在 codecov.sh line 47 写为 ${codecov_diff_compare_branch}（依赖外部环境变量注入），
+          # 伏羲流水线 MR 触发未注入该变量，导致 diff-cover 找不到比较基准，输出 "No lines with coverage information in this diff"，
+          # 平台 branchDiffCoverReport.lineTotal/Cover/Miss 全 0。
+          # 修复：把 ${codecov_diff_compare_branch} 替换成 origin/${branch}（codecov.sh 顶层有 codecov_branch=${branch}，
+          # branch 是 codecov.sh 调用时传入的，在 branchDiffReportHandle 函数内可见）。
+          # 注意 sed 只替换 branch_diff_cover_rust 那一行，不影响 diff_cover_rust（diffCoverReportHandle 已有自己的 compare_branch 计算）。
+          sed -i 's|--compare-branch=${codecov_diff_compare_branch} --html-report branch_diff_cover_rust|--compare-branch=origin/${branch} --html-report branch_diff_cover_rust|' codecov.sh
+          # 同时把上传参数 diffBranch=${codecov_diff_compare_branch} 也填上，让平台记录正确的目标分支
+          sed -i 's|diffBranch=${codecov_diff_compare_branch}|diffBranch=origin/${branch}|' codecov.sh
+          grep -nE "compare-branch|compare_branch|diffBranch" codecov.sh | head -10
+          bash -x codecov.sh
