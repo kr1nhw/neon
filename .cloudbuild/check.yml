@@ -1,0 +1,224 @@
+version: 2.0
+
+# tool_params：关联工具参数（平台范例 wiki/4643074 的结构）。
+# 页面错误提示反复指向 tool_params；steps 的 sh 需要与工具关联才会执行。
+tool_params:
+  clippy: {}
+
+# CodeCheck 门禁配置（codecheck gate 专用）。
+#
+# 作用：给 codecheck 容器补 git 凭据，让 clippy 拉取 Cargo.toml 里的
+# CodeHub 私有 git 依赖（rust-postgres / azure-sdk-for-rust /
+# tokio-epoll-uring / framed-websockets）能通过认证。
+#
+# 背景：codecheck 容器无 credential.helper、无 ~/.git-credentials，
+# cargo（即使走 git-fetch-with-cli）拉私有仓库报 401：
+#   "failed to authenticate when downloading repository"
+#   "could not read Username for 'https://codehub-g.huawei.com'"
+#
+# 机制：codecheck 执行前跑 pre_codecheck 步骤，写入 store 型凭据，
+# 之后 clippy 的 `git fetch` 命中 ~/.git-credentials 自动带上认证。
+#
+# ${username} / ${password_or_access_token} 为 CodeCheck 触发时注入的
+# 仓库凭据变量（平台提供）；如平台未注入，需要在流水线参数里显式配置。
+#
+# 注意：仓库被 checkout 到 job 工作区的 code/ 子目录，本脚本里所有
+# git / Cargo 文件操作都必须带 code/ 前缀（或先 cd code）。
+# 所有 echo 的引号必须逐行成对闭合，CodeCheck 平台会把此脚本拼成
+# 单个 script.sh 执行，任何不闭合引号都会导致 exit code 2。
+
+steps:
+  pre_codecheck:
+    - checkout
+    - sh:
+        command: |
+          set -x
+          # 路径探测：CodeCheck 可能以任意 cwd 执行此脚本。
+          # 用 find 定位 checkout 出的仓库（Cargo.toml + storage_broker/ 并存的目录）。
+          REPO_DIR="$(pwd)"
+          if [ ! -f Cargo.toml ] && [ -d code/Cargo.toml ] 2>/dev/null || [ -f code/Cargo.toml ]; then REPO_DIR="$(pwd)/code"; fi
+          echo "[pre_codecheck] SCRIPT EXECUTED, repo at: ${REPO_DIR}"
+          # === 诊断（放最前，全部容错不中断）：确认容器实际代码版本 ===
+          echo "[pre_codecheck] pwd=$(pwd)"
+          echo "[pre_codecheck] code dir: $(ls -d code 2>/dev/null || echo NO_CODE_DIR)"
+          echo "[pre_codecheck] HEAD commit: $(git -C code rev-parse HEAD 2>/dev/null || echo NO_GIT)"
+          echo "[pre_codecheck] git branch: $(git -C code rev-parse --abbrev-ref HEAD 2>/dev/null || echo NO_BRANCH)"
+          echo "[pre_codecheck] Cargo.toml rust-postgres line: $(grep -m1 'postgres = { git' code/Cargo.toml 2>/dev/null || echo NOT_FOUND)"
+          echo "[pre_codecheck] Cargo.lock tokio-postgres source: $(grep -A1 'name = .tokio-postgres.' code/Cargo.lock 2>/dev/null | grep source= || echo NOT_FOUND)"
+          echo "[pre_codecheck] credentials before: exists=$([ -f $HOME/.git-credentials ] && echo yes || echo no)"
+          # === 凭据与配置 ===
+          git config --global http.sslverify false
+          git config --global credential.helper store
+          # 关闭 xtrace 再写凭据，避免 token 明文进构建日志
+          set +x
+          printf 'https://%s:%s@codehub-g.huawei.com\n' "${username}" "${password_or_access_token}" > "$HOME/.git-credentials"
+          printf 'https://%s:%s@codehub-dg-g.huawei.com\n' "${username}" "${password_or_access_token}" >> "$HOME/.git-credentials"
+          chmod 600 "$HOME/.git-credentials"
+          set -x
+          # === 凭据有效性探测（11/28 轮实测：平台注入的凭据被 401 拒绝，
+          # clippy 拉依赖与 submodule 双双 Authentication failed。提前探测
+          # 两个域名，让凭据失效在 pre_codecheck 阶段就有明确报错，不用
+          # 等 clippy 深处才暴露。探测失败不中断（也可能是瞬时网络问题），
+          # 但日志会给出明确结论。 ===
+          if git ls-remote https://codehub-g.huawei.com/opensourcecenter/neondatabase/rust-postgres.git HEAD >/dev/null 2>&1; then
+            echo '[pre_codecheck] credential probe codehub-g: OK'
+          else
+            echo '[pre_codecheck] credential probe codehub-g: FAILED - injected username/token rejected (401), update pipeline credential'
+          fi
+          if git ls-remote https://codehub-dg-g.huawei.com/opensourcecenter/neondatabase/postgres.git HEAD >/dev/null 2>&1; then
+            echo '[pre_codecheck] credential probe codehub-dg-g: OK'
+          else
+            echo '[pre_codecheck] credential probe codehub-dg-g: FAILED - injected username/token rejected (401), update pipeline credential'
+          fi
+          # === 清理 cargo git 缓存（注意 * 不能加引号，否则 glob 不展开） ===
+          rm -rf "$HOME"/.cargo/git/db/* "$HOME"/.cargo/git/checkouts/* 2>/dev/null || true
+          echo "[pre_codecheck] credentials after: lines=$(wc -l < "$HOME/.git-credentials" 2>/dev/null || echo 0)"
+          # === URL 改写：门禁 get_change_files 会把工作区 reset 回目标分支，
+          # 其 Cargo.toml/Cargo.lock 仍指向 github.com（内网不可达，clippy
+          # 拉依赖必失败）。这里统一改写为 codehub 内网镜像；幂等：已是
+          # 镜像地址则无改动。Cargo.lock 记录的 revision（如 rust-postgres
+          # #f3cf448f）在镜像仓同一 revision 存在，替换 URL 后仍锁同一提交。
+          sed -i 's|github.com/neondatabase/|codehub-g.huawei.com/opensourcecenter/neondatabase/|g' code/Cargo.toml code/Cargo.lock
+          echo "[pre_codecheck] Cargo.toml rust-postgres after rewrite: $(grep -m1 'postgres = { git' code/Cargo.toml 2>/dev/null || echo NOT_FOUND)"
+          echo "[pre_codecheck] Cargo.lock github refs left: $(grep -c 'github.com/neondatabase' code/Cargo.lock 2>/dev/null || echo 0)"
+          # === cargo 全局配置（写执行机 ~/.cargo/config.toml，reset 打不掉）：
+          # 1) git-fetch-with-cli：cargo 默认的 libgit2 不走 credential
+          #    helper，私有镜像会 401；走 git CLI 才能命中上面写入的
+          #    store 凭据。
+          # 2) crates.io 镜像替换：目标分支的 code/.cargo/config.toml 没有
+          #    [source] 镜像配置（reset 后），cargo 直连 index.crates.io
+          #    超时；这里把 crates.io 指到内网 sparse 镜像，index 和
+          #    crate 包都从内网拉。用 > 整体覆盖而非追加，避免重复段。
+          # 3) [env] PROTOC / POSTGRES_INSTALL_DIR：实测 pre_codecheck 与
+          #    clippy 子任务只有 $HOME 跨阶段共享（git 凭据、本配置都生效，
+          #    /usr/local/bin 不生效）。PROTOC 见下方 protoc 段；后者给
+          #    postgres_ffi/walproposer 的 build.rs 指定 PG 头文件位置
+          #    （见下方 PG 头文件段）。
+          PROTOC_HOME_DIR="$HOME/.cargo/protoc"
+          PROTOC_BIN="$PROTOC_HOME_DIR/bin/protoc"
+          POSTGRES_INSTALL_DIR="$HOME/pg_install"
+          mkdir -p "$HOME/.cargo"
+          printf '[net]\ngit-fetch-with-cli = true\n\n[source.crates-io]\nreplace-with = "mirror"\n\n[source.mirror]\nregistry = "sparse+http://mirrors.tools.huawei.com/cargo/"\n\n[env]\nPROTOC = "%s"\nPROTOC_INCLUDE = "%s"\nPOSTGRES_INSTALL_DIR = "%s"\n' "$PROTOC_BIN" "$PROTOC_HOME_DIR/include" "$POSTGRES_INSTALL_DIR" > "$HOME/.cargo/config.toml"
+          echo "[pre_codecheck] ~/.cargo/config.toml written: $(wc -l < "$HOME/.cargo/config.toml" 2>/dev/null || echo 0) lines"
+          # === protoc：storage_broker 等 crate 的 build.rs（tonic_build）需要 protoc。
+          # 安装到 $HOME/.cargo/protoc（zip 自带 bin/ + include/ 布局，protoc
+          # 按 ../include 相对路径找内置 .proto）；若系统已有 protoc 则直接
+          # 复制过来；兜底再放一份到 /usr/local/bin。
+          if [ ! -x "$PROTOC_BIN" ]; then
+            if command -v protoc >/dev/null 2>&1; then
+              echo '[pre_codecheck] system protoc found, copying into cargo home'
+              mkdir -p "$PROTOC_HOME_DIR/bin"
+              cp "$(command -v protoc)" "$PROTOC_BIN" 2>/dev/null || true
+            else
+              PROTOC_ARCH="$(uname -m | sed 's/aarch64/aarch_64/g')"
+              curl -fsSLk "https://cmc.cloudartifact.szv.dragon.tools.huawei.com/artifactory/opensource_general/protobuf/v25.1/package/protoc-25.1-linux-${PROTOC_ARCH}.zip" -o /tmp/protoc.zip && echo '[pre_codecheck] protoc downloaded'
+              mkdir -p "$PROTOC_HOME_DIR" /usr/local/bin 2>/dev/null || true
+              unzip -oq /tmp/protoc.zip -d "$PROTOC_HOME_DIR" 2>/dev/null
+              chmod +x "$PROTOC_BIN" 2>/dev/null || true
+              cp "$PROTOC_BIN" /usr/local/bin/protoc 2>/dev/null || true
+              rm -f /tmp/protoc.zip
+            fi
+          fi
+          [ -x "$PROTOC_BIN" ] && echo "[pre_codecheck] protoc ready: $("$PROTOC_BIN" --version)" || echo '[pre_codecheck] protoc NOT installed'
+          echo "[pre_codecheck] cargo config PROTOC line: $(grep PROTOC "$HOME/.cargo/config.toml" 2>/dev/null || echo NO_PROTOC_LINE)"
+          # === PostgreSQL server 头文件：postgres_ffi / walproposer 的 build.rs
+          # （bindgen）需要 pg_install/v14..v17/include/postgresql/server。
+          # pg_install 是构建产物不在仓库里；vendor/postgres-vXX 是 submodule
+          # （指向 codehub-dg-g，凭据上文已写入）。配方与仓库根 build_codecov.sh
+          # 的 codecov CI 相同：只 configure + make -C src/include install 出
+          # v17 头文件，v14/v15/v16 符号链接到 v17（bindgen 只读头文件，
+          # 无需完整编译 PG）。POSTGRES_INSTALL_DIR 已写入 cargo [env]。
+          echo "[pre_codecheck] vendor pg17 entries: $(ls code/vendor/postgres-v17 2>/dev/null | wc -l)"
+          if [ ! -f "$POSTGRES_INSTALL_DIR/v17/include/postgresql/server/c.h" ]; then
+            if [ ! -f code/vendor/postgres-v17/src/include/postgres.h ]; then
+              echo '[pre_codecheck] vendor/postgres-v17 empty, updating submodule'
+              git -C code submodule update --init --depth 1 vendor/postgres-v17 2>&1 | tail -5 || true
+            fi
+            if [ -f code/vendor/postgres-v17/src/include/postgres.h ]; then
+              PG_SRC_DIR="$(pwd)/code/vendor/postgres-v17"
+              PG_BUILD_DIR="$HOME/pg-build/v17"
+              mkdir -p "$HOME/.local/bin" "$PG_BUILD_DIR" "$POSTGRES_INSTALL_DIR"
+              # PG configure 在 git 源码上强制要求 bison/flex 存在（header-only
+              # 构建用不到它们），造假脚本骗过 configure 检查（codecov CI 同款）。
+              printf '#!/bin/sh\ncase "$1" in\n  -V|--version) echo "bison (GNU Bison) 3.7.4" ;;\n  *) exit 0 ;;\nesac\n' > "$HOME/.local/bin/bison"
+              # PGAC_PATH_FLEX 真实探测：1) --version 可执行；2) flex -t
+              # conftest.l 的 STDOUT 里要含 FLEX_SCANNER 字符串（-t 表示
+              # 生成代码打到标准输出）；3) 版本号 >= 2.5.35。假脚本按此伪装。
+              printf '#!/bin/sh\ncase "$1" in\n  --version|-V) echo "flex 2.6.4" ;;\n  -t) echo "#define FLEX_SCANNER 1" ;;\n  *) [ -n "$1" ] && echo "/* fake */" > lex.yy.c ;;\nesac\nexit 0\n' > "$HOME/.local/bin/flex"
+              chmod +x "$HOME/.local/bin/bison" "$HOME/.local/bin/flex"
+              PATH="$HOME/.local/bin:$PATH"
+              if [ ! -f "$PG_SRC_DIR/configure" ]; then
+                echo '[pre_codecheck] generating configure via autoreconf'
+                ( cd "$PG_SRC_DIR" && autoreconf -i ) 2>&1 | tail -3 || true
+              fi
+              if [ -f "$PG_SRC_DIR/configure" ]; then
+                ( cd "$PG_BUILD_DIR" && "$PG_SRC_DIR/configure" CFLAGS="-O1" --prefix="$POSTGRES_INSTALL_DIR/v17" --without-icu --without-readline --without-zlib ) 2>&1 | tail -20 || true
+                ( cd "$PG_BUILD_DIR" && make -j8 -C src/include install ) 2>&1 | tail -10 || true
+              else
+                echo '[pre_codecheck] configure unavailable (autoreconf missing?)'
+              fi
+              for ver in v14 v15 v16; do
+                [ -e "$POSTGRES_INSTALL_DIR/$ver" ] || ln -s v17 "$POSTGRES_INSTALL_DIR/$ver"
+              done
+            else
+              echo '[pre_codecheck] vendor/postgres-v17 unavailable, cannot build headers'
+            fi
+          fi
+          echo "[pre_codecheck] pg_install c.h: $(ls "$POSTGRES_INSTALL_DIR"/v17/include/postgresql/server/c.h 2>/dev/null || echo MISSING)"
+          echo "[pre_codecheck] libclang probe: $(ldconfig -p 2>/dev/null | grep -m1 libclang || echo NOT_IN_LDCONFIG)"
+          echo "[pre_codecheck] cc probe: $(command -v cc || command -v gcc || echo NO_CC)"
+          # === libclang：bindgen（postgres_ffi / walproposer）解析 C 头文件必需
+          # （上次实测 clippy stderr：Unable to find libclang，yum 需 root 失败）。
+          # 获取顺序：1) 系统 ldconfig / 常见目录已有；2) 从华为 pypi 镜像
+          # pip install libclang 包（wheel 自带 libclang.so，--user 纯用户态，
+          # 不需要 root）；3) sudo -n yum 兜底。找到后把所在目录追加进
+          # ~/.cargo/config.toml（[env] 是最后一个 section，追加键值对即归属
+          # 该表，TOML 合法），cargo 会把 LIBCLANG_PATH 注入 bindgen 的
+          # build.rs 进程。
+          LIBCLANG_SO="$(ldconfig -p 2>/dev/null | grep -m1 'libclang.*[.]so' | sed -e 's|.*=> ||' -e 's| *$||' || true)"
+          if [ -z "$LIBCLANG_SO" ] || [ ! -f "$LIBCLANG_SO" ]; then
+            LIBCLANG_SO="$(find /usr/local /usr/lib /usr/lib64 /opt "$HOME/.local" -maxdepth 6 -name 'libclang.so*' -o -name 'libclang-*.so*' 2>/dev/null | head -1)"
+          fi
+          if [ -z "$LIBCLANG_SO" ] || [ ! -f "$LIBCLANG_SO" ]; then
+            echo '[pre_codecheck] trying pip install libclang from huawei pypi mirror'
+            python3 -m pip install --user --index-url http://mirrors.tools.huawei.com/pypi/simple --trusted-host mirrors.tools.huawei.com libclang 2>&1 | tail -3 || true
+            LIBCLANG_SO="$(find "$HOME/.local" -maxdepth 8 -name 'libclang.so*' -o -name 'libclang-*.so*' 2>/dev/null | head -1)"
+          fi
+          if [ -z "$LIBCLANG_SO" ] || [ ! -f "$LIBCLANG_SO" ]; then
+            sudo -n yum install -y clang-libs 2>&1 | tail -3 || true
+            LIBCLANG_SO="$(ldconfig -p 2>/dev/null | grep -m1 'libclang.*[.]so' | sed -e 's|.*=> ||' -e 's| *$||' || true)"
+          fi
+          if [ -n "$LIBCLANG_SO" ] && [ -f "$LIBCLANG_SO" ]; then
+            echo "[pre_codecheck] libclang found at: ${LIBCLANG_SO}"
+            printf 'LIBCLANG_PATH = "%s"\n' "$(dirname "$LIBCLANG_SO")" >> "$HOME/.cargo/config.toml"
+            echo "[pre_codecheck] cargo config LIBCLANG line: $(grep LIBCLANG_PATH "$HOME/.cargo/config.toml" 2>/dev/null || echo NO_LIBCLANG_LINE)"
+          else
+            echo '[pre_codecheck] libclang NOT found anywhere'
+          fi
+          # === clang 编译器内置头（stddef.h / stdarg.h / stdbool.h /
+          # float.h / limits.h 等随编译器发行、不在 /usr/include 的头）：
+          # pip 的 libclang wheel 只带 libclang.so 不带 clang resource
+          # 目录，clang 解析 glibc 头时 fatal error: 'stddef.h' or
+          # 'limits.h' file not found（15:29 / 15:44 轮实测）。GCC 7.3
+          # 自带同款头（基于 __SIZE_TYPE__ 等预定义宏，clang 同样预定义）。
+          # 两个入口：-isystem（排在 /usr/include 前，普通 include 命中）
+          # + -idirafter（排在所有系统目录之后——glibc limits.h 结尾的
+          # #include_next <limits.h> 从 /usr/include 往后找，需要这个
+          # 位置上有 limits.h 接住，GCC 的 include-fixed 目录就是为此
+          # 设计的）。通过 BINDGEN_EXTRA_CLANG_ARGS 注入，bindgen 会把
+          # 参数追加给 clang。
+          GCC_BUILTIN_INC="$(dirname "$(find /opt/buildtools/gcc-7.3.0 /usr/lib/gcc -name stddef.h 2>/dev/null | head -1)" 2>/dev/null || true)"
+          if [ -n "$GCC_BUILTIN_INC" ] && [ -f "$GCC_BUILTIN_INC/stddef.h" ]; then
+            GCC_ROOT="$(dirname "$GCC_BUILTIN_INC")"
+            GCC_INC_AFTER="$GCC_BUILTIN_INC"
+            if [ -f "$GCC_ROOT/include-fixed/limits.h" ]; then
+              GCC_INC_AFTER="$GCC_ROOT/include-fixed"
+            fi
+            echo "[pre_codecheck] gcc builtin include dir: ${GCC_BUILTIN_INC}"
+            echo "[pre_codecheck] gcc include-after dir: ${GCC_INC_AFTER}"
+            printf 'BINDGEN_EXTRA_CLANG_ARGS = "-isystem %s -idirafter %s"\n' "$GCC_BUILTIN_INC" "$GCC_INC_AFTER" >> "$HOME/.cargo/config.toml"
+            echo "[pre_codecheck] cargo config BINDGEN line: $(grep BINDGEN_EXTRA_CLANG_ARGS "$HOME/.cargo/config.toml" 2>/dev/null || echo NO_BINDGEN_LINE)"
+          else
+            echo '[pre_codecheck] gcc builtin include dir NOT found, bindgen may hit stddef.h error'
+          fi
+        effect_tool: clippy

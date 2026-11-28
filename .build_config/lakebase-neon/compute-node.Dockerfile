@@ -1825,10 +1825,10 @@ USER root
 COPY . .
 
 COPY /code /opt/neon-git-deps/
-RUN git config --global url."file:///opt/neon-git-deps/rust-postgres".insteadOf "https://github.com/neondatabase/rust-postgres.git" && \
-    git config --global url."file:///opt/neon-git-deps/azure-sdk-for-rust".insteadOf "https://github.com/neondatabase/azure-sdk-for-rust.git" && \
-    git config --global url."file:///opt/neon-git-deps/tokio-epoll-uring".insteadOf "https://github.com/neondatabase/tokio-epoll-uring.git" && \
-    git config --global url."file:///opt/neon-git-deps/framed-websockets".insteadOf "https://github.com/neondatabase/framed-websockets"
+RUN git config --global url."file:///opt/neon-git-deps/rust-postgres".insteadOf "https://codehub-g.huawei.com/opensourcecenter/neondatabase/rust-postgres.git" && \
+    git config --global url."file:///opt/neon-git-deps/azure-sdk-for-rust".insteadOf "https://codehub-g.huawei.com/opensourcecenter/neondatabase/azure-sdk-for-rust.git" && \
+    git config --global url."file:///opt/neon-git-deps/tokio-epoll-uring".insteadOf "https://codehub-g.huawei.com/opensourcecenter/neondatabase/tokio-epoll-uring.git" && \
+    git config --global url."file:///opt/neon-git-deps/framed-websockets".insteadOf "https://codehub-g.huawei.com/opensourcecenter/neondatabase/framed-websockets.git"
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 
 # Re-apply cargo mirror config (overwritten by COPY above) and set up git insteadOf
@@ -1941,10 +1941,10 @@ ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 
 RUN mkdir -p /home/nonroot/.cargo && \
     echo -e "[source.crates-io]\nreplace-with = 'mirror'\n\n[source.mirror]\nregistry = \"sparse+http://mirrors.tools.huawei.com/cargo/\"\n\n[net]\ngit-fetch-with-cli = true\n\n[http]\nssl-check = false" > /home/nonroot/.cargo/config.toml && \
-    git config --global url."file:///opt/neon-git-deps/rust-postgres".insteadOf "https://github.com/neondatabase/rust-postgres.git" && \
-    git config --global url."file:///opt/neon-git-deps/azure-sdk-for-rust".insteadOf "https://github.com/neondatabase/azure-sdk-for-rust.git" && \
-    git config --global url."file:///opt/neon-git-deps/tokio-epoll-uring".insteadOf "https://github.com/neondatabase/tokio-epoll-uring.git" && \
-    git config --global url."file:///opt/neon-git-deps/framed-websockets".insteadOf "https://github.com/neondatabase/framed-websockets" && \
+    git config --global url."file:///opt/neon-git-deps/rust-postgres".insteadOf "https://codehub-g.huawei.com/opensourcecenter/neondatabase/rust-postgres.git" && \
+    git config --global url."file:///opt/neon-git-deps/azure-sdk-for-rust".insteadOf "https://codehub-g.huawei.com/opensourcecenter/neondatabase/azure-sdk-for-rust.git" && \
+    git config --global url."file:///opt/neon-git-deps/tokio-epoll-uring".insteadOf "https://codehub-g.huawei.com/opensourcecenter/neondatabase/tokio-epoll-uring.git" && \
+    git config --global url."file:///opt/neon-git-deps/framed-websockets".insteadOf "https://codehub-g.huawei.com/opensourcecenter/neondatabase/framed-websockets.git" && \
     echo "[compute-tools] CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}" && \
     CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" RUST_BACKTRACE=full cargo build --profile release-line-debug-size-lto --bin compute_ctl --bin fast_import --bin local_proxy && \
     mkdir target-bin && \

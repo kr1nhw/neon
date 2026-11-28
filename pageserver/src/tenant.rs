@@ -9612,6 +9612,9 @@ mod tests {
             timeline.get_remote_consistent_lsn_projected()
         );
 
+        // 清理 failpoint，避免泄漏到后续测试（其他测试的 freeze_and_flush 会触发）
+        fail::remove("flush-layer-before-update-remote-consistent-lsn");
+
         Ok(())
     }
 

@@ -1330,9 +1330,13 @@ fn xml_escape(s: &str) -> String {
 }
 
 #[cfg(test)]
+#[allow(unsafe_code)] // 测试代码用 std::env::set_var/remove_var 设置测试环境变量，
+                     // Rust 2024 edition 下这两个函数是 unsafe，需要 unsafe 包裹。
+                     // 但 lib.rs 有 #![deny(unsafe_code)]，这里 allow 覆盖只对测试模块生效。
 mod tests {
     use super::{xml_escape, ObsCredentials, PodIdentityResponse, should_refresh};
     use std::time::{Duration, SystemTime};
+    use serial_test::serial;
 
     #[test]
     fn xml_escape_predefined_chars() {
@@ -1413,9 +1417,9 @@ mod tests {
         let resp: PodIdentityResponse = serde_json::from_str(SAMPLE_POD_IDENTITY_JSON).unwrap();
         let dt = chrono::DateTime::parse_from_rfc3339(&resp.credentials.expiration);
         assert!(dt.is_ok(), "expiration must parse as RFC 3339");
-        // 2026-08-24T12:32:11.539Z -> Unix epoch seconds 1787569931 (the 539ms is fractional).
+        // 2026-08-24T12:32:11.539Z -> Unix epoch seconds 1787574731 (the 539ms is fractional).
         let dt = dt.unwrap();
-        assert_eq!(dt.timestamp(), 1787569931);
+        assert_eq!(dt.timestamp(), 1787574731);
     }
 
     // ---------
@@ -1478,7 +1482,7 @@ mod tests {
                 .map(|k| (*k, std::env::var(k).ok()))
                 .collect();
             for k in keys {
-                std::env::remove_var(k);
+                unsafe { std::env::remove_var(k); }
             }
             Self {
                 keys: keys.to_vec(),
@@ -1491,14 +1495,15 @@ mod tests {
         fn drop(&mut self) {
             for (k, v) in &self.saved {
                 match v {
-                    Some(val) => std::env::set_var(k, val),
-                    None => std::env::remove_var(k),
+                    Some(val) => unsafe { std::env::set_var(k, val) },
+                    None => unsafe { std::env::remove_var(k) },
                 }
             }
             let _ = &self.keys; // suppress unused warning if no keys
         }
     }
 
+    #[serial]
     #[test]
     fn static_env_credentials_from_env() {
         let _g = EnvGuard::new(&[
@@ -1506,9 +1511,9 @@ mod tests {
             "OBS_SECRET_ACCESS_KEY",
             "OBS_SECURITY_TOKEN",
         ]);
-        std::env::set_var("OBS_ACCESS_KEY_ID", "AKID_EXAMPLE");
-        std::env::set_var("OBS_SECRET_ACCESS_KEY", "SK_EXAMPLE");
-        std::env::set_var("OBS_SECURITY_TOKEN", "STS_EXAMPLE");
+        unsafe { std::env::set_var("OBS_ACCESS_KEY_ID", "AKID_EXAMPLE"); }
+        unsafe { std::env::set_var("OBS_SECRET_ACCESS_KEY", "SK_EXAMPLE"); }
+        unsafe { std::env::set_var("OBS_SECURITY_TOKEN", "STS_EXAMPLE"); }
 
         let creds = super::StaticEnvCredentials::from_env()
             .expect("static credentials must construct from env");
@@ -1518,6 +1523,7 @@ mod tests {
         assert_eq!(got.security_token.as_deref(), Some("STS_EXAMPLE"));
     }
 
+    #[serial]
     #[test]
     fn static_env_credentials_missing_required_var() {
         let _g = EnvGuard::new(&[
@@ -1526,11 +1532,12 @@ mod tests {
             "OBS_SECURITY_TOKEN",
         ]);
         // Only set the secret; access key id is missing -> error.
-        std::env::set_var("OBS_SECRET_ACCESS_KEY", "SK_EXAMPLE");
+        unsafe { std::env::set_var("OBS_SECRET_ACCESS_KEY", "SK_EXAMPLE"); }
         let res = super::StaticEnvCredentials::from_env();
         assert!(res.is_err(), "missing OBS_ACCESS_KEY_ID must surface as error");
     }
 
+    #[serial]
     #[test]
     fn static_env_credentials_optional_security_token() {
         let _g = EnvGuard::new(&[
@@ -1538,8 +1545,8 @@ mod tests {
             "OBS_SECRET_ACCESS_KEY",
             "OBS_SECURITY_TOKEN",
         ]);
-        std::env::set_var("OBS_ACCESS_KEY_ID", "AKID_EXAMPLE");
-        std::env::set_var("OBS_SECRET_ACCESS_KEY", "SK_EXAMPLE");
+        unsafe { std::env::set_var("OBS_ACCESS_KEY_ID", "AKID_EXAMPLE"); }
+        unsafe { std::env::set_var("OBS_SECRET_ACCESS_KEY", "SK_EXAMPLE"); }
         // OBS_SECURITY_TOKEN is unset.
 
         let creds = super::StaticEnvCredentials::from_env()
@@ -1551,6 +1558,7 @@ mod tests {
     // Provider auto-detection
     // ---------
 
+    #[serial]
     #[test]
     fn pick_provider_chooses_pod_identity_when_uri_set() {
         let _g = EnvGuard::new(&[
@@ -1563,14 +1571,16 @@ mod tests {
         // Pod Identity env vars present: pick_credential_provider must
         // succeed (PodIdentityCredentials::from_env just stores env values;
         // it does not fetch). It does not matter that the endpoint is fake.
-        std::env::set_var(
-            "HC_CONTAINER_CREDENTIALS_FULL_URI",
-            "http://169.254.170.23:3230/v1/credentials",
-        );
-        std::env::set_var(
-            "HC_CONTAINER_AUTHORIZATION_TOKEN_FILE",
-            "/var/run/secrets/service.cce.pods/serviceaccount/cce-pod-identity-token",
-        );
+        unsafe {
+            std::env::set_var(
+                "HC_CONTAINER_CREDENTIALS_FULL_URI",
+                "http://169.254.170.23:3230/v1/credentials",
+            );
+            std::env::set_var(
+                "HC_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+                "/var/run/secrets/service.cce.pods/serviceaccount/cce-pod-identity-token",
+            );
+        }
         let provider = super::pick_credential_provider()
             .expect("provider must construct with Pod Identity env vars");
         // Confirm by behavior: get_credentials will fail (no real endpoint),
@@ -1587,6 +1597,7 @@ mod tests {
         drop(provider);
     }
 
+    #[serial]
     #[test]
     fn pick_provider_chooses_static_when_pod_identity_unset() {
         let _g = EnvGuard::new(&[
@@ -1596,8 +1607,8 @@ mod tests {
             "OBS_SECRET_ACCESS_KEY",
             "OBS_SECURITY_TOKEN",
         ]);
-        std::env::set_var("OBS_ACCESS_KEY_ID", "AKID_EXAMPLE");
-        std::env::set_var("OBS_SECRET_ACCESS_KEY", "SK_EXAMPLE");
+        unsafe { std::env::set_var("OBS_ACCESS_KEY_ID", "AKID_EXAMPLE"); }
+        unsafe { std::env::set_var("OBS_SECRET_ACCESS_KEY", "SK_EXAMPLE"); }
 
         let provider = super::pick_credential_provider()
             .expect("static provider must construct when OBS_* env vars are set and Pod Identity env vars are absent");
@@ -1607,6 +1618,7 @@ mod tests {
         assert_eq!(creds.secret_access_key, "SK_EXAMPLE");
     }
 
+    #[serial]
     #[test]
     fn pick_provider_errors_when_no_credential_source() {
         let _g = EnvGuard::new(&[
