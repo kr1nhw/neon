@@ -147,6 +147,7 @@ pub(crate) struct TenantShard {
     /// Used by [`crate::service::Service::reconcile_all`] to apply exponential backoff to
     /// shards whose reconciles keep failing, so that stuck shards don't retry at the full
     /// background period cadence and keep the storage controller overloaded.
+    #[serde(skip)]
     pub(crate) last_reconcile_launch_at: Option<Instant>,
 
     /// If we have a pending compute notification that for some reason we weren't able to send,
