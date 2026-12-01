@@ -347,6 +347,16 @@ steps:
               submodule: true
               submodule_with_remote: false
               path: ./code/pg_textsearch
+          # pgvectorscale：改为直接从代码仓检出源码（原先用 artget 拉
+          # /3rd/neon/pgvectorscale-huawei-cbu-aidatalake-26.8.1.tar.gz 源码包）。
+          # 仓库根下的 pgvectorscale/ 子目录就是 pgrx crate，与源码包解包后布局一致。
+          # 切换时分支 HEAD：a62760cf8fb10cd2708045b89964164c281262da
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/timescale/pgvectorscale.git
+              branch: huawei/cbu/aidatalake/26.12.0
+              submodule: false
+              submodule_with_remote: false
+              path: ./code/pgvectorscale
           - hwcloud_artifact:
               action: download
           - artget:
@@ -366,8 +376,7 @@ steps:
                                 /3rd/safeint/SafeInt-3.0.28.zip|/3rd/utf8-range/utf8_range-72c943dea2b9240cd09efde15191e144bc7c7d38.zip|\
                                 /3rd/fxdiv/FXdiv-63058eff77e11aa15bf531df5dd34395ec3017c8.zip|/3rd/psimd/psimd-072586a71b55b7f8c584153d223e95687148a900.zip|\
                                 /3rd/pthreadpool/pthreadpool-4fe0e1e183925bf8cfa6aae24237e724a96479b8.zip|/3rd/cpuinfo/cpuinfo-959002f82d7962a473d8bf301845f2af720e0aa4.zip|\
-                                /3rd/xnnpack/XNNPACK-0da379fc4808f9601faef392352018c741c0f297.zip|/3rd/protobuf/protoc-21.12-linux-x86_64.zip|/3rd/protobuf/protoc-21.12-linux-aarch_64.zip|\
-                                /3rd/neon/pgvectorscale-huawei-cbu-aidatalake-26.8.1.tar.gz"
+                                /3rd/xnnpack/XNNPACK-0da379fc4808f9601faef392352018c741c0f297.zip|/3rd/protobuf/protoc-21.12-linux-x86_64.zip|/3rd/protobuf/protoc-21.12-linux-aarch_64.zip"
     - when:
         condition: IMAGE_TYPE == 'build_tool'
         steps:
