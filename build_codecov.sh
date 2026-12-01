@@ -570,6 +570,11 @@ end_time=$(date +%s.%3N)
 diff_all=$(awk "BEGIN {print $end_time - $start_time}")
 case "$diff_all" in .*) diff_all="0$diff_all";; esac
 
+# 无 crate 变更时主动跳过测试（上方分支），日志里不会有测试输出，
+# 属正常情况而非编译失败——校验只对真正执行过 cargo test 的场景生效。
+if [ -z "$CARGO_TEST_CMD" ]; then
+  echo "[codecov] cargo test skipped (no crate changed), treating as success"
+else
 if ! grep -qE "running [0-9]+ tests|test result:" Coverage-Report/unit_test_log.txt; then
   echo "[codecov] ERROR: cargo test did not produce test output (likely compile error)." >&2
   tail -30 Coverage-Report/unit_test_log.txt >&2
@@ -585,6 +590,7 @@ if ! grep -qE "running [0-9]+ tests|test result:" Coverage-Report/unit_test_log.
 ENDJSON
   echo "[codecov] ERROR: compile failure. Exiting." >&2
   exit 1
+fi
 fi
 echo "[codecov] cargo test exited with code $TEST_EXIT_CODE"
 
