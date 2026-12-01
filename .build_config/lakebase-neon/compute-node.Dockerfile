@@ -1389,16 +1389,13 @@ RUN \
 
 USER root
 WORKDIR /ext-src
-# pgvectorscale source tarball pulled via artget (lakebase-neon-*.yml artget step)
-# into 3rd/. The tarball's top-level dir is the versioned name
-# (pgvectorscale-huawei-cbu-aidatalake-26.8.1), which --strip-components=1 drops;
-# the repo root then provides the pgvectorscale/ crate (Cargo.toml), same layout
-# as the previous codehub checkout. No sha256 check: package comes from the
-# internal artifact repo and the yml list pins the exact version.
-COPY 3rd/pgvectorscale-huawei-cbu-aidatalake-26.8.1.tar.gz ./
-RUN mkdir pgvectorscale-src && \
-    tar xzf pgvectorscale-huawei-cbu-aidatalake-26.8.1.tar.gz --strip-components=1 -C pgvectorscale-src && \
-    test -d pgvectorscale-src/pgvectorscale && \
+# pgvectorscale 源码由 cloudbuild 的 codehub step 直接检出到 code/pgvectorscale
+# （分支 huawei/cbu/aidatalake/26.12.0，见 lakebase-neon-*.yml），不再用 artget
+# 拉 /3rd/neon/pgvectorscale-huawei-cbu-aidatalake-26.8.1.tar.gz 源码包。
+# 仓库根下的 pgvectorscale/ 子目录就是 pgrx crate（Cargo.toml），与原来解包后的
+# 布局一致，所以下面的构建步骤不用改。
+COPY code/pgvectorscale ./pgvectorscale-src
+RUN test -d pgvectorscale-src/pgvectorscale && \
     test -f pgvectorscale-src/pgvectorscale/Cargo.toml
 ENV CARGO_TARGET_DIR=/opt/pgrx-target-0.16
 RUN \
