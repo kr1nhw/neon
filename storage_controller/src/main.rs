@@ -18,6 +18,7 @@ use storage_controller::metrics::preinitialize_metrics;
 use storage_controller::persistence::Persistence;
 use storage_controller::service::chaos_injector::ChaosInjector;
 use storage_controller::service::feature_flag::FeatureFlagService;
+use storage_controller::compute_hook::{ComputeHookMode, ComputeHookPayload};
 use storage_controller::service::{
     Config, HEARTBEAT_INTERVAL_DEFAULT, LONG_RECONCILE_THRESHOLD_DEFAULT,
     MAX_OFFLINE_INTERVAL_DEFAULT, MAX_WARMING_UP_INTERVAL_DEFAULT,
@@ -116,8 +117,33 @@ struct Cli {
     /// URL to jobserver (lakebase-admin) for notify-safekeepers (SK changes + compute hot-push).
     /// Used to satisfy other business needs (SK change notification + compute walproposer restart).
     /// If this is None, falls back to `control_plane_url` for backwards compatibility.
+    ///
+    /// SDD-20261207001 module D: in `--compute-hook-mode=trigger` this URL is
+    /// the target of the unified `PUT /internal/compute/reconfigure-trigger`
+    /// endpoint (all notification types) and is required in strict mode.
     #[arg(long)]
     jobserver_url: Option<String>,
+
+    /// SDD-20261207001 module D: how compute hook notifications are delivered.
+    /// `legacy` (default): notify-attach goes to `--ops-url`, notify-safekeepers
+    /// to `--jobserver-url`.  `trigger`: every notification is converted to a
+    /// unified trigger request to `{--jobserver-url}/internal/compute/reconfigure-trigger`,
+    /// where the jobserver owns mirror writes and compute hot-push.
+    #[arg(long, default_value = "legacy")]
+    compute_hook_mode: ComputeHookMode,
+
+    /// SDD-20261207001 module D: inline the full assignments payload (same
+    /// aggregate as `GET /control/v1/tenant/{id}/assignments`) in trigger
+    /// requests, instead of letting the jobserver refetch it.  Default `on`
+    /// (T-胖); `off` is the escape hatch back to thin requests.
+    #[arg(long, default_value = "on")]
+    compute_hook_payload: ComputeHookPayload,
+
+    /// SDD-20261207001 §6.11 + 决策⑤: fast exponential-backoff attempts for
+    /// trigger deliveries before degrading to the slow aging ladder
+    /// (5min/15min/60min cap) that never gives up.
+    #[arg(long, default_value_t = 5)]
+    compute_hook_trigger_fast_attempts: u32,
 
     /// URL to control plane storage API prefix.  Used as the fallback target when
     /// `ops_url` / `jobserver_url` are not configured (backwards compatibility).
@@ -455,6 +481,18 @@ async fn async_main() -> anyhow::Result<()> {
                  storage controller can fetch plaintext DEKs on demand from the management plane"
             );
         }
+        StrictMode::Strict
+            if matches!(args.compute_hook_mode, ComputeHookMode::Trigger)
+                && args.jobserver_url.is_none() =>
+        {
+            // SDD-20261207001 module D: the unified trigger endpoint only lives on
+            // the jobserver, and `control_plane_url` fallback targets a storage API
+            // prefix that doesn't carry it -- require an explicit jobserver URL.
+            anyhow::bail!(
+                "`--jobserver-url` is required in strict mode when \
+                 `--compute-hook-mode` is trigger.  This is only permitted in `--dev` mode"
+            );
+        }
         StrictMode::Strict => {
             tracing::info!("Starting in strict mode: configuration is OK.")
         }
@@ -466,6 +504,18 @@ async fn async_main() -> anyhow::Result<()> {
     let ssl_ca_certs =
         storage_controller::load_root_cas(args.ssl_ca_file.as_deref().map(|p| p.as_std_path()))
             .await?;
+
+    // SDD-20261207001 module D: in trigger mode, refuse to start when the
+    // jobserver's reconfigure-trigger endpoint is unreachable (strict-style
+    // fail-fast: notifications that could never be delivered should not queue).
+    if matches!(args.compute_hook_mode, ComputeHookMode::Trigger) {
+        let jobserver_base = args
+            .jobserver_url
+            .as_deref()
+            .or(args.control_plane_url.as_deref())
+            .expect("strict mode validated jobserver_url; dev mode falls back to control_plane_url");
+        storage_controller::compute_hook::ping_reconfigure_trigger(jobserver_base).await?;
+    }
 
     let posthog_config = if let Ok(json) = std::env::var(POSTHOG_CONFIG_ENV) {
         let res: Result<PostHogConfig, _> = serde_json::from_str(&json);
@@ -491,6 +541,9 @@ async fn async_main() -> anyhow::Result<()> {
         ops_url: args.ops_url,
         jobserver_url: args.jobserver_url,
         control_plane_url: args.control_plane_url,
+        compute_hook_mode: args.compute_hook_mode,
+        compute_hook_payload: args.compute_hook_payload,
+        compute_hook_trigger_fast_attempts: args.compute_hook_trigger_fast_attempts,
         max_offline_interval: args
             .max_offline_interval
             .map(humantime::Duration::into)
