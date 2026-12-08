@@ -170,15 +170,16 @@ pub enum ScShardStatus {
     Pending,
 }
 
-/// Safekeeper membership for the timelines of a tenant, from the same
-/// in-memory state that backs the storage controller's notify-safekeepers
-/// callbacks.
+/// Safekeeper membership for the timelines of a tenant.  SDD-20261207001
+/// 决策⑥: assembled by the storage controller from the storcon database
+/// (`timelines` rows joined with the safekeeper registry), not from the
+/// notify-safekeepers callback state.
 #[derive(Serialize, Deserialize, Debug)]
 pub struct ScSafekeeperSet {
     pub timelines: Vec<ScTimelineMembers>,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct ScTimelineMembers {
     pub timeline_id: TimelineId,
     /// Safekeeper consensus generation.

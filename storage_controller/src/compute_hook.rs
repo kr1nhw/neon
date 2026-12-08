@@ -8,7 +8,6 @@ use control_plane::endpoint::ComputeControlPlane;
 use control_plane::local_env::LocalEnv;
 use futures::StreamExt;
 use hyper::StatusCode;
-use pageserver_api::controller_api::ScTimelineMembers;
 use pageserver_api::shard::{ShardStripeSize, TenantShardId};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, info_span};
@@ -37,9 +36,10 @@ const NOTIFY_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const API_CONCURRENCY: usize = 32;
 
 /// PG protocol port appended to safekeeper connstrings in
-/// [`ComputeHook::snapshot_timelines`].  `SafekeeperInfo` only carries the
-/// hostname (no port), so SC and the lakebase admin side (SK_PG_PORT, 5454)
-/// must agree on this constant.  SDD-20261207001 module A.
+/// [`crate::service::timeline_members_from_persistence`].  The safekeeper
+/// registry rows only carry the hostname (no port), so SC and the lakebase
+/// admin side (SK_PG_PORT, 5454) must agree on this constant.
+/// SDD-20261207001 module A / 决策⑥.
 pub(crate) const SAFEKEEPER_PG_PORT: u16 = 5454;
 
 /// Error type for attempts to call into the control plane compute notification hook
@@ -131,19 +131,6 @@ impl ComputeHook {
         if self.payload_source.set(source).is_err() {
             tracing::warn!("Compute hook payload source already installed, ignoring");
         }
-    }
-
-    /// SDD-20261207001 module A: snapshot the safekeeper membership state of a
-    /// tenant, for serving `GET /control/v1/tenant/{tenant_id}/assignments`.
-    /// This reads the same in-memory state that the notify-safekeepers
-    /// callbacks send from, so the aggregate endpoint and the callbacks cannot
-    /// disagree.
-    ///
-    /// Lock ordering: the `timelines` mutex is a leaf lock -- callers must not
-    /// hold any other lock (in particular the Service state lock) while
-    /// calling this.
-    pub(crate) fn snapshot_timelines(&self, tenant: TenantId) -> Vec<ScTimelineMembers> {
-        timeline_members_snapshot(&self.timelines.lock().unwrap(), tenant)
     }
 
     /// For test environments: use neon_local's LocalEnv to update compute
@@ -303,9 +290,12 @@ impl ComputeHook {
             .ok_or_else(|| NotifyError::Fatal(StatusCode::SERVICE_UNAVAILABLE))?;
 
         let payload = if self.config.compute_hook_payload.is_on() {
-            self.payload_source
-                .get()
-                .and_then(|source| source(tenant_id, timeline_id))
+            match self.payload_source.get() {
+                // SDD-20261207001 决策⑥: the aggregate reads the storcon
+                // database, so sourcing the inline payload is async.
+                Some(source) => source(tenant_id, timeline_id).await,
+                None => None,
+            }
         } else {
             None
         };
@@ -383,16 +373,6 @@ impl ComputeHook {
         };
 
         timeline.maybe_send(ttid, None)
-    }
-
-    /// SDD-20261207001 test fixture support: seed safekeeper membership for a
-    /// timeline through the same insertion path [`Self::notify_safekeepers`]
-    /// uses, without triggering a delivery.
-    #[cfg(test)]
-    pub(crate) fn insert_timeline_for_test(&self, safekeepers_update: SafekeepersUpdate) {
-        // The prepare result carries whether a notification is pending:
-        // fixtures only want the state installed, so drop it.
-        drop(self.notify_safekeepers_prepare(safekeepers_update));
     }
 
     async fn notify_execute<M: ApiMethod>(
@@ -658,40 +638,6 @@ impl ComputeHook {
             }
         }
     }
-}
-
-/// Build the safekeeper membership snapshot for one tenant.  Kept as a free
-/// function so tests can exercise it without constructing a full
-/// [`ComputeHook`] (which requires a [`crate::service::Config`]).
-fn timeline_members_snapshot(
-    timelines: &HashMap<TenantTimelineId, ComputeHookTimeline>,
-    tenant: TenantId,
-) -> Vec<ScTimelineMembers> {
-    timelines
-        .iter()
-        .filter(|(ttid, _)| ttid.tenant_id == tenant)
-        .map(|(ttid, tl)| ScTimelineMembers {
-            timeline_id: ttid.timeline_id,
-            generation: u64::from(tl.generation.into_inner()),
-            // The compute hook only carries the last applied membership:
-            // two-phase changes become visible here when they take effect.
-            status: "active".to_string(),
-            members: tl.safekeepers.iter().map(|sk| sk.id.to_string()).collect(),
-            connstrings: tl
-                .safekeepers
-                .iter()
-                .map(|sk| {
-                    // Mirror the admin-side convention: a missing hostname
-                    // becomes "unknown" rather than failing the response.
-                    format!(
-                        "{}:{}",
-                        sk.hostname.as_deref().unwrap_or("unknown"),
-                        SAFEKEEPER_PG_PORT
-                    )
-                })
-                .collect(),
-        })
-        .collect()
 }
 
 #[cfg(test)]

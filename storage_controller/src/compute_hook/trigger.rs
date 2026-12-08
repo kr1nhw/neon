@@ -71,8 +71,18 @@ pub(super) struct TriggerRequest {
 /// is on: the same aggregate that serves `GET /control/v1/tenant/{id}/assignments`
 /// (module A's `Service::tenant_assignments`), installed post-construction by
 /// `Service` to avoid a circular Arc.
-pub(crate) type PayloadSource =
-    Arc<dyn Fn(TenantId, Option<TimelineId>) -> Option<ScTenantAssignments> + Send + Sync>;
+///
+/// SDD-20261207001 决策⑥: the aggregate reads the storcon database (safekeeper
+/// timeline membership is durable there, complete from the moment of timeline
+/// creation), so the source is async and returns a boxed future.
+pub(crate) type PayloadSource = Arc<
+    dyn Fn(
+            TenantId,
+            Option<TimelineId>,
+        ) -> futures::future::BoxFuture<'static, Option<ScTenantAssignments>>
+        + Send
+        + Sync,
+>;
 
 /// Compute the full URL of the reconfigure-trigger endpoint from a base URL.
 pub(super) fn trigger_endpoint_url(base_url: &str) -> String {

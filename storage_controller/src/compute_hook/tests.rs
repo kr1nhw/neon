@@ -7,60 +7,6 @@ use utils::id::{NodeId, TenantId, TimelineId};
 use super::request::{NotifyAttachRequest, NotifyAttachRequestShard, NotifySafekeepersRequest};
 use super::*;
 
-#[test]
-fn snapshot_timelines_membership_and_tenant_filter() {
-    let tenant_a = TenantId::generate();
-    let tenant_b = TenantId::generate();
-    let timeline_1 = TimelineId::generate();
-
-    let mut timelines = HashMap::new();
-    timelines.insert(
-        TenantTimelineId::new(tenant_a, timeline_1),
-        ComputeHookTimeline::new(
-            SafekeeperGeneration::new(7),
-            vec![
-                SafekeeperInfo {
-                    id: NodeId(1),
-                    hostname: Some("sk-1.example.com".to_string()),
-                },
-                // A safekeeper registered without a hostname: the admin-side
-                // convention substitutes "unknown" in connstrings.
-                SafekeeperInfo {
-                    id: NodeId(2),
-                    hostname: None,
-                },
-            ],
-        ),
-    );
-    timelines.insert(
-        TenantTimelineId::new(tenant_b, TimelineId::generate()),
-        ComputeHookTimeline::new(
-            SafekeeperGeneration::new(3),
-            vec![SafekeeperInfo {
-                id: NodeId(3),
-                hostname: Some("sk-3.example.com".to_string()),
-            }],
-        ),
-    );
-
-    let snap = timeline_members_snapshot(&timelines, tenant_a);
-    assert_eq!(snap.len(), 1);
-    assert_eq!(snap[0].timeline_id, timeline_1);
-    assert_eq!(snap[0].generation, 7);
-    assert_eq!(snap[0].status, "active");
-    assert_eq!(snap[0].members, vec!["1".to_string(), "2".to_string()]);
-    assert_eq!(
-        snap[0].connstrings,
-        vec![
-            "sk-1.example.com:5454".to_string(),
-            "unknown:5454".to_string(),
-        ]
-    );
-
-    // A tenant with no timelines snapshots to empty
-    assert!(timeline_members_snapshot(&timelines, TenantId::generate()).is_empty());
-}
-
 /// Wire contract for the admin-domain client (`ScAssignmentsResponse`):
 /// snake_case field names, `node_id`/`generation` as numbers, `shard_id` in
 /// the `<tenant-hex>-<NNCC>` string form the Java side parses, and flat
@@ -69,29 +15,12 @@ fn snapshot_timelines_membership_and_tenant_filter() {
 fn sc_assignments_json_contract() {
     use pageserver_api::controller_api::{
         ScPlacements, ScSafekeeperSet, ScShard, ScShardStatus, ScTenantAssignments,
+        ScTimelineMembers,
     };
     use pageserver_api::models::ShardParameters;
 
     let tenant = TenantId::from([0xab; 16]);
     let timeline = TimelineId::from([0xcd; 16]);
-
-    let mut timelines = HashMap::new();
-    timelines.insert(
-        TenantTimelineId::new(tenant, timeline),
-        ComputeHookTimeline::new(
-            SafekeeperGeneration::new(7),
-            vec![
-                SafekeeperInfo {
-                    id: NodeId(1),
-                    hostname: Some("sk-1.example.com".to_string()),
-                },
-                SafekeeperInfo {
-                    id: NodeId(2),
-                    hostname: None,
-                },
-            ],
-        ),
-    );
 
     let payload = ScTenantAssignments {
         tenant_id: tenant,
@@ -128,7 +57,19 @@ fn sc_assignments_json_contract() {
             ],
         },
         safekeepers: ScSafekeeperSet {
-            timelines: timeline_members_snapshot(&timelines, tenant),
+            // Literal member list (the aggregate's persistence mapping lives
+            // behind 决策⑥'s TimelineMembershipSource): one registered sk and
+            // one with the "unknown" hostname convention.
+            timelines: vec![ScTimelineMembers {
+                timeline_id: timeline,
+                generation: 7,
+                status: "active".to_string(),
+                members: vec!["1".to_string(), "2".to_string()],
+                connstrings: vec![
+                    "sk-1.example.com:5454".to_string(),
+                    "unknown:5454".to_string(),
+                ],
+            }],
         },
     };
 
@@ -723,7 +664,9 @@ async fn notify_execute_trigger_mode_inlines_payload_when_on() {
     .unwrap();
 
     let expected = serde_json::to_value(sample_payload(tenant)).unwrap();
-    hook.set_payload_source(Arc::new(move |_t, _tl| Some(sample_payload(tenant))));
+    hook.set_payload_source(Arc::new(move |_t, _tl| {
+        Box::pin(futures::future::ready(Some(sample_payload(tenant))))
+    }));
 
     let result = hook
         .notify_execute(&tenants, send_result, &CancellationToken::new())
@@ -947,43 +890,6 @@ fn timeline_update_and_maybe_send_paths() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
-fn snapshot_timelines_method_reads_hook_state() -> anyhow::Result<()> {
-    let hook = ComputeHook::new(trigger_hook_config(
-        ComputeHookMode::Legacy,
-        ComputeHookPayload::Off,
-        None,
-        None,
-    ))?;
-    let tenant = TenantId::generate();
-    let timeline = TimelineId::generate();
-
-    // Seed membership the same way notify_safekeepers does, without delivery.
-    hook.notify_safekeepers_prepare(SafekeepersUpdate {
-        tenant_id: tenant,
-        timeline_id: timeline,
-        generation: SafekeeperGeneration::new(4),
-        safekeepers: vec![SafekeeperInfo {
-            id: NodeId(3),
-            hostname: Some("sk-3.example.com".to_string()),
-        }],
-    });
-
-    let snap = hook.snapshot_timelines(tenant);
-    assert_eq!(snap.len(), 1);
-    assert_eq!(snap[0].timeline_id, timeline);
-    assert_eq!(snap[0].generation, 4);
-    assert_eq!(snap[0].members, vec!["3".to_string()]);
-    assert_eq!(
-        snap[0].connstrings,
-        vec!["sk-3.example.com:5454".to_string()]
-    );
-
-    // Tenants without timeline state snapshot to empty.
-    assert!(hook.snapshot_timelines(TenantId::generate()).is_empty());
-    Ok(())
-}
-
 #[tokio::test]
 async fn notify_safekeepers_legacy_routes_to_jobserver_url() {
     let (addr, received, server) = spawn_mock_server("200 OK").await;
@@ -1105,8 +1011,10 @@ async fn set_payload_source_first_writer_wins() {
 
     // First install wins; the second is ignored with a warning.
     let expected = serde_json::to_value(payload(tenant)).unwrap();
-    hook.set_payload_source(Arc::new(move |t, _tl| Some(payload(t))));
-    hook.set_payload_source(Arc::new(|_t, _tl| None));
+    hook.set_payload_source(Arc::new(move |t, _tl| {
+        Box::pin(futures::future::ready(Some(payload(t))))
+    }));
+    hook.set_payload_source(Arc::new(|_t, _tl| Box::pin(futures::future::ready(None))));
 
     let result = hook
         .notify_execute(&tenants, send_result, &CancellationToken::new())

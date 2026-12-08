@@ -1105,7 +1105,9 @@ async fn handle_tenant_assignments(
 
     json_response(
         StatusCode::OK,
-        service.tenant_assignments(tenant_id, timeline_id)?,
+        // SDD-20261207001 决策⑥: safekeeper membership comes from the storcon
+        // database, so the aggregate is async.
+        service.tenant_assignments(tenant_id, timeline_id).await?,
     )
 }
 

@@ -29,7 +29,7 @@ use pageserver_api::config::PostHogConfig;
 use pageserver_api::controller_api::{
     AvailabilityZone, MetadataHealthRecord, MetadataHealthUpdateRequest, NodeAvailability,
     NodeRegisterRequest, NodeSchedulingPolicy, NodeShard, NodeShardResponse, PlacementPolicy,
-    ScPlacements, ScSafekeeperSet, ScShard, ScShardStatus, ScTenantAssignments,
+    ScPlacements, ScSafekeeperSet, ScShard, ScShardStatus, ScTenantAssignments, ScTimelineMembers,
     ShardSchedulingPolicy, ShardsPreferredAzsRequest, ShardsPreferredAzsResponse,
     SkSchedulingPolicy, TenantCreateRequest, TenantCreateResponse, TenantCreateResponseShard,
     TenantDescribeResponse, TenantDescribeResponseShard, TenantLocateResponse, TenantPolicyRequest,
@@ -86,8 +86,8 @@ use crate::peer_client::GlobalObservedState;
 use crate::persistence::split_state::SplitState;
 use crate::persistence::{
     AbortShardSplitStatus, ControllerPersistence, DatabaseError, DatabaseResult,
-    MetadataHealthPersistence, Persistence, ShardGenerationState, TenantFilter,
-    TenantShardPersistence,
+    MetadataHealthPersistence, Persistence, ShardGenerationState, TenantFilter, TenantShardPersistence,
+    TimelinePersistence,
 };
 use crate::reconciler::{
     ReconcileError, ReconcileUnits, ReconcilerConfig, ReconcilerConfigBuilder, ReconcilerPriority,
@@ -625,11 +625,104 @@ enum InitialShardScheduleOutcome {
     ShardScheduleError(ScheduleError),
 }
 
+/// SDD-20261207001 决策⑥: source of the safekeeper timeline membership served
+/// by [`Service::tenant_assignments`] (and therefore inlined into trigger
+/// payloads, which use the same aggregate).
+///
+/// Production installs a closure over the storcon database: the `timelines`
+/// rows written by timeline creation/migration joined with the safekeeper
+/// registry for hostnames.  This is durable (survives SC restarts) and
+/// complete (a timeline is visible from the moment its creation quorum is
+/// committed), unlike the compute-hook notify cache which is only populated
+/// on membership changes -- that cache remains the state backing legacy
+/// notify callbacks and is not consulted by the aggregate.
+/// `new_for_tests` installs an in-memory closure instead.
+pub(crate) type TimelineMembershipSource = Arc<
+    dyn Fn(TenantId) -> futures::future::BoxFuture<'static, Result<Vec<ScTimelineMembers>, ApiError>>
+        + Send
+        + Sync,
+>;
+
+/// SDD-20261207001 决策⑥ (module A): assemble the safekeeper timeline
+/// membership of a tenant from the storcon database.
+///
+/// Semantics (must stay aligned with what the notify path guarantees):
+/// - only the committed membership (`sk_set`) is exposed; two-phase changes
+///   (`new_sk_set`) become visible when they take effect;
+/// - rows marked `deleted_at` are dropped;
+/// - a safekeeper absent from the registry renders as hostname `unknown`
+///   (admin-side convention) rather than failing the whole aggregate;
+/// - unparseable timeline ids (data corruption) are skipped with a warning;
+/// - output is ordered by timeline id for deterministic responses.
+async fn timeline_members_from_persistence(
+    persistence: &Arc<Persistence>,
+    tenant_id: TenantId,
+) -> Result<Vec<ScTimelineMembers>, ApiError> {
+    let rows = persistence
+        .list_timelines_for_tenant(tenant_id)
+        .await
+        .map_err(|e| ApiError::InternalServerError(anyhow::anyhow!("timelines lookup: {e}")))?;
+    let safekeepers = persistence
+        .list_safekeepers()
+        .await
+        .map_err(|e| ApiError::InternalServerError(anyhow::anyhow!("safekeeper lookup: {e}")))?;
+    let hosts: HashMap<i64, String> =
+        safekeepers.into_iter().map(|sk| (sk.id, sk.host)).collect();
+
+    Ok(map_timeline_members(rows, &hosts))
+}
+
+/// Pure row-to-DTO mapping half of [`timeline_members_from_persistence`],
+/// split out so the 决策⑥ semantics are unit-testable without a database.
+fn map_timeline_members(
+    rows: Vec<TimelinePersistence>,
+    hosts: &HashMap<i64, String>,
+) -> Vec<ScTimelineMembers> {
+    let mut timelines = Vec::new();
+    for row in rows {
+        if row.deleted_at.is_some() {
+            continue;
+        }
+        // Timeline ids are written by storcon itself; a row that no longer
+        // parses is corruption, not a client error -- skip it.
+        let Ok(timeline_id) = TimelineId::from_str(&row.timeline_id) else {
+            warn!(
+                "skipping timeline row with unparseable id {} (tenant {})",
+                row.timeline_id, row.tenant_id
+            );
+            continue;
+        };
+        // Only the committed membership is exposed; `new_sk_set` (two-phase
+        // migration) becomes visible when it is committed into `sk_set`.
+        let members: Vec<String> = row.sk_set.iter().map(|id| id.to_string()).collect();
+        let connstrings: Vec<String> = row
+            .sk_set
+            .iter()
+            .map(|id| {
+                // Mirror the admin-side convention: a safekeeper missing
+                // from the registry renders as "unknown", not an error.
+                let host = hosts.get(id).map(String::as_str).unwrap_or("unknown");
+                format!("{}:{}", host, compute_hook::SAFEKEEPER_PG_PORT)
+            })
+            .collect();
+        timelines.push(ScTimelineMembers {
+            timeline_id,
+            generation: row.generation.max(0) as u64,
+            status: "active".to_string(),
+            members,
+            connstrings,
+        });
+    }
+    timelines.sort_by_key(|tl| tl.timeline_id);
+    timelines
+}
+
 pub struct Service {
     inner: Arc<std::sync::RwLock<ServiceState>>,
     config: Config,
     persistence: Arc<Persistence>,
     compute_hook: Arc<ComputeHook>,
+    timeline_source: TimelineMembershipSource,
     result_tx: tokio::sync::mpsc::UnboundedSender<ReconcileResultRequest>,
 
     heartbeater_ps: Heartbeater<Node, PageserverState>,
@@ -921,7 +1014,9 @@ impl Service {
     /// - `nodes`: `(node_id, http_host, http_port, pg_host, pg_port)`
     /// - `shards`: `(shard id, stripe size, attached node or None, splitting)`
     ///   -- attached shards also need an entry in `nodes`.
-    /// - `timelines`: safekeeper membership seeded into the compute hook.
+    /// - `timelines`: safekeeper membership seeded into the aggregate's
+    ///   in-memory [`TimelineMembershipSource`] (决策⑥: production reads the
+    ///   storcon database, which this fixture does not contact).
     #[cfg(test)]
     pub(crate) async fn new_for_tests(
         nodes: &[(NodeId, String, u16, String, u16)],
@@ -982,14 +1077,35 @@ impl Service {
         }
 
         let compute_hook = Arc::new(ComputeHook::new(config.clone())?);
+
+        // SDD-20261207001 决策⑥: fixtures seed the aggregate's timeline
+        // source directly (the production source reads the storcon database,
+        // which `Persistence::new_unconnected` below cannot serve).
+        let mut seeded_timelines: HashMap<TenantId, Vec<ScTimelineMembers>> = HashMap::new();
         for (ttid, generation, safekeepers) in timelines {
-            compute_hook.insert_timeline_for_test(compute_hook::SafekeepersUpdate {
-                tenant_id: ttid.tenant_id,
+            seeded_timelines.entry(ttid.tenant_id).or_default().push(ScTimelineMembers {
                 timeline_id: ttid.timeline_id,
-                generation,
-                safekeepers,
+                generation: u64::from(generation.into_inner()),
+                status: "active".to_string(),
+                members: safekeepers.iter().map(|sk| sk.id.to_string()).collect(),
+                connstrings: safekeepers
+                    .iter()
+                    .map(|sk| {
+                        // Same convention as the production source: a missing
+                        // hostname renders as "unknown".
+                        format!(
+                            "{}:{}",
+                            sk.hostname.as_deref().unwrap_or("unknown"),
+                            compute_hook::SAFEKEEPER_PG_PORT
+                        )
+                    })
+                    .collect(),
             });
         }
+        let timeline_source: TimelineMembershipSource = Arc::new(move |tenant_id: TenantId| {
+            let timelines = seeded_timelines.get(&tenant_id).cloned().unwrap_or_default();
+            Box::pin(async move { Ok(timelines) })
+        });
 
         let persistence = Arc::new(
             Persistence::new_unconnected("postgres://localhost/storage_controller".to_string())
@@ -1049,6 +1165,7 @@ impl Service {
             config: config.clone(),
             persistence,
             compute_hook,
+            timeline_source,
             result_tx,
             heartbeater_ps,
             heartbeater_sk,
@@ -2586,6 +2703,19 @@ impl Service {
             &config.ssl_ca_certs,
         )?;
 
+        // SDD-20261207001 决策⑥: the assignments aggregate reads safekeeper
+        // timeline membership from the storcon database.  Install the
+        // production source; `new_for_tests` installs an in-memory one.
+        let timeline_source: TimelineMembershipSource = {
+            let persistence = persistence.clone();
+            Arc::new(move |tenant_id: TenantId| {
+                let persistence = persistence.clone();
+                Box::pin(async move {
+                    timeline_members_from_persistence(&persistence, tenant_id).await
+                })
+            })
+        };
+
         let this = Arc::new(Self {
             inner: Arc::new(std::sync::RwLock::new(ServiceState::new(
                 nodes,
@@ -2599,6 +2729,7 @@ impl Service {
             config: config.clone(),
             persistence,
             compute_hook: Arc::new(ComputeHook::new(config.clone())?),
+            timeline_source,
             result_tx,
             heartbeater_ps,
             heartbeater_sk,
@@ -2635,19 +2766,24 @@ impl Service {
             let weak = Arc::downgrade(&this);
             this.compute_hook.set_payload_source(Arc::new(
                 move |tenant_id: TenantId, timeline_id: Option<TimelineId>| {
-                    let service = weak.upgrade()?;
-                    match service.tenant_assignments(tenant_id, timeline_id) {
-                        Ok(assignments) => Some(assignments),
-                        // Unknown tenants (e.g. torn-down during teardown) fall
-                        // back to the thin request: the jobserver refetches.
-                        Err(e) => {
-                            tracing::debug!(
-                                "Trigger payload source returned no assignments for \
-                                 tenant {tenant_id}: {e}"
-                            );
-                            None
+                    // 决策⑥: the aggregate reads the storcon database, so the
+                    // source must be async: own the Weak across the await.
+                    let weak = weak.clone();
+                    Box::pin(async move {
+                        let service = weak.upgrade()?;
+                        match service.tenant_assignments(tenant_id, timeline_id).await {
+                            Ok(assignments) => Some(assignments),
+                            // Unknown tenants (e.g. torn-down during teardown) fall
+                            // back to the thin request: the jobserver refetches.
+                            Err(e) => {
+                                tracing::debug!(
+                                    "Trigger payload source returned no assignments for \
+                                     tenant {tenant_id}: {e}"
+                                );
+                                None
+                            }
                         }
-                    }
+                    })
                 },
             ));
         }
@@ -6245,7 +6381,12 @@ impl Service {
     /// fields, so that control-plane consumers (lakebase jobserver/ops) can fail
     /// closed on incomplete placements instead of speculating.  A tenant is only
     /// reported as unknown (404) when SC holds no shards for it.
-    pub(crate) fn tenant_assignments(
+    ///
+    /// 决策⑥: safekeeper membership is sourced from the storcon database via
+    /// [`TimelineMembershipSource`] (durable and complete from timeline
+    /// creation), which is why this is async; the notify cache inside the
+    /// compute hook is not consulted.
+    pub(crate) async fn tenant_assignments(
         &self,
         tenant_id: TenantId,
         timeline_filter: Option<TimelineId>,
@@ -6324,19 +6465,20 @@ impl Service {
         }
 
         if !saw_shards {
-            // A tenant's compute-hook timeline state is always torn down together
-            // with its shards, so a tenant without shards is unknown to the
-            // scheduler: distinguish this from "attached but incomplete".
+            // Timeline rows are only written for tenants that SC scheduled, so
+            // a tenant without shards is unknown to the scheduler: distinguish
+            // this from "attached but incomplete".
             return Err(ApiError::NotFound(
                 anyhow::anyhow!("No shards for this tenant ID found").into(),
             ));
         }
         let shard_params = shard_params.expect("saw_shards is true, therefore this is set");
 
-        // Safekeeper membership comes from the compute hook state: the same data
-        // source that backs notify-safekeepers callbacks.  This runs outside the
-        // ServiceState lock (the timelines mutex is a leaf lock).
-        let mut timelines = self.compute_hook.snapshot_timelines(tenant_id);
+        // Safekeeper membership comes from the storcon database (决策⑥):
+        // durable and complete from the moment of timeline creation.  Runs
+        // outside the ServiceState read lock, holding no locks across the
+        // database roundtrip.
+        let mut timelines = (self.timeline_source)(tenant_id).await?;
         if let Some(timeline_id) = timeline_filter {
             timelines.retain(|tl| tl.timeline_id == timeline_id);
         }
@@ -11407,7 +11549,7 @@ mod tests {
         )
         .await?;
 
-        let assignments = service.tenant_assignments(tenant, None)?;
+        let assignments = service.tenant_assignments(tenant, None).await?;
         assert_eq!(assignments.tenant_id, tenant);
         assert_eq!(assignments.placements.shard_params.stripe_size, DEFAULT_STRIPE_SIZE);
         assert_eq!(
@@ -11432,7 +11574,8 @@ mod tests {
         assert_eq!(detached.http_addr, "");
         assert_eq!(detached.pg_addr, "");
 
-        // Safekeeper membership mirrors the notify-safekeepers state.
+        // Safekeeper membership mirrors the seeded timeline source
+        // (决策⑥: production reads the storcon database).
         assert_eq!(assignments.safekeepers.timelines.len(), 1);
         let tl = &assignments.safekeepers.timelines[0];
         assert_eq!(tl.timeline_id, timeline);
@@ -11441,7 +11584,9 @@ mod tests {
         assert_eq!(tl.connstrings, vec!["sk-2.example.com:5454".to_string()]);
 
         // Timeline filter: a timeline_id that doesn't match filters it out.
-        let filtered = service.tenant_assignments(tenant, Some(TimelineId::generate()))?;
+        let filtered = service
+            .tenant_assignments(tenant, Some(TimelineId::generate()))
+            .await?;
         assert!(filtered.safekeepers.timelines.is_empty());
         // ...but the filter never affects placements.
         assert_eq!(filtered.placements.shards.len(), 2);
@@ -11454,7 +11599,7 @@ mod tests {
     async fn tenant_assignments_unknown_tenant_is_not_found() -> anyhow::Result<()> {
         let service = Service::new_for_tests(&[], vec![], vec![]).await?;
 
-        match service.tenant_assignments(TenantId::generate(), None) {
+        match service.tenant_assignments(TenantId::generate(), None).await {
             Err(ApiError::NotFound(_)) => Ok(()),
             other => panic!("expected NotFound, got: {other:?}"),
         }
@@ -11478,7 +11623,7 @@ mod tests {
         )
         .await?;
 
-        let assignments = service.tenant_assignments(tenant, None)?;
+        let assignments = service.tenant_assignments(tenant, None).await?;
         assert_eq!(assignments.placements.shards.len(), 1);
         assert!(matches!(
             assignments.placements.shards[0].status,
@@ -11518,12 +11663,212 @@ mod tests {
         )
         .await?;
 
-        match service.tenant_assignments(tenant, None) {
+        match service.tenant_assignments(tenant, None).await {
             Err(ApiError::BadRequest(_)) => {
                 service.detach_all_for_tests();
                 Ok(())
             }
             other => panic!("expected BadRequest, got: {other:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // SDD-20261207001 决策⑥: persistence-backed timeline membership.
+    //
+
+    /// Pure-mapping semantics, no database needed (the DB roundtrip half is
+    /// covered by the `TEST_DATABASE_URL` case below):
+    /// - `deleted_at` rows are dropped;
+    /// - the uncommitted `new_sk_set` of a two-phase change is not leaked;
+    /// - a safekeeper missing from the registry renders as hostname
+    ///   "unknown" rather than failing the aggregate;
+    /// - unparseable timeline ids are skipped;
+    /// - output is ordered by timeline id.
+    #[test]
+    fn timeline_members_mapping_semantics() {
+        use crate::persistence::LsnWrapper;
+
+        let tenant = TenantId::generate();
+        // Deterministic ids, so the sort assertion is stable.
+        let timeline_a = TimelineId::from([0x01; 16]);
+        let timeline_b = TimelineId::from([0x02; 16]);
+
+        let row = |timeline_id: String,
+                   generation: i32,
+                   sk_set: Vec<i64>,
+                   new_sk_set: Option<Vec<i64>>,
+                   deleted_at: Option<chrono::DateTime<chrono::Utc>>| {
+            TimelinePersistence {
+                tenant_id: tenant.to_string(),
+                timeline_id,
+                start_lsn: LsnWrapper(Lsn(0)),
+                generation,
+                sk_set,
+                new_sk_set,
+                cplane_notified_generation: 0,
+                deleted_at,
+                sk_set_notified_generation: 0,
+            }
+        };
+
+        // Out-of-order insertion: output must be sorted by timeline id.
+        let rows = vec![
+            row(timeline_b.to_string(), 3, vec![1], None, None),
+            row(
+                timeline_a.to_string(),
+                7,
+                vec![1, 2],
+                // Two-phase membership change in flight: must not leak into
+                // the aggregate until it is committed into sk_set.
+                Some(vec![3]),
+                None,
+            ),
+            // Tombstoned timeline: dropped.
+            row(
+                TimelineId::generate().to_string(),
+                3,
+                vec![1],
+                None,
+                Some(chrono::Utc::now()),
+            ),
+            // Corrupted timeline id: skipped with a warning.
+            row("not-a-timeline-id".to_string(), 1, vec![1], None, None),
+        ];
+
+        let mut hosts = HashMap::new();
+        hosts.insert(1i64, "sk-1.example.com".to_string());
+        // Safekeeper 2 is deliberately absent from the registry.
+
+        let members = map_timeline_members(rows, &hosts);
+        assert_eq!(members.len(), 2);
+        // Sorted by timeline id.
+        assert_eq!(members[0].timeline_id, timeline_a);
+        assert_eq!(members[0].generation, 7);
+        assert_eq!(members[0].status, "active");
+        assert_eq!(members[0].members, vec!["1".to_string(), "2".to_string()]);
+        assert_eq!(
+            members[0].connstrings,
+            vec![
+                "sk-1.example.com:5454".to_string(),
+                "unknown:5454".to_string(),
+            ]
+        );
+        assert_eq!(members[1].timeline_id, timeline_b);
+        assert_eq!(members[1].members, vec!["1".to_string()]);
+        assert_eq!(
+            members[1].connstrings,
+            vec!["sk-1.example.com:5454".to_string()]
+        );
+
+        // A tenant with no rows maps to empty.
+        assert!(map_timeline_members(Vec::new(), &hosts).is_empty());
+    }
+
+    /// Same contract as persistence.rs's DB-backed tests: skip when
+    /// `TEST_DATABASE_URL` is unset.
+    async fn timeline_test_persistence() -> Option<Arc<Persistence>> {
+        const TEST_DB_ENV: &str = "TEST_DATABASE_URL";
+        let url = match std::env::var(TEST_DB_ENV) {
+            Ok(u) if !u.is_empty() => u,
+            _ => {
+                eprintln!("skipping 决策⑥ persistence tests: {TEST_DB_ENV} not set");
+                return None;
+            }
+        };
+        let p = Persistence::new(url).await;
+        p.migration_run().await.expect("migrations must apply");
+        Some(Arc::new(p))
+    }
+
+    /// 决策⑥: the aggregate's safekeeper membership is assembled from the
+    /// storcon database -- durable across SC restarts and complete from the
+    /// moment of timeline creation.  `deleted_at` rows are dropped, the
+    /// uncommitted `new_sk_set` of a two-phase change is not leaked, and a
+    /// safekeeper missing from the registry renders as hostname "unknown"
+    /// rather than failing the aggregate.
+    #[tokio::test]
+    async fn timeline_members_from_persistence_maps_rows() -> anyhow::Result<()> {
+        use crate::persistence::{LsnWrapper, SafekeeperUpsert};
+
+        let Some(persistence) = timeline_test_persistence().await else {
+            return Ok(());
+        };
+
+        // Unique per run: insert_timeline is on-conflict-do-nothing, so a
+        // shared test database must not carry rows from previous runs.
+        let tenant = TenantId::generate();
+        let timeline_kept = TimelineId::generate();
+        let timeline_deleted = TimelineId::generate();
+
+        persistence
+            .safekeeper_upsert(SafekeeperUpsert {
+                id: 9000001,
+                region_id: "test-region".to_string(),
+                version: 1,
+                host: "sk-9000001.example.com".to_string(),
+                port: 5454,
+                active: None,
+                http_port: 7676,
+                https_port: None,
+                availability_zone_id: "test-az".to_string(),
+            })
+            .await?;
+        // Safekeeper 9000002 is deliberately NOT registered: its connstring
+        // must fall back to "unknown" instead of failing.
+
+        persistence
+            .insert_timeline(TimelinePersistence {
+                tenant_id: tenant.to_string(),
+                timeline_id: timeline_kept.to_string(),
+                start_lsn: LsnWrapper(Lsn(0)),
+                generation: 7,
+                sk_set: vec![9000001, 9000002],
+                // Two-phase membership change in flight: must not leak into
+                // the aggregate until it is committed into sk_set.
+                new_sk_set: Some(vec![9000003]),
+                cplane_notified_generation: 0,
+                deleted_at: None,
+                sk_set_notified_generation: 0,
+            })
+            .await?;
+        persistence
+            .insert_timeline(TimelinePersistence {
+                tenant_id: tenant.to_string(),
+                timeline_id: timeline_deleted.to_string(),
+                start_lsn: LsnWrapper(Lsn(0)),
+                generation: 3,
+                sk_set: vec![9000001],
+                new_sk_set: None,
+                cplane_notified_generation: 0,
+                // Tombstoned timeline: tombstones exist for reads that already
+                // hold the timeline id, not for aggregates.
+                deleted_at: Some(chrono::Utc::now()),
+                sk_set_notified_generation: 0,
+            })
+            .await?;
+
+        let members = timeline_members_from_persistence(&persistence, tenant).await?;
+        assert_eq!(members.len(), 1);
+        let tl = &members[0];
+        assert_eq!(tl.timeline_id, timeline_kept);
+        assert_eq!(tl.generation, 7);
+        assert_eq!(tl.status, "active");
+        assert_eq!(
+            tl.members,
+            vec!["9000001".to_string(), "9000002".to_string()]
+        );
+        assert_eq!(
+            tl.connstrings,
+            vec![
+                "sk-9000001.example.com:5454".to_string(),
+                "unknown:5454".to_string(),
+            ]
+        );
+
+        // A tenant with no rows aggregates to empty (aggregate level: the 404
+        // for unknown tenants comes from missing shards, not timelines).
+        let empty = timeline_members_from_persistence(&persistence, TenantId::generate()).await?;
+        assert!(empty.is_empty());
+        Ok(())
     }
 }
