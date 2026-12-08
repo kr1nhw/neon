@@ -323,7 +323,8 @@ impl ComputeHook {
             reason: M::trigger_reason(),
             payload,
         };
-        self.do_notify_trigger(&trigger_url, &trigger_request, cancel).await
+        self.do_notify_trigger(&trigger_url, &trigger_request, cancel)
+            .await
     }
 
     /// Synchronous phase: update the per-tenant state for the next intended notification

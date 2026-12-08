@@ -1134,9 +1134,18 @@ fn trigger_retry_delay_fast_then_aging_ladder() {
     assert_eq!(trigger_retry_delay(2, fast), Duration::from_millis(400));
     assert!(trigger_retry_delay(3, fast) < trigger_retry_delay(4, fast));
     // Ladder: 5min, 15min, then the 60min cap forever.
-    assert_eq!(trigger_retry_delay(fast + 1, fast), Duration::from_secs(300));
-    assert_eq!(trigger_retry_delay(fast + 2, fast), Duration::from_secs(900));
-    assert_eq!(trigger_retry_delay(fast + 3, fast), Duration::from_secs(3600));
+    assert_eq!(
+        trigger_retry_delay(fast + 1, fast),
+        Duration::from_secs(300)
+    );
+    assert_eq!(
+        trigger_retry_delay(fast + 2, fast),
+        Duration::from_secs(900)
+    );
+    assert_eq!(
+        trigger_retry_delay(fast + 3, fast),
+        Duration::from_secs(3600)
+    );
     assert_eq!(
         trigger_retry_delay(fast + 100, fast),
         Duration::from_secs(3600)
@@ -1168,10 +1177,7 @@ async fn notify_execute_trigger_mode_never_drops_retryable_failures() {
     let task = {
         let hook = hook.clone();
         let cancel = cancel.clone();
-        tokio::spawn(async move {
-            hook.notify_execute(&tenants, send_result, &cancel)
-                .await
-        })
+        tokio::spawn(async move { hook.notify_execute(&tenants, send_result, &cancel).await })
     };
 
     // Attempt 1 fires immediately and fails retryably (503); attempt 2 fires

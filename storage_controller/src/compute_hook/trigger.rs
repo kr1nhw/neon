@@ -114,9 +114,9 @@ pub async fn ping_reconfigure_trigger(base_url: &str) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Err(e) => anyhow::bail!(
-            "Trigger endpoint {url} is unreachable in compute_hook_mode trigger: {e}"
-        ),
+        Err(e) => {
+            anyhow::bail!("Trigger endpoint {url} is unreachable in compute_hook_mode trigger: {e}")
+        }
     }
 }
 
@@ -212,9 +212,7 @@ impl super::ComputeHook {
                 // surface the error, keep pending, and let the next state
                 // change or warm-start re-notify drive a retry.
                 Err(
-                    e @ (NotifyError::Fatal(_)
-                    | NotifyError::Unexpected(_)
-                    | NotifyError::Busy),
+                    e @ (NotifyError::Fatal(_) | NotifyError::Unexpected(_) | NotifyError::Busy),
                 ) => {
                     tracing::warn!(
                         "Trigger notification to {url} gave up after {attempt} attempt(s): {e} \
@@ -225,8 +223,10 @@ impl super::ComputeHook {
                 Err(NotifyError::ShuttingDown) => return Err(NotifyError::ShuttingDown),
                 Err(e) => {
                     // Retryable (Request/SlowDown/Unavailable): never drop.
-                    let delay =
-                        trigger_retry_delay(attempt, self.config.compute_hook_trigger_fast_attempts);
+                    let delay = trigger_retry_delay(
+                        attempt,
+                        self.config.compute_hook_trigger_fast_attempts,
+                    );
                     let age = started.elapsed();
                     crate::metrics::METRICS_REGISTRY
                         .metrics_group
