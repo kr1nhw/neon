@@ -123,6 +123,76 @@ pub struct TenantLocateResponse {
     pub shard_params: ShardParameters,
 }
 
+/// SDD-20261207001 module A: read-only aggregate of a tenant's pageserver
+/// placements and safekeeper membership, served by
+/// `GET /control/v1/tenant/{tenant_id}/assignments`.
+///
+/// Unlike [`TenantLocateResponse`], this payload targets control-plane consumers
+/// (lakebase jobserver/ops) that must also observe partially attached tenants:
+/// shards without an attached pageserver are reported with status
+/// Detached (or Pending while a shard split is in flight) instead of failing the
+/// request, with a zeroed `node_id` and empty `http_addr`/`pg_addr` so that the
+/// consumer can fail closed on incomplete placements rather than speculate.
+#[derive(Serialize, Deserialize, Debug)]
+pub struct ScTenantAssignments {
+    pub tenant_id: TenantId,
+    pub placements: ScPlacements,
+    pub safekeepers: ScSafekeeperSet,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct ScPlacements {
+    pub shard_params: ShardParameters,
+    pub shards: Vec<ScShard>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct ScShard {
+    /// Serialized in the `{tenant_id}-{shard_number:02x}{shard_count:02x}` form,
+    /// same as [`TenantLocateResponseShard::shard_id`].
+    pub shard_id: TenantShardId,
+    /// Pageserver node id; `0` when the shard is not attached.
+    pub node_id: NodeId,
+    /// Attach generation; `0` when unknown (tenant not fully onboarded).
+    pub generation: u64,
+    pub status: ScShardStatus,
+    /// `{listen_http_addr}:{listen_http_port}`; empty when the shard is not attached.
+    pub http_addr: String,
+    /// `{listen_pg_addr}:{listen_pg_port}`; empty when the shard is not attached.
+    pub pg_addr: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScShardStatus {
+    Attached,
+    Detached,
+    /// A shard split is in flight for this tenant: the placement is transient.
+    Pending,
+}
+
+/// Safekeeper membership for the timelines of a tenant, from the same
+/// in-memory state that backs the storage controller's notify-safekeepers
+/// callbacks.
+#[derive(Serialize, Deserialize, Debug)]
+pub struct ScSafekeeperSet {
+    pub timelines: Vec<ScTimelineMembers>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct ScTimelineMembers {
+    pub timeline_id: TimelineId,
+    /// Safekeeper consensus generation.
+    pub generation: u64,
+    /// `active` in the current revision; reserved as `pending` for two-phase
+    /// membership changes once the compute hook exposes them.
+    pub status: String,
+    /// Safekeeper node ids (sk id form).
+    pub members: Vec<String>,
+    /// `{hostname}:{pg_port}`, matching the connection string format that
+    /// lakebase admin assembles into compute specs.
+    pub connstrings: Vec<String>,
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 pub struct TenantDescribeResponse {
     pub tenant_id: TenantId,

@@ -29,6 +29,7 @@ use pageserver_api::config::PostHogConfig;
 use pageserver_api::controller_api::{
     AvailabilityZone, MetadataHealthRecord, MetadataHealthUpdateRequest, NodeAvailability,
     NodeRegisterRequest, NodeSchedulingPolicy, NodeShard, NodeShardResponse, PlacementPolicy,
+    ScPlacements, ScSafekeeperSet, ScShard, ScShardStatus, ScTenantAssignments,
     ShardSchedulingPolicy, ShardsPreferredAzsRequest, ShardsPreferredAzsResponse,
     SkSchedulingPolicy, TenantCreateRequest, TenantCreateResponse, TenantCreateResponseShard,
     TenantDescribeResponse, TenantDescribeResponseShard, TenantLocateResponse, TenantPolicyRequest,
@@ -418,7 +419,27 @@ pub struct Config {
     /// If this is None, falls back to `control_plane_url` for backwards compatibility.
     /// If both are None, the compute hook will assume it is running in a test environment
     /// and try to invoke neon_local instead.
+    ///
+    /// SDD-20261207001 module D: in `compute_hook_mode=trigger` this URL is
+    /// the target of the unified `PUT /internal/compute/reconfigure-trigger`
+    /// endpoint (all notification types), not just notify-safekeepers.
     pub jobserver_url: Option<String>,
+
+    /// SDD-20261207001 module D: how compute hook notifications are delivered
+    /// (legacy split callbacks vs. unified trigger endpoint).  Defaults to
+    /// legacy; flipped to trigger in rollout step 3 (01-design §8).
+    pub compute_hook_mode: crate::compute_hook::ComputeHookMode,
+
+    /// SDD-20261207001 module D: inline the full assignments payload in trigger
+    /// requests (same aggregate as `GET /control/v1/tenant/{id}/assignments`)
+    /// instead of letting the jobserver refetch.  Defaults to on (T-胖,
+    /// 01-design §6.2); `off` is the escape hatch back to thin requests.
+    pub compute_hook_payload: crate::compute_hook::ComputeHookPayload,
+
+    /// SDD-20261207001 §6.11 + 决策⑤: number of fast exponential-backoff
+    /// attempts for trigger deliveries before degrading to the slow aging
+    /// ladder (5min -> 15min -> 60min cap) that never gives up.
+    pub compute_hook_trigger_fast_attempts: u32,
 
     /// Prefix for storage API endpoints of the control plane. We use this prefix to compute
     /// URLs that we use to send pageserver and safekeeper attachment locations.
@@ -529,6 +550,57 @@ pub struct Config {
 
     // Feature flag: Whether the storage controller should act to rectify pageserver-reported local disk loss.
     pub handle_ps_local_disk_loss: bool,
+}
+
+/// SDD-20261207001 module D: test-only defaults so that unit tests (e.g. the
+/// compute hook trigger-delivery tests) can construct a [`Config`] with
+/// `..Default::default()` instead of listing every field.
+#[cfg(test)]
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            pageserver_jwt_token: None,
+            safekeeper_jwt_token: None,
+            control_plane_jwt_token: None,
+            peer_jwt_token: None,
+            lakebase_admin_url: "http://lakebase-admin:8080".to_string(),
+            lakebase_admin_token: None,
+            enable_encryption: false,
+            key_material_cache_capacity: 0,
+            ops_url: None,
+            jobserver_url: None,
+            compute_hook_mode: crate::compute_hook::ComputeHookMode::default(),
+            compute_hook_payload: crate::compute_hook::ComputeHookPayload::default(),
+            compute_hook_trigger_fast_attempts: 5,
+            control_plane_url: None,
+            max_offline_interval: Duration::from_secs(60),
+            max_warming_up_interval: Duration::from_secs(300),
+            reconciler_concurrency: 8,
+            priority_reconciler_concurrency: 8,
+            safekeeper_reconciler_concurrency: 8,
+            tenant_rate_limit: NonZeroU32::new(100).unwrap(),
+            split_threshold: None,
+            max_split_shards: 0,
+            initial_split_threshold: None,
+            initial_split_shards: 0,
+            neon_local_repo_dir: None,
+            max_secondary_lag_bytes: None,
+            heartbeat_interval: Duration::from_secs(10),
+            address_for_peers: None,
+            start_as_candidate: false,
+            long_reconcile_threshold: Duration::from_secs(600),
+            use_https_pageserver_api: false,
+            use_https_safekeeper_api: false,
+            ssl_ca_certs: vec![],
+            timelines_onto_safekeepers: true,
+            use_local_compute_notifications: false,
+            timeline_safekeeper_count: 3,
+            posthog_config: None,
+            kick_secondary_downloads: false,
+            shard_split_request_timeout: Duration::MAX,
+            handle_ps_local_disk_loss: false,
+        }
+    }
 }
 
 impl From<DatabaseError> for ApiError {
@@ -838,6 +910,180 @@ impl Service {
 
     pub fn get_http_client(&self) -> &reqwest::Client {
         &self.http_client
+    }
+
+    /// SDD-20261207001 module A: test fixture for read-path tests
+    /// ([`Self::tenant_assignments`], the `/assignments` HTTP route).
+    /// Builds a minimal in-memory `Service` around the given shard placements
+    /// and safekeeper membership: no database is contacted (lazy pool, see
+    /// [`Persistence::new_unconnected`]) and no reconcilers run.
+    ///
+    /// - `nodes`: `(node_id, http_host, http_port, pg_host, pg_port)`
+    /// - `shards`: `(shard id, stripe size, attached node or None, splitting)`
+    ///   -- attached shards also need an entry in `nodes`.
+    /// - `timelines`: safekeeper membership seeded into the compute hook.
+    #[cfg(test)]
+    pub(crate) async fn new_for_tests(
+        nodes: &[(NodeId, String, u16, String, u16)],
+        shards: Vec<(TenantShardId, ShardStripeSize, Option<NodeId>, bool)>,
+        timelines: Vec<(
+            utils::id::TenantTimelineId,
+            safekeeper_api::membership::SafekeeperGeneration,
+            Vec<compute_hook::SafekeeperInfo>,
+        )>,
+    ) -> anyhow::Result<Arc<Self>> {
+        let config = Config::default();
+
+        let mut nodes_map = HashMap::new();
+        for (node_id, http_host, http_port, pg_host, pg_port) in nodes {
+            let node = Node::new(
+                *node_id,
+                http_host.clone(),
+                *http_port,
+                None,
+                pg_host.clone(),
+                *pg_port,
+                None,
+                None,
+                AvailabilityZone("test_az".to_string()),
+                false,
+            )?;
+            nodes_map.insert(*node_id, node);
+        }
+
+        let mut scheduler = Scheduler::new(nodes_map.values());
+
+        let mut tenants = BTreeMap::new();
+        for (tenant_shard_id, stripe_size, attached, splitting) in shards {
+            // ShardIdentity::new rejects count==0: that is the legacy
+            // unsharded encoding, which has its own constructor.
+            let shard_identity = if tenant_shard_id.shard_count.is_unsharded() {
+                ShardIdentity::unsharded_with_stripe_size(stripe_size)
+            } else {
+                ShardIdentity::new(
+                    tenant_shard_id.shard_number,
+                    tenant_shard_id.shard_count,
+                    stripe_size,
+                )?
+            };
+            let mut shard = TenantShard::new(
+                tenant_shard_id,
+                shard_identity,
+                PlacementPolicy::Attached(1),
+                None,
+            );
+            if let Some(node_id) = attached {
+                shard.intent.set_attached(&mut scheduler, Some(node_id));
+            }
+            if splitting {
+                shard.splitting = SplitState::Splitting;
+            }
+            tenants.insert(tenant_shard_id, shard);
+        }
+
+        let compute_hook = Arc::new(ComputeHook::new(config.clone())?);
+        for (ttid, generation, safekeepers) in timelines {
+            compute_hook.insert_timeline_for_test(compute_hook::SafekeepersUpdate {
+                tenant_id: ttid.tenant_id,
+                timeline_id: ttid.timeline_id,
+                generation,
+                safekeepers,
+            });
+        }
+
+        let persistence = Arc::new(
+            Persistence::new_unconnected("postgres://localhost/storage_controller".to_string())
+                .await,
+        );
+
+        let (delayed_reconcile_tx, delayed_reconcile_rx) =
+            tokio::sync::mpsc::channel(MAX_DELAYED_RECONCILES);
+        let (result_tx, _result_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (abort_tx, _abort_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (startup_completion, startup_complete) = utils::completion::channel();
+        // Completing the barrier immediately: read-path tests must not block
+        // on startup reconciliation that never runs here.
+        drop(startup_completion);
+
+        let cancel = CancellationToken::new();
+        let reconcilers_cancel = cancel.child_token();
+
+        let mut http_client = reqwest::Client::builder();
+        http_client = http_client.pool_max_idle_per_host(0);
+        let http_client = http_client.build()?;
+
+        let heartbeater_ps = Heartbeater::new(
+            http_client.clone(),
+            config.pageserver_jwt_token.clone(),
+            config.max_offline_interval,
+            config.max_warming_up_interval,
+            cancel.clone(),
+        );
+        let heartbeater_sk = Heartbeater::new(
+            http_client.clone(),
+            config.safekeeper_jwt_token.clone(),
+            config.max_offline_interval,
+            config.max_warming_up_interval,
+            cancel.clone(),
+        );
+
+        let key_material_cache = Arc::new(crate::key_material::KeyMaterialCache::new(0));
+        let encryption_enabled_cache =
+            Arc::new(crate::key_material::EncryptionEnabledCache::new(0));
+        let lakebase_admin = crate::key_material::LakebaseAdminClient::new(
+            config.lakebase_admin_url.clone(),
+            config.lakebase_admin_token.clone(),
+            &config.ssl_ca_certs,
+        )?;
+
+        let this = Arc::new(Self {
+            inner: Arc::new(std::sync::RwLock::new(ServiceState::new(
+                nodes_map,
+                HashMap::new(),
+                tenants,
+                scheduler,
+                delayed_reconcile_rx,
+                LeadershipStatus::Leader,
+                reconcilers_cancel.clone(),
+            ))),
+            config: config.clone(),
+            persistence,
+            compute_hook,
+            result_tx,
+            heartbeater_ps,
+            heartbeater_sk,
+            reconciler_concurrency: Arc::new(tokio::sync::Semaphore::new(1)),
+            priority_reconciler_concurrency: Arc::new(tokio::sync::Semaphore::new(1)),
+            delayed_reconcile_tx,
+            abort_tx,
+            startup_complete,
+            cancel,
+            reconcilers_cancel,
+            gate: Gate::default(),
+            reconcilers_gate: Gate::default(),
+            tenant_op_locks: Default::default(),
+            node_op_locks: Default::default(),
+            http_client,
+            key_material_cache,
+            encryption_enabled_cache,
+            lakebase_admin,
+            step_down_barrier: Default::default(),
+        });
+
+        Ok(this)
+    }
+
+    /// Test-fixture teardown: release the scheduler refcounts held by the
+    /// fixture's attached intents.  [`IntentState`]'s Drop debug-asserts that
+    /// no refs leak, so tests using [`Self::new_for_tests`] must call this
+    /// before dropping the service.
+    #[cfg(test)]
+    pub(crate) fn detach_all_for_tests(&self) {
+        let mut locked = self.inner.write().unwrap();
+        let state = &mut *locked;
+        for (_id, shard) in state.tenants.iter_mut() {
+            shard.intent.clear(&mut state.scheduler);
+        }
     }
 
     /// M6：注册/更新 DEK 版本（幂等 upsert，外部推入）。
@@ -2377,6 +2623,34 @@ impl Service {
             lakebase_admin,
             step_down_barrier: Default::default(),
         });
+
+        // SDD-20261207001 module D: install the trigger payload source (weak
+        // back-reference into this Service) when trigger mode carries the
+        // full assignments aggregate.  Uses the same aggregate function that
+        // serves `GET /control/v1/tenant/{id}/assignments`, so the trigger
+        // payload and the GET endpoint cannot disagree.
+        if config.compute_hook_mode == crate::compute_hook::ComputeHookMode::Trigger
+            && config.compute_hook_payload.is_on()
+        {
+            let weak = Arc::downgrade(&this);
+            this.compute_hook.set_payload_source(Arc::new(
+                move |tenant_id: TenantId, timeline_id: Option<TimelineId>| {
+                    let service = weak.upgrade()?;
+                    match service.tenant_assignments(tenant_id, timeline_id) {
+                        Ok(assignments) => Some(assignments),
+                        // Unknown tenants (e.g. torn-down during teardown) fall
+                        // back to the thin request: the jobserver refetches.
+                        Err(e) => {
+                            tracing::debug!(
+                                "Trigger payload source returned no assignments for \
+                                 tenant {tenant_id}: {e}"
+                            );
+                            None
+                        }
+                    }
+                },
+            ));
+        }
 
         let result_task_this = this.clone();
         tokio::task::spawn(async move {
@@ -5958,6 +6232,122 @@ impl Service {
         Ok(TenantLocateResponse {
             shards: result,
             shard_params,
+        })
+    }
+
+    /// SDD-20261207001 module A: read-only aggregate of pageserver placements and
+    /// safekeeper membership for one tenant, served by
+    /// `GET /control/v1/tenant/{tenant_id}/assignments`.
+    ///
+    /// Unlike [`Self::tenant_locate`], a tenant whose shards are not all attached
+    /// does not result in an error: those shards are reported with status
+    /// Detached (or Pending while a shard split is in flight) and zeroed node
+    /// fields, so that control-plane consumers (lakebase jobserver/ops) can fail
+    /// closed on incomplete placements instead of speculating.  A tenant is only
+    /// reported as unknown (404) when SC holds no shards for it.
+    pub(crate) fn tenant_assignments(
+        &self,
+        tenant_id: TenantId,
+        timeline_filter: Option<TimelineId>,
+    ) -> Result<ScTenantAssignments, ApiError> {
+        let mut result = Vec::new();
+        let mut shard_params: Option<ShardParameters> = None;
+        let mut saw_shards = false;
+
+        {
+            let locked = self.inner.read().unwrap();
+            tracing::debug!("Aggregating assignments for tenant {tenant_id}");
+
+            for (tenant_shard_id, shard) in
+                locked.tenants.range(TenantShardId::tenant_range(tenant_id))
+            {
+                saw_shards = true;
+
+                let generation = match shard.generation {
+                    Some(Generation::Valid(v)) => u64::from(v),
+                    _ => 0,
+                };
+
+                let status = match shard.intent.get_attached() {
+                    Some(_) => ScShardStatus::Attached,
+                    None if matches!(shard.splitting, SplitState::Splitting) => {
+                        ScShardStatus::Pending
+                    }
+                    None => ScShardStatus::Detached,
+                };
+
+                // Reuse Node::shard_location to reach the node's address fields
+                // without depending on their visibility, same as tenant_locate.
+                let (node_id, http_addr, pg_addr) = match shard.intent.get_attached() {
+                    Some(node_id) => {
+                        let node = locked
+                            .nodes
+                            .get(node_id)
+                            .expect("Pageservers may not be deleted while referenced");
+                        let loc = node.shard_location(*tenant_shard_id);
+                        (
+                            loc.node_id,
+                            format!("{}:{}", loc.listen_http_addr, loc.listen_http_port),
+                            format!("{}:{}", loc.listen_pg_addr, loc.listen_pg_port),
+                        )
+                    }
+                    None => (NodeId(0), String::new(), String::new()),
+                };
+
+                result.push(ScShard {
+                    shard_id: *tenant_shard_id,
+                    node_id,
+                    generation,
+                    status,
+                    http_addr,
+                    pg_addr,
+                });
+
+                match &shard_params {
+                    None => {
+                        shard_params = Some(ShardParameters {
+                            stripe_size: shard.shard.stripe_size,
+                            count: shard.shard.count,
+                        });
+                    }
+                    Some(params) => {
+                        if params.stripe_size != shard.shard.stripe_size {
+                            // This should never happen.  We enforce at runtime because it's simpler than
+                            // adding an extra per-tenant data structure to store the things that should be the same
+                            return Err(ApiError::BadRequest(anyhow::anyhow!(
+                                "Inconsistent shard stripe size parameters!"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !saw_shards {
+            // A tenant's compute-hook timeline state is always torn down together
+            // with its shards, so a tenant without shards is unknown to the
+            // scheduler: distinguish this from "attached but incomplete".
+            return Err(ApiError::NotFound(
+                anyhow::anyhow!("No shards for this tenant ID found").into(),
+            ));
+        }
+        let shard_params = shard_params.expect("saw_shards is true, therefore this is set");
+
+        // Safekeeper membership comes from the compute hook state: the same data
+        // source that backs notify-safekeepers callbacks.  This runs outside the
+        // ServiceState lock (the timelines mutex is a leaf lock).
+        let mut timelines = self.compute_hook.snapshot_timelines(tenant_id);
+        if let Some(timeline_id) = timeline_filter {
+            timelines.retain(|tl| tl.timeline_id == timeline_id);
+        }
+
+        Ok(ScTenantAssignments {
+            tenant_id,
+            placements: ScPlacements {
+                shard_params,
+                shards: result,
+            },
+            safekeepers: ScSafekeeperSet { timelines },
         })
     }
 
@@ -10970,5 +11360,170 @@ mod tests {
             }),
             Some(ShardCount(4)),
         );
+    }
+
+    // ---- SDD-20261207001 module A: tenant_assignments aggregation ----
+
+    fn shard_id(tenant: TenantId, number: u8, count: u8) -> TenantShardId {
+        TenantShardId {
+            tenant_id: tenant,
+            shard_number: ShardNumber(number),
+            shard_count: ShardCount::new(count),
+        }
+    }
+
+    #[tokio::test]
+    async fn tenant_assignments_aggregates_shards_and_safekeepers() -> anyhow::Result<()> {
+        let tenant = TenantId::generate();
+        let timeline = TimelineId::generate();
+
+        let service = Service::new_for_tests(
+            &[(
+                NodeId(1),
+                "10.0.0.1".to_string(),
+                12345,
+                "10.0.0.1".to_string(),
+                6400,
+            )],
+            vec![
+                // Attached to a registered node: fully populated placement.
+                (
+                    shard_id(tenant, 0, 2),
+                    DEFAULT_STRIPE_SIZE,
+                    Some(NodeId(1)),
+                    false,
+                ),
+                // Detached: zeroed placeholder placement, not an error.
+                (shard_id(tenant, 1, 2), DEFAULT_STRIPE_SIZE, None, false),
+            ],
+            vec![(
+                utils::id::TenantTimelineId::new(tenant, timeline),
+                safekeeper_api::membership::SafekeeperGeneration::new(7),
+                vec![compute_hook::SafekeeperInfo {
+                    id: NodeId(2),
+                    hostname: Some("sk-2.example.com".to_string()),
+                }],
+            )],
+        )
+        .await?;
+
+        let assignments = service.tenant_assignments(tenant, None)?;
+        assert_eq!(assignments.tenant_id, tenant);
+        assert_eq!(assignments.placements.shard_params.stripe_size, DEFAULT_STRIPE_SIZE);
+        assert_eq!(
+            assignments.placements.shard_params.count,
+            ShardCount::new(2)
+        );
+
+        // Shards come out in TenantShardId order.
+        assert_eq!(assignments.placements.shards.len(), 2);
+        let attached = &assignments.placements.shards[0];
+        assert_eq!(attached.shard_id, shard_id(tenant, 0, 2));
+        assert_eq!(attached.node_id, NodeId(1));
+        assert_eq!(attached.generation, 0);
+        assert!(matches!(attached.status, ScShardStatus::Attached));
+        assert_eq!(attached.http_addr, "10.0.0.1:12345");
+        assert_eq!(attached.pg_addr, "10.0.0.1:6400");
+
+        let detached = &assignments.placements.shards[1];
+        assert_eq!(detached.shard_id, shard_id(tenant, 1, 2));
+        assert_eq!(detached.node_id, NodeId(0));
+        assert!(matches!(detached.status, ScShardStatus::Detached));
+        assert_eq!(detached.http_addr, "");
+        assert_eq!(detached.pg_addr, "");
+
+        // Safekeeper membership mirrors the notify-safekeepers state.
+        assert_eq!(assignments.safekeepers.timelines.len(), 1);
+        let tl = &assignments.safekeepers.timelines[0];
+        assert_eq!(tl.timeline_id, timeline);
+        assert_eq!(tl.generation, 7);
+        assert_eq!(tl.members, vec!["2".to_string()]);
+        assert_eq!(tl.connstrings, vec!["sk-2.example.com:5454".to_string()]);
+
+        // Timeline filter: a timeline_id that doesn't match filters it out.
+        let filtered = service.tenant_assignments(tenant, Some(TimelineId::generate()))?;
+        assert!(filtered.safekeepers.timelines.is_empty());
+        // ...but the filter never affects placements.
+        assert_eq!(filtered.placements.shards.len(), 2);
+
+        service.detach_all_for_tests();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tenant_assignments_unknown_tenant_is_not_found() -> anyhow::Result<()> {
+        let service = Service::new_for_tests(&[], vec![], vec![]).await?;
+
+        match service.tenant_assignments(TenantId::generate(), None) {
+            Err(ApiError::NotFound(_)) => Ok(()),
+            other => panic!("expected NotFound, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn tenant_assignments_splitting_shard_is_pending() -> anyhow::Result<()> {
+        let tenant = TenantId::generate();
+        let service = Service::new_for_tests(
+            &[(
+                NodeId(1),
+                "10.0.0.1".to_string(),
+                12345,
+                "10.0.0.1".to_string(),
+                6400,
+            )],
+            // A shard in the middle of a split is neither attached nor
+            // detached: report Pending so consumers fail closed.
+            vec![(shard_id(tenant, 0, 1), DEFAULT_STRIPE_SIZE, None, true)],
+            vec![],
+        )
+        .await?;
+
+        let assignments = service.tenant_assignments(tenant, None)?;
+        assert_eq!(assignments.placements.shards.len(), 1);
+        assert!(matches!(
+            assignments.placements.shards[0].status,
+            ScShardStatus::Pending
+        ));
+        service.detach_all_for_tests();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tenant_assignments_inconsistent_stripe_size_is_bad_request() -> anyhow::Result<()> {
+        let tenant = TenantId::generate();
+        let service = Service::new_for_tests(
+            &[(
+                NodeId(1),
+                "10.0.0.1".to_string(),
+                12345,
+                "10.0.0.1".to_string(),
+                6400,
+            )],
+            vec![
+                (
+                    shard_id(tenant, 0, 2),
+                    DEFAULT_STRIPE_SIZE,
+                    Some(NodeId(1)),
+                    false,
+                ),
+                // Should never happen: enforce rather than emit garbage.
+                (
+                    shard_id(tenant, 1, 2),
+                    ShardStripeSize(999),
+                    Some(NodeId(1)),
+                    false,
+                ),
+            ],
+            vec![],
+        )
+        .await?;
+
+        match service.tenant_assignments(tenant, None) {
+            Err(ApiError::BadRequest(_)) => {
+                service.detach_all_for_tests();
+                Ok(())
+            }
+            other => panic!("expected BadRequest, got: {other:?}"),
+        }
     }
 }

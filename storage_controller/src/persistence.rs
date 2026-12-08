@@ -215,6 +215,30 @@ impl Persistence {
         Self { connection_pool }
     }
 
+    /// SDD-20261207001: test-only constructor.  Builds the same pool type as
+    /// [`Self::new`], but without eager connections (no `min_idle`, no
+    /// check-out probing), so unit tests can hold a [`Persistence`] handle
+    /// without any database: any code path that actually touches the database
+    /// would fail, which is the point -- read-path tests must not need it.
+    #[cfg(test)]
+    pub(crate) async fn new_unconnected(database_url: String) -> Self {
+        let mut mgr_config = ManagerConfig::default();
+        mgr_config.custom_setup = Box::new(establish_connection_rustls);
+
+        let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new_with_config(
+            database_url,
+            mgr_config,
+        );
+
+        let connection_pool = Pool::builder()
+            .max_size(1)
+            .build(manager)
+            .await
+            .expect("Could not build connection pool");
+
+        Self { connection_pool }
+    }
+
     /// A helper for use during startup, where we would like to tolerate concurrent restarts of the
     /// database and the storage controller, therefore the database might not be available right away
     pub async fn await_connection(

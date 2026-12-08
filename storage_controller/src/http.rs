@@ -1081,6 +1081,34 @@ async fn handle_tenant_locate(
     json_response(StatusCode::OK, service.tenant_locate(tenant_id)?)
 }
 
+/// SDD-20261207001 module A: read-only aggregate of a tenant's pageserver
+/// placements and safekeeper membership, for lakebase control-plane consumers
+/// (jobserver/ops read-through and reconcile jobs).  Unlike tenant_locate this
+/// does not fail on partially attached tenants: see
+/// [`Service::tenant_assignments`].
+async fn handle_tenant_assignments(
+    service: Arc<Service>,
+    req: Request<Body>,
+) -> Result<Response<Body>, ApiError> {
+    let tenant_id: TenantId = parse_request_param(&req, "tenant_id")?;
+    let timeline_id: Option<TimelineId> = parse_query_param(&req, "timeline_id")?;
+
+    check_permissions(&req, Scope::Admin)?;
+    maybe_rate_limit(&req, tenant_id).await;
+
+    match maybe_forward(req).await {
+        ForwardOutcome::Forwarded(res) => {
+            return res;
+        }
+        ForwardOutcome::NotForwarded(_req) => {}
+    };
+
+    json_response(
+        StatusCode::OK,
+        service.tenant_assignments(tenant_id, timeline_id)?,
+    )
+}
+
 async fn handle_tenant_describe(
     service: Arc<Service>,
     req: Request<Body>,
@@ -2752,6 +2780,15 @@ pub fn make_router(
                 RequestName("control_v1_tenant_describe"),
             )
         })
+        // SDD-20261207001 module A: read-only aggregate of placements + SK
+        // membership for lakebase jobserver/ops read-through and reconcile.
+        .get("/control/v1/tenant/:tenant_id/assignments", |r| {
+            tenant_service_handler(
+                r,
+                handle_tenant_assignments,
+                RequestName("control_v1_tenant_assignments"),
+            )
+        })
         .get("/control/v1/tenant", |r| {
             tenant_service_handler(r, handle_tenant_list, RequestName("control_v1_tenant_list"))
         })
@@ -2990,5 +3027,99 @@ mod test {
             audit_requester(&claims),
             "tenant=- endpoint=- scope=safekeeper_data"
         );
+    }
+
+    // SDD-20261207001 module A: dispatch a real GET through the router to
+    // cover the /assignments route registration and handler end to end.
+    #[tokio::test]
+    async fn tenant_assignments_route_serves_aggregate() -> anyhow::Result<()> {
+        use hyper::service::Service as HyperService;
+        use routerify::RequestServiceBuilder;
+        use std::future::poll_fn;
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        let tenant = TenantId::from([0xab; 16]);
+        let timeline = TimelineId::from([0xcd; 16]);
+
+        let fixture = crate::service::Service::new_for_tests(
+            &[(
+                NodeId(1),
+                "10.0.0.1".to_string(),
+                12345,
+                "10.0.0.1".to_string(),
+                6400,
+            )],
+            vec![(
+                pageserver_api::shard::TenantShardId {
+                    tenant_id: tenant,
+                    shard_number: pageserver_api::shard::ShardNumber(0),
+                    shard_count: pageserver_api::shard::ShardCount::new(0),
+                },
+                pageserver_api::shard::DEFAULT_STRIPE_SIZE,
+                Some(NodeId(1)),
+                false,
+            )],
+            vec![(
+                utils::id::TenantTimelineId::new(tenant, timeline),
+                safekeeper_api::membership::SafekeeperGeneration::new(7),
+                vec![crate::compute_hook::SafekeeperInfo {
+                    id: NodeId(2),
+                    hostname: Some("sk-2.example.com".to_string()),
+                }],
+            )],
+        )
+        .await?;
+
+        // No auth configured: the request passes check_permissions (dev mode).
+        let router = make_router(
+            fixture.clone(),
+            None,
+            BuildInfo {
+                revision: "test",
+                build_tag: "test",
+            },
+        );
+        let builder = RequestServiceBuilder::new(router.build().unwrap()).unwrap();
+        let remote_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 80);
+        let mut service = builder.build(remote_addr);
+        poll_fn(|ctx| service.poll_ready(ctx))
+            .await
+            .map_err(|e| anyhow::anyhow!("request service not ready: {e:?}"))?;
+
+        let request = Request::get(format!("/control/v1/tenant/{tenant}/assignments"))
+            .body(Body::empty())
+            .unwrap();
+        let response = service
+            .call(request)
+            .await
+            .map_err(|e| anyhow::anyhow!("request failed: {e:?}"))?;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = hyper::body::to_bytes(response.into_body()).await?;
+        let json: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(json["tenant_id"], tenant.to_string());
+        assert_eq!(
+            json["placements"]["shards"]
+                .as_array()
+                .map(Vec::len)
+                .unwrap_or(0),
+            1
+        );
+        assert_eq!(
+            json["placements"]["shards"][0]["http_addr"],
+            "10.0.0.1:12345"
+        );
+        assert_eq!(json["safekeepers"]["timelines"][0]["generation"], 7);
+
+        // Unknown tenant: 404 through the router, same as the service layer.
+        let unknown = TenantId::generate();
+        let request = Request::get(format!("/control/v1/tenant/{unknown}/assignments"))
+            .body(Body::empty())
+            .unwrap();
+        let response = service.call(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        fixture.detach_all_for_tests();
+        Ok(())
     }
 }
