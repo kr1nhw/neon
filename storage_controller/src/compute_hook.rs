@@ -1,30 +1,33 @@
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::error::Error as _;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use compute_api::spec::PageserverProtocol;
-use compute_api::spec::PageserverShardInfo;
-use control_plane::endpoint::{
-    ComputeControlPlane, EndpointStatus, PageserverConnectionInfo, PageserverShardConnectionInfo,
-};
+use control_plane::endpoint::ComputeControlPlane;
 use control_plane::local_env::LocalEnv;
 use futures::StreamExt;
 use hyper::StatusCode;
-use pageserver_api::config::DEFAULT_GRPC_LISTEN_PORT;
-use pageserver_api::controller_api::AvailabilityZone;
-use pageserver_api::shard::{ShardCount, ShardIndex, ShardNumber, ShardStripeSize, TenantShardId};
-use postgres_connection::parse_host_port;
-use safekeeper_api::membership::SafekeeperGeneration;
-use serde::{Deserialize, Serialize};
+use pageserver_api::shard::{ShardStripeSize, TenantShardId};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, info_span};
 use utils::backoff::{self};
-use utils::id::{NodeId, TenantId, TenantTimelineId, TimelineId};
+use utils::id::{TenantId, TenantTimelineId};
 
 use crate::service::Config;
+
+mod request;
+mod state;
+mod trigger;
+
+pub(crate) use request::SafekeeperInfo;
+use state::{
+    ApiMethod, ComputeHookTenant, ComputeHookTimeline, ComputeRemoteState,
+    MaybeSendNotifyAttachResult, MaybeSendNotifySafekeepersResult, MaybeSendResult,
+};
+pub(crate) use state::{SafekeepersUpdate, ShardUpdate};
+pub use trigger::{ComputeHookMode, ComputeHookPayload, ping_reconfigure_trigger};
+use trigger::{PayloadSource, TriggerRequest, trigger_endpoint_url};
 
 const SLOWDOWN_DELAY: Duration = Duration::from_secs(5);
 
@@ -32,330 +35,9 @@ const NOTIFY_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) const API_CONCURRENCY: usize = 32;
 
-struct UnshardedComputeHookTenant {
-    // Which node is this tenant attached to
-    node_id: NodeId,
-
-    // The tenant's preferred AZ, so that we may pass this on to the control plane
-    preferred_az: Option<AvailabilityZone>,
-
-    // Must hold this lock to send a notification.
-    send_lock: Arc<tokio::sync::Mutex<Option<ComputeRemoteTenantState>>>,
-}
-struct ShardedComputeHookTenant {
-    stripe_size: ShardStripeSize,
-    shard_count: ShardCount,
-    shards: Vec<(ShardNumber, NodeId)>,
-
-    // The tenant's preferred AZ, so that we may pass this on to the control plane
-    preferred_az: Option<AvailabilityZone>,
-
-    // Must hold this lock to send a notification.  The contents represent
-    // the last successfully sent notification, and are used to coalesce multiple
-    // updates by only sending when there is a chance since our last successful send.
-    send_lock: Arc<tokio::sync::Mutex<Option<ComputeRemoteTenantState>>>,
-}
-
-/// Represents our knowledge of the compute's state: we can update this when we get a
-/// response from a notify API call, which tells us what has been applied.
-///
-/// Should be wrapped in an Option<>, as we cannot always know the remote state.
-#[derive(PartialEq, Eq, Debug)]
-struct ComputeRemoteState<R> {
-    // The request body which was acked by the compute
-    request: R,
-
-    // Whether the cplane indicated that the state was applied to running computes, or just
-    // persisted.  In the Neon control plane, this is the difference between a 423 response (meaning
-    // persisted but not applied), and a 2xx response (both persisted and applied)
-    applied: bool,
-}
-
-type ComputeRemoteTenantState = ComputeRemoteState<NotifyAttachRequest>;
-type ComputeRemoteTimelineState = ComputeRemoteState<NotifySafekeepersRequest>;
-
-/// The trait which define the handler-specific types and methods.
-/// We have two implementations of this trait so far:
-/// - [`ComputeHookTenant`] for tenant attach notifications ("/notify-attach")
-/// - [`ComputeHookTimeline`] for safekeeper change notifications ("/notify-safekeepers")
-trait ApiMethod {
-    /// Type of the key which identifies the resource.
-    /// It's either TenantId for tenant attach notifications,
-    /// or TenantTimelineId for safekeeper change notifications.
-    type Key: std::cmp::Eq + std::hash::Hash + Clone;
-
-    type Request: serde::Serialize + std::fmt::Debug;
-
-    const API_PATH: &'static str;
-
-    fn maybe_send(
-        &self,
-        key: Self::Key,
-        lock: Option<tokio::sync::OwnedMutexGuard<Option<ComputeRemoteState<Self::Request>>>>,
-    ) -> MaybeSendResult<Self::Request, Self::Key>;
-
-    async fn notify_local(
-        env: &LocalEnv,
-        cplane: &ComputeControlPlane,
-        req: &Self::Request,
-    ) -> Result<(), NotifyError>;
-}
-
-enum ComputeHookTenant {
-    Unsharded(UnshardedComputeHookTenant),
-    Sharded(ShardedComputeHookTenant),
-}
-
-impl ComputeHookTenant {
-    /// Construct with at least one shard's information
-    fn new(
-        tenant_shard_id: TenantShardId,
-        stripe_size: ShardStripeSize,
-        preferred_az: Option<AvailabilityZone>,
-        node_id: NodeId,
-    ) -> Self {
-        if tenant_shard_id.shard_count.count() > 1 {
-            Self::Sharded(ShardedComputeHookTenant {
-                shards: vec![(tenant_shard_id.shard_number, node_id)],
-                stripe_size,
-                shard_count: tenant_shard_id.shard_count,
-                preferred_az,
-                send_lock: Arc::default(),
-            })
-        } else {
-            Self::Unsharded(UnshardedComputeHookTenant {
-                node_id,
-                preferred_az,
-                send_lock: Arc::default(),
-            })
-        }
-    }
-
-    fn get_send_lock(&self) -> &Arc<tokio::sync::Mutex<Option<ComputeRemoteTenantState>>> {
-        match self {
-            Self::Unsharded(unsharded_tenant) => &unsharded_tenant.send_lock,
-            Self::Sharded(sharded_tenant) => &sharded_tenant.send_lock,
-        }
-    }
-
-    fn is_sharded(&self) -> bool {
-        matches!(self, ComputeHookTenant::Sharded(_))
-    }
-
-    /// Clear compute hook state for the specified shard.
-    /// Only valid for [`ComputeHookTenant::Sharded`] instances.
-    fn remove_shard(&mut self, tenant_shard_id: TenantShardId, stripe_size: ShardStripeSize) {
-        match self {
-            ComputeHookTenant::Sharded(sharded) => {
-                if sharded.stripe_size != stripe_size
-                    || sharded.shard_count != tenant_shard_id.shard_count
-                {
-                    tracing::warn!("Shard split detected while handling detach")
-                }
-
-                let shard_idx = sharded.shards.iter().position(|(shard_number, _node_id)| {
-                    *shard_number == tenant_shard_id.shard_number
-                });
-
-                if let Some(shard_idx) = shard_idx {
-                    sharded.shards.remove(shard_idx);
-                } else {
-                    // This is a valid but niche case, where the tenant was previously attached
-                    // as a Secondary location and then detached, so has no previously notified
-                    // state.
-                    tracing::info!("Shard not found while handling detach")
-                }
-            }
-            ComputeHookTenant::Unsharded(_) => {
-                unreachable!("Detach of unsharded tenants is handled externally");
-            }
-        }
-    }
-
-    /// Set one shard's location.  If stripe size or shard count have changed, Self is reset
-    /// and drops existing content.
-    fn update(&mut self, shard_update: ShardUpdate) {
-        let tenant_shard_id = shard_update.tenant_shard_id;
-        let node_id = shard_update.node_id;
-        let stripe_size = shard_update.stripe_size;
-        let preferred_az = shard_update.preferred_az;
-
-        match self {
-            Self::Unsharded(unsharded_tenant) if tenant_shard_id.shard_count.count() == 1 => {
-                unsharded_tenant.node_id = node_id;
-                if unsharded_tenant.preferred_az.as_ref()
-                    != preferred_az.as_ref().map(|az| az.as_ref())
-                {
-                    unsharded_tenant.preferred_az = preferred_az.map(|az| az.as_ref().clone());
-                }
-            }
-            Self::Sharded(sharded_tenant)
-                if sharded_tenant.stripe_size == stripe_size
-                    && sharded_tenant.shard_count == tenant_shard_id.shard_count =>
-            {
-                if let Some(existing) = sharded_tenant
-                    .shards
-                    .iter()
-                    .position(|s| s.0 == tenant_shard_id.shard_number)
-                {
-                    sharded_tenant.shards.get_mut(existing).unwrap().1 = node_id;
-                } else {
-                    sharded_tenant
-                        .shards
-                        .push((tenant_shard_id.shard_number, node_id));
-                    sharded_tenant.shards.sort_by_key(|s| s.0)
-                }
-
-                if sharded_tenant.preferred_az.as_ref()
-                    != preferred_az.as_ref().map(|az| az.as_ref())
-                {
-                    sharded_tenant.preferred_az = preferred_az.map(|az| az.as_ref().clone());
-                }
-            }
-            _ => {
-                // Shard count changed: reset struct.
-                *self = Self::new(
-                    tenant_shard_id,
-                    stripe_size,
-                    preferred_az.map(|az| az.into_owned()),
-                    node_id,
-                );
-            }
-        }
-    }
-}
-
-/// The state of a timeline we need to notify the compute about.
-struct ComputeHookTimeline {
-    generation: SafekeeperGeneration,
-    safekeepers: Vec<SafekeeperInfo>,
-
-    send_lock: Arc<tokio::sync::Mutex<Option<ComputeRemoteTimelineState>>>,
-}
-
-impl ComputeHookTimeline {
-    /// Construct a new ComputeHookTimeline with the given safekeepers and generation.
-    fn new(generation: SafekeeperGeneration, safekeepers: Vec<SafekeeperInfo>) -> Self {
-        Self {
-            generation,
-            safekeepers,
-            send_lock: Arc::default(),
-        }
-    }
-
-    /// Update the state with a new SafekeepersUpdate.
-    /// Noop if the update generation is not greater than the current generation.
-    fn update(&mut self, sk_update: SafekeepersUpdate) {
-        if sk_update.generation > self.generation {
-            self.generation = sk_update.generation;
-            self.safekeepers = sk_update.safekeepers;
-        }
-    }
-}
-
-impl ApiMethod for ComputeHookTimeline {
-    type Key = TenantTimelineId;
-    type Request = NotifySafekeepersRequest;
-
-    const API_PATH: &'static str = "notify-safekeepers";
-
-    fn maybe_send(
-        &self,
-        ttid: TenantTimelineId,
-        lock: Option<tokio::sync::OwnedMutexGuard<Option<ComputeRemoteTimelineState>>>,
-    ) -> MaybeSendNotifySafekeepersResult {
-        let locked = match lock {
-            Some(already_locked) => already_locked,
-            None => {
-                // Lock order: this _must_ be only a try_lock, because we are called inside of the [`ComputeHook::timelines`] lock.
-                let Ok(locked) = self.send_lock.clone().try_lock_owned() else {
-                    return MaybeSendResult::AwaitLock((ttid, self.send_lock.clone()));
-                };
-                locked
-            }
-        };
-
-        if locked
-            .as_ref()
-            .is_some_and(|s| s.request.generation >= self.generation)
-        {
-            return MaybeSendResult::Noop;
-        }
-
-        MaybeSendResult::Transmit((
-            NotifySafekeepersRequest {
-                tenant_id: ttid.tenant_id,
-                timeline_id: ttid.timeline_id,
-                generation: self.generation,
-                safekeepers: self.safekeepers.clone(),
-            },
-            locked,
-        ))
-    }
-
-    async fn notify_local(
-        _env: &LocalEnv,
-        cplane: &ComputeControlPlane,
-        req: &NotifySafekeepersRequest,
-    ) -> Result<(), NotifyError> {
-        let NotifySafekeepersRequest {
-            tenant_id,
-            timeline_id,
-            generation,
-            safekeepers,
-        } = req;
-
-        for (endpoint_name, endpoint) in &cplane.endpoints {
-            if endpoint.tenant_id == *tenant_id
-                && endpoint.timeline_id == *timeline_id
-                && endpoint.status() == EndpointStatus::Running
-            {
-                tracing::info!("Reconfiguring safekeepers for endpoint {endpoint_name}");
-
-                let safekeepers = safekeepers.iter().map(|sk| sk.id).collect::<Vec<_>>();
-
-                endpoint
-                    .reconfigure_safekeepers(safekeepers, *generation)
-                    .await
-                    .map_err(NotifyError::NeonLocal)?;
-            }
-        }
-
-        Ok(())
-    }
-}
-
-#[derive(Serialize, Deserialize, Debug, Eq, PartialEq)]
-struct NotifyAttachRequestShard {
-    node_id: NodeId,
-    shard_number: ShardNumber,
-}
-
-/// Request body that we send to the control plane to notify it of where a tenant is attached
-#[derive(Serialize, Deserialize, Debug, Eq, PartialEq)]
-struct NotifyAttachRequest {
-    tenant_id: TenantId,
-    preferred_az: Option<String>,
-    stripe_size: Option<ShardStripeSize>,
-    shards: Vec<NotifyAttachRequestShard>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Eq, PartialEq, Clone)]
-pub(crate) struct SafekeeperInfo {
-    pub id: NodeId,
-    /// Hostname of the safekeeper.
-    /// It exists for better debuggability. Might be missing.
-    /// Should not be used for anything else.
-    pub hostname: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Eq, PartialEq)]
-struct NotifySafekeepersRequest {
-    tenant_id: TenantId,
-    timeline_id: TimelineId,
-    generation: SafekeeperGeneration,
-    safekeepers: Vec<SafekeeperInfo>,
-}
+/// PG port appended to safekeeper connstrings: registry rows carry only the
+/// hostname, so SC and the lakebase admin side must agree on this constant.
+pub(crate) const SAFEKEEPER_PG_PORT: u16 = 5454;
 
 /// Error type for attempts to call into the control plane compute notification hook
 #[derive(thiserror::Error, Debug)]
@@ -386,196 +68,6 @@ pub(crate) enum NotifyError {
     NeonLocal(anyhow::Error),
 }
 
-enum MaybeSendResult<R, K> {
-    // Please send this request while holding the lock, and if you succeed then write
-    // the request into the lock.
-    Transmit(
-        (
-            R,
-            tokio::sync::OwnedMutexGuard<Option<ComputeRemoteState<R>>>,
-        ),
-    ),
-    // Something requires sending, but you must wait for a current sender then call again
-    AwaitLock((K, Arc<tokio::sync::Mutex<Option<ComputeRemoteState<R>>>>)),
-    // Nothing requires sending
-    Noop,
-}
-
-type MaybeSendNotifyAttachResult = MaybeSendResult<NotifyAttachRequest, TenantId>;
-type MaybeSendNotifySafekeepersResult = MaybeSendResult<NotifySafekeepersRequest, TenantTimelineId>;
-
-impl ApiMethod for ComputeHookTenant {
-    type Key = TenantId;
-    type Request = NotifyAttachRequest;
-
-    const API_PATH: &'static str = "notify-attach";
-
-    fn maybe_send(
-        &self,
-        tenant_id: TenantId,
-        lock: Option<tokio::sync::OwnedMutexGuard<Option<ComputeRemoteTenantState>>>,
-    ) -> MaybeSendNotifyAttachResult {
-        let locked = match lock {
-            Some(already_locked) => already_locked,
-            None => {
-                // Lock order: this _must_ be only a try_lock, because we are called inside of the [`ComputeHook::tenants`] lock.
-                let Ok(locked) = self.get_send_lock().clone().try_lock_owned() else {
-                    return MaybeSendResult::AwaitLock((tenant_id, self.get_send_lock().clone()));
-                };
-                locked
-            }
-        };
-
-        let request = match self {
-            Self::Unsharded(unsharded_tenant) => Some(NotifyAttachRequest {
-                tenant_id,
-                shards: vec![NotifyAttachRequestShard {
-                    shard_number: ShardNumber(0),
-                    node_id: unsharded_tenant.node_id,
-                }],
-                stripe_size: None,
-                preferred_az: unsharded_tenant
-                    .preferred_az
-                    .as_ref()
-                    .map(|az| az.0.clone()),
-            }),
-            Self::Sharded(sharded_tenant)
-                if sharded_tenant.shards.len() == sharded_tenant.shard_count.count() as usize =>
-            {
-                Some(NotifyAttachRequest {
-                    tenant_id,
-                    shards: sharded_tenant
-                        .shards
-                        .iter()
-                        .map(|(shard_number, node_id)| NotifyAttachRequestShard {
-                            shard_number: *shard_number,
-                            node_id: *node_id,
-                        })
-                        .collect(),
-                    stripe_size: Some(sharded_tenant.stripe_size),
-                    preferred_az: sharded_tenant.preferred_az.as_ref().map(|az| az.0.clone()),
-                })
-            }
-            Self::Sharded(sharded_tenant) => {
-                // Sharded tenant doesn't yet have information for all its shards
-
-                tracing::info!(
-                    "ComputeHookTenant::maybe_send: not enough shards ({}/{})",
-                    sharded_tenant.shards.len(),
-                    sharded_tenant.shard_count.count()
-                );
-                None
-            }
-        };
-
-        match request {
-            None => {
-                // Not yet ready to emit a notification
-                tracing::info!("Tenant isn't yet ready to emit a notification");
-                MaybeSendResult::Noop
-            }
-            Some(request)
-                if Some(&request) == locked.as_ref().map(|s| &s.request)
-                    && locked.as_ref().map(|s| s.applied).unwrap_or(false) =>
-            {
-                tracing::info!(
-                    "Skipping notification because remote state already matches ({:?})",
-                    &request
-                );
-                // No change from the last value successfully sent, and our state indicates that the last
-                // value sent was fully applied on the control plane side.
-                MaybeSendResult::Noop
-            }
-            Some(request) => {
-                // Our request differs from the last one sent, or the last one sent was not fully applied on the compute side
-                MaybeSendResult::Transmit((request, locked))
-            }
-        }
-    }
-
-    async fn notify_local(
-        env: &LocalEnv,
-        cplane: &ComputeControlPlane,
-        req: &NotifyAttachRequest,
-    ) -> Result<(), NotifyError> {
-        let NotifyAttachRequest {
-            tenant_id,
-            shards,
-            stripe_size,
-            preferred_az: _preferred_az,
-        } = req;
-
-        for (endpoint_name, endpoint) in &cplane.endpoints {
-            if endpoint.tenant_id == *tenant_id && endpoint.status() == EndpointStatus::Running {
-                tracing::info!("Reconfiguring pageservers for endpoint {endpoint_name}");
-
-                let shard_count = match shards.len() {
-                    1 => ShardCount::unsharded(),
-                    n => ShardCount(n.try_into().expect("too many shards")),
-                };
-
-                let mut shard_infos: HashMap<ShardIndex, PageserverShardInfo> = HashMap::new();
-
-                let prefer_protocol = if endpoint.grpc {
-                    PageserverProtocol::Grpc
-                } else {
-                    PageserverProtocol::Libpq
-                };
-
-                for shard in shards.iter() {
-                    let ps_conf = env
-                        .get_pageserver_conf(shard.node_id)
-                        .expect("Unknown pageserver");
-
-                    let libpq_url = Some({
-                        let (host, port) = parse_host_port(&ps_conf.listen_pg_addr)
-                            .expect("Unable to parse listen_pg_addr");
-                        let port = port.unwrap_or(5432);
-                        format!("postgres://no_user@{host}:{port}")
-                    });
-                    let grpc_url = if let Some(grpc_addr) = &ps_conf.listen_grpc_addr {
-                        let (host, port) =
-                            parse_host_port(grpc_addr).expect("invalid gRPC address");
-                        let port = port.unwrap_or(DEFAULT_GRPC_LISTEN_PORT);
-                        Some(format!("grpc://no_user@{host}:{port}"))
-                    } else {
-                        None
-                    };
-                    let pageserver = PageserverShardConnectionInfo {
-                        id: Some(shard.node_id),
-                        libpq_url,
-                        grpc_url,
-                    };
-                    let shard_info = PageserverShardInfo {
-                        pageservers: vec![pageserver],
-                    };
-                    shard_infos.insert(
-                        ShardIndex {
-                            shard_number: shard.shard_number,
-                            shard_count,
-                        },
-                        shard_info,
-                    );
-                }
-
-                let pageserver_conninfo = PageserverConnectionInfo {
-                    shard_count,
-                    stripe_size: stripe_size.map(|val| ShardStripeSize(val.0)),
-                    shards: shard_infos,
-                    prefer_protocol,
-                };
-
-                endpoint
-                    .reconfigure_pageservers(&pageserver_conninfo)
-                    .await
-                    .map_err(NotifyError::NeonLocal)?;
-            }
-        }
-
-        Ok(())
-    }
-}
-
 /// The compute hook is a destination for notifications about changes to tenant:pageserver
 /// mapping.  It aggregates updates for the shards in a tenant, and when appropriate reconfigures
 /// the compute connection string.
@@ -595,24 +87,10 @@ pub(super) struct ComputeHook {
     // We share a client across all notifications to enable connection re-use etc when
     // sending large numbers of notifications
     client: reqwest::Client,
-}
 
-/// Callers may give us a list of these when asking us to send a bulk batch
-/// of notifications in the background.  This is a 'notification' in the sense of
-/// other code notifying us of a shard's status, rather than being the final notification
-/// that we send upwards to the control plane for the whole tenant.
-pub(crate) struct ShardUpdate<'a> {
-    pub(crate) tenant_shard_id: TenantShardId,
-    pub(crate) node_id: NodeId,
-    pub(crate) stripe_size: ShardStripeSize,
-    pub(crate) preferred_az: Option<Cow<'a, AvailabilityZone>>,
-}
-
-pub(crate) struct SafekeepersUpdate {
-    pub(crate) tenant_id: TenantId,
-    pub(crate) timeline_id: TimelineId,
-    pub(crate) generation: SafekeeperGeneration,
-    pub(crate) safekeepers: Vec<SafekeeperInfo>,
+    // Installed by `Service` post-construction when payload mode is on;
+    // read-only afterwards.
+    payload_source: std::sync::OnceLock<PayloadSource>,
 }
 
 impl ComputeHook {
@@ -638,7 +116,16 @@ impl ComputeHook {
             neon_local_lock: Default::default(),
             api_concurrency: tokio::sync::Semaphore::new(API_CONCURRENCY),
             client,
+            payload_source: Default::default(),
         })
+    }
+
+    /// Install the payload source; called once by `Service` after
+    /// construction (first writer wins).
+    pub(super) fn set_payload_source(&self, source: PayloadSource) {
+        if self.payload_source.set(source).is_err() {
+            tracing::warn!("Compute hook payload source already installed, ignoring");
+        }
     }
 
     /// For test environments: use neon_local's LocalEnv to update compute
@@ -776,6 +263,52 @@ impl ComputeHook {
         .and_then(|x| x)
     }
 
+    /// Convert a notification into the unified trigger request and PUT it
+    /// to the jobserver.  2xx (including `skipped_stale`) clears pending;
+    /// 5xx/timeout retries via the never-drop loop.
+    async fn do_trigger_notify<M: ApiMethod>(
+        &self,
+        request: &M::Request,
+        cancel: &CancellationToken,
+    ) -> Result<(), NotifyError> {
+        let (tenant_id, timeline_id, generation) = M::trigger_fields(request);
+        let trigger_url = self
+            .config
+            .jobserver_url
+            .as_ref()
+            .or(self.config.control_plane_url.as_ref())
+            .map(|base| trigger_endpoint_url(base))
+            // Startup validation (strict mode) requires jobserver_url for
+            // trigger/dual mode; this branch is only reachable in dev mode.
+            .ok_or_else(|| NotifyError::Fatal(StatusCode::SERVICE_UNAVAILABLE))?;
+
+        let payload = if self.config.compute_hook_payload.is_on() {
+            match self.payload_source.get() {
+                // The aggregate is async (reads the database).
+                Some(source) => source(tenant_id, timeline_id).await,
+                None => None,
+            }
+        } else {
+            None
+        };
+        if self.config.compute_hook_payload.is_on() && payload.is_none() {
+            tracing::debug!(
+                "Trigger request for tenant {tenant_id} carries no payload \
+                 (source unavailable or tenant unknown); jobserver will refetch"
+            );
+        }
+
+        let trigger_request = TriggerRequest {
+            tenant_id,
+            timeline_id,
+            generation,
+            reason: M::trigger_reason(),
+            payload,
+        };
+        self.do_notify_trigger(&trigger_url, &trigger_request, cancel)
+            .await
+    }
+
     /// Synchronous phase: update the per-tenant state for the next intended notification
     fn notify_attach_prepare(&self, shard_update: ShardUpdate) -> MaybeSendNotifyAttachResult {
         let mut tenants_locked = self.tenants.lock().unwrap();
@@ -883,29 +416,34 @@ impl ComputeHook {
             // - any future notification type                                     -> jobserver (default)
             // Because attach and other notifications write different tables, there is no double-write race.
             // `control_plane_url` is the unified fallback for backwards compatibility.
-            let target_url = match M::API_PATH {
-                "notify-attach" => self
-                    .config
-                    .ops_url
-                    .as_ref()
-                    .or(self.config.control_plane_url.as_ref()),
-                _ => self
-                    .config
-                    .jobserver_url
-                    .as_ref()
-                    .or(self.config.control_plane_url.as_ref()),
-            };
+            //
+            // In trigger mode the A3 split is bypassed: every notification
+            // becomes a unified trigger request to the jobserver.
+            if self.config.compute_hook_mode == ComputeHookMode::Trigger {
+                self.do_trigger_notify::<M>(&request, cancel).await
+            } else {
+                let target_url = match M::API_PATH {
+                    "notify-attach" => self
+                        .config
+                        .ops_url
+                        .as_ref()
+                        .or(self.config.control_plane_url.as_ref()),
+                    _ => self
+                        .config
+                        .jobserver_url
+                        .as_ref()
+                        .or(self.config.control_plane_url.as_ref()),
+                };
 
-            let notify_url = target_url
-                .map(|url| format!("{}/{}", url.trim_end_matches('/'), M::API_PATH))
-                // We validate at startup that ops_url or control_plane_url is set in strict mode,
-                // so this branch is unreachable in production. In dev mode without any URL configured,
-                // surface a fatal NotifyError rather than panicking.
-                .ok_or_else(|| {
-                    NotifyError::Fatal(StatusCode::SERVICE_UNAVAILABLE)
-                })?;
+                let notify_url = target_url
+                    .map(|url| format!("{}/{}", url.trim_end_matches('/'), M::API_PATH))
+                    // We validate at startup that ops_url or control_plane_url is set in strict mode,
+                    // so this branch is unreachable in production. In dev mode without any URL configured,
+                    // surface a fatal NotifyError rather than panicking.
+                    .ok_or_else(|| NotifyError::Fatal(StatusCode::SERVICE_UNAVAILABLE))?;
 
-            self.do_notify(&notify_url, &request, cancel).await
+                self.do_notify(&notify_url, &request, cancel).await
+            }
         } else {
             match self.do_notify_local::<M>(&request).await.map_err(|e| {
                 // This path is for testing only, so munge the error into our prod-style error type.
@@ -1093,91 +631,10 @@ impl ComputeHook {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use pageserver_api::shard::{DEFAULT_STRIPE_SIZE, ShardCount, ShardNumber};
-    use utils::id::TenantId;
-
-    use super::*;
-
-    #[test]
-    fn tenant_updates() -> anyhow::Result<()> {
-        let tenant_id = TenantId::generate();
-        let stripe_size = DEFAULT_STRIPE_SIZE;
-        let mut tenant_state = ComputeHookTenant::new(
-            TenantShardId {
-                tenant_id,
-                shard_count: ShardCount::new(0),
-                shard_number: ShardNumber(0),
-            },
-            ShardStripeSize(12345),
-            None,
-            NodeId(1),
-        );
-
-        // An unsharded tenant is always ready to emit a notification, but won't
-        // send the same one twice
-        let send_result = tenant_state.maybe_send(tenant_id, None);
-        let MaybeSendResult::Transmit((request, mut guard)) = send_result else {
-            anyhow::bail!("Wrong send result");
-        };
-        assert_eq!(request.shards.len(), 1);
-        assert!(request.stripe_size.is_none());
-
-        // Simulate successful send
-        *guard = Some(ComputeRemoteState {
-            request,
-            applied: true,
-        });
-        drop(guard);
-
-        // Try asking again: this should be a no-op
-        let send_result = tenant_state.maybe_send(tenant_id, None);
-        assert!(matches!(send_result, MaybeSendResult::Noop));
-
-        // Writing the first shard of a multi-sharded situation (i.e. in a split)
-        // resets the tenant state and puts it in an non-notifying state (need to
-        // see all shards)
-        tenant_state.update(ShardUpdate {
-            tenant_shard_id: TenantShardId {
-                tenant_id,
-                shard_count: ShardCount::new(2),
-                shard_number: ShardNumber(1),
-            },
-            stripe_size,
-            preferred_az: None,
-            node_id: NodeId(1),
-        });
-        assert!(matches!(
-            tenant_state.maybe_send(tenant_id, None),
-            MaybeSendResult::Noop
-        ));
-
-        // Writing the second shard makes it ready to notify
-        tenant_state.update(ShardUpdate {
-            tenant_shard_id: TenantShardId {
-                tenant_id,
-                shard_count: ShardCount::new(2),
-                shard_number: ShardNumber(0),
-            },
-            stripe_size,
-            preferred_az: None,
-            node_id: NodeId(1),
-        });
-
-        let send_result = tenant_state.maybe_send(tenant_id, None);
-        let MaybeSendResult::Transmit((request, mut guard)) = send_result else {
-            anyhow::bail!("Wrong send result");
-        };
-        assert_eq!(request.shards.len(), 2);
-        assert_eq!(request.stripe_size, Some(stripe_size));
-
-        // Simulate successful send
-        *guard = Some(ComputeRemoteState {
-            request,
-            applied: true,
-        });
-        drop(guard);
-
-        Ok(())
-    }
-}
+mod delivery_tests;
+#[cfg(test)]
+mod state_tests;
+#[cfg(test)]
+pub(crate) mod tests;
+#[cfg(test)]
+mod trigger_tests;

@@ -215,6 +215,28 @@ impl Persistence {
         Self { connection_pool }
     }
 
+    /// Test-only: same pool as [`Self::new`] without eager connections, so
+    /// tests can hold a handle with no database (read paths must not need
+    /// one).
+    #[cfg(test)]
+    pub(crate) async fn new_unconnected(database_url: String) -> Self {
+        let mut mgr_config = ManagerConfig::default();
+        mgr_config.custom_setup = Box::new(establish_connection_rustls);
+
+        let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new_with_config(
+            database_url,
+            mgr_config,
+        );
+
+        let connection_pool = Pool::builder()
+            .max_size(1)
+            .build(manager)
+            .await
+            .expect("Could not build connection pool");
+
+        Self { connection_pool }
+    }
+
     /// A helper for use during startup, where we would like to tolerate concurrent restarts of the
     /// database and the storage controller, therefore the database might not be available right away
     pub async fn await_connection(

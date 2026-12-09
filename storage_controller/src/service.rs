@@ -29,6 +29,7 @@ use pageserver_api::config::PostHogConfig;
 use pageserver_api::controller_api::{
     AvailabilityZone, MetadataHealthRecord, MetadataHealthUpdateRequest, NodeAvailability,
     NodeRegisterRequest, NodeSchedulingPolicy, NodeShard, NodeShardResponse, PlacementPolicy,
+    ScPlacements, ScSafekeeperSet, ScShard, ScShardStatus, ScTenantAssignments, ScTimelineMembers,
     ShardSchedulingPolicy, ShardsPreferredAzsRequest, ShardsPreferredAzsResponse,
     SkSchedulingPolicy, TenantCreateRequest, TenantCreateResponse, TenantCreateResponseShard,
     TenantDescribeResponse, TenantDescribeResponseShard, TenantLocateResponse, TenantPolicyRequest,
@@ -85,8 +86,8 @@ use crate::peer_client::GlobalObservedState;
 use crate::persistence::split_state::SplitState;
 use crate::persistence::{
     AbortShardSplitStatus, ControllerPersistence, DatabaseError, DatabaseResult,
-    MetadataHealthPersistence, Persistence, ShardGenerationState, TenantFilter,
-    TenantShardPersistence,
+    MetadataHealthPersistence, Persistence, ShardGenerationState, TenantFilter, TenantShardPersistence,
+    TimelinePersistence,
 };
 use crate::reconciler::{
     ReconcileError, ReconcileUnits, ReconcilerConfig, ReconcilerConfigBuilder, ReconcilerPriority,
@@ -418,7 +419,21 @@ pub struct Config {
     /// If this is None, falls back to `control_plane_url` for backwards compatibility.
     /// If both are None, the compute hook will assume it is running in a test environment
     /// and try to invoke neon_local instead.
+    ///
+    /// In trigger mode, target of the unified reconfigure-trigger endpoint
+    /// (all notification types), not just notify-safekeepers.
     pub jobserver_url: Option<String>,
+
+    /// How compute hook notifications are delivered; defaults to legacy.
+    pub compute_hook_mode: crate::compute_hook::ComputeHookMode,
+
+    /// Inline the assignments payload in trigger requests (default) or let
+    /// the jobserver refetch (`off` = thin requests).
+    pub compute_hook_payload: crate::compute_hook::ComputeHookPayload,
+
+    /// Fast exponential-backoff attempts for trigger deliveries before the
+    /// slow never-drop aging ladder.
+    pub compute_hook_trigger_fast_attempts: u32,
 
     /// Prefix for storage API endpoints of the control plane. We use this prefix to compute
     /// URLs that we use to send pageserver and safekeeper attachment locations.
@@ -531,6 +546,55 @@ pub struct Config {
     pub handle_ps_local_disk_loss: bool,
 }
 
+/// Test-only: lets unit tests build a [`Config`] with `..Default::default()`.
+#[cfg(test)]
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            pageserver_jwt_token: None,
+            safekeeper_jwt_token: None,
+            control_plane_jwt_token: None,
+            peer_jwt_token: None,
+            lakebase_admin_url: "http://lakebase-admin:8080".to_string(),
+            lakebase_admin_token: None,
+            enable_encryption: false,
+            key_material_cache_capacity: 0,
+            ops_url: None,
+            jobserver_url: None,
+            compute_hook_mode: crate::compute_hook::ComputeHookMode::default(),
+            compute_hook_payload: crate::compute_hook::ComputeHookPayload::default(),
+            compute_hook_trigger_fast_attempts: 5,
+            control_plane_url: None,
+            max_offline_interval: Duration::from_secs(60),
+            max_warming_up_interval: Duration::from_secs(300),
+            reconciler_concurrency: 8,
+            priority_reconciler_concurrency: 8,
+            safekeeper_reconciler_concurrency: 8,
+            tenant_rate_limit: NonZeroU32::new(100).unwrap(),
+            split_threshold: None,
+            max_split_shards: 0,
+            initial_split_threshold: None,
+            initial_split_shards: 0,
+            neon_local_repo_dir: None,
+            max_secondary_lag_bytes: None,
+            heartbeat_interval: Duration::from_secs(10),
+            address_for_peers: None,
+            start_as_candidate: false,
+            long_reconcile_threshold: Duration::from_secs(600),
+            use_https_pageserver_api: false,
+            use_https_safekeeper_api: false,
+            ssl_ca_certs: vec![],
+            timelines_onto_safekeepers: true,
+            use_local_compute_notifications: false,
+            timeline_safekeeper_count: 3,
+            posthog_config: None,
+            kick_secondary_downloads: false,
+            shard_split_request_timeout: Duration::MAX,
+            handle_ps_local_disk_loss: false,
+        }
+    }
+}
+
 impl From<DatabaseError> for ApiError {
     fn from(err: DatabaseError) -> ApiError {
         match err {
@@ -553,11 +617,90 @@ enum InitialShardScheduleOutcome {
     ShardScheduleError(ScheduleError),
 }
 
+/// Source of the safekeeper timeline membership served by
+/// [`Service::tenant_assignments`].  Production reads the storcon database
+/// (`timelines` joined with the safekeeper registry), which is durable and
+/// complete from timeline creation; the notify cache (legacy callbacks) is
+/// not consulted.  `new_for_tests` installs an in-memory closure.
+pub(crate) type TimelineMembershipSource = Arc<
+    dyn Fn(TenantId) -> futures::future::BoxFuture<'static, Result<Vec<ScTimelineMembers>, ApiError>>
+        + Send
+        + Sync,
+>;
+
+/// Assemble the safekeeper timeline membership of a tenant from the storcon
+/// database: only committed `sk_set` is exposed, `deleted_at` rows are
+/// dropped, hostnames missing from the registry render as "unknown", and
+/// output is ordered by timeline id.
+async fn timeline_members_from_persistence(
+    persistence: &Arc<Persistence>,
+    tenant_id: TenantId,
+) -> Result<Vec<ScTimelineMembers>, ApiError> {
+    let rows = persistence
+        .list_timelines_for_tenant(tenant_id)
+        .await
+        .map_err(|e| ApiError::InternalServerError(anyhow::anyhow!("timelines lookup: {e}")))?;
+    let safekeepers = persistence
+        .list_safekeepers()
+        .await
+        .map_err(|e| ApiError::InternalServerError(anyhow::anyhow!("safekeeper lookup: {e}")))?;
+    let hosts: HashMap<i64, String> =
+        safekeepers.into_iter().map(|sk| (sk.id, sk.host)).collect();
+
+    Ok(map_timeline_members(rows, &hosts))
+}
+
+/// Pure row-to-DTO half of [`timeline_members_from_persistence`],
+/// unit-testable without a database.
+fn map_timeline_members(
+    rows: Vec<TimelinePersistence>,
+    hosts: &HashMap<i64, String>,
+) -> Vec<ScTimelineMembers> {
+    let mut timelines = Vec::new();
+    for row in rows {
+        if row.deleted_at.is_some() {
+            continue;
+        }
+        // Timeline ids are written by storcon itself; a row that no longer
+        // parses is corruption, not a client error -- skip it.
+        let Ok(timeline_id) = TimelineId::from_str(&row.timeline_id) else {
+            warn!(
+                "skipping timeline row with unparseable id {} (tenant {})",
+                row.timeline_id, row.tenant_id
+            );
+            continue;
+        };
+        // Only the committed membership is exposed; `new_sk_set` (two-phase
+        // migration) becomes visible when it is committed into `sk_set`.
+        let members: Vec<String> = row.sk_set.iter().map(|id| id.to_string()).collect();
+        let connstrings: Vec<String> = row
+            .sk_set
+            .iter()
+            .map(|id| {
+                // Mirror the admin-side convention: a safekeeper missing
+                // from the registry renders as "unknown", not an error.
+                let host = hosts.get(id).map(String::as_str).unwrap_or("unknown");
+                format!("{}:{}", host, compute_hook::SAFEKEEPER_PG_PORT)
+            })
+            .collect();
+        timelines.push(ScTimelineMembers {
+            timeline_id,
+            generation: row.generation.max(0) as u64,
+            status: "active".to_string(),
+            members,
+            connstrings,
+        });
+    }
+    timelines.sort_by_key(|tl| tl.timeline_id);
+    timelines
+}
+
 pub struct Service {
     inner: Arc<std::sync::RwLock<ServiceState>>,
     config: Config,
     persistence: Arc<Persistence>,
     compute_hook: Arc<ComputeHook>,
+    timeline_source: TimelineMembershipSource,
     result_tx: tokio::sync::mpsc::UnboundedSender<ReconcileResultRequest>,
 
     heartbeater_ps: Heartbeater<Node, PageserverState>,
@@ -838,6 +981,196 @@ impl Service {
 
     pub fn get_http_client(&self) -> &reqwest::Client {
         &self.http_client
+    }
+
+    /// Test fixture: builds a minimal in-memory `Service` for read-path
+    /// tests ([`Self::tenant_assignments`], the `/assignments` route); no
+    /// database is contacted and no reconcilers run.  Attached shards also
+    /// need an entry in `nodes`; `timelines` seeds the in-memory
+    /// [`TimelineMembershipSource`].
+    #[cfg(test)]
+    pub(crate) async fn new_for_tests(
+        nodes: &[(NodeId, String, u16, String, u16)],
+        shards: Vec<(TenantShardId, ShardStripeSize, Option<NodeId>, bool)>,
+        timelines: Vec<(
+            utils::id::TenantTimelineId,
+            safekeeper_api::membership::SafekeeperGeneration,
+            Vec<compute_hook::SafekeeperInfo>,
+        )>,
+    ) -> anyhow::Result<Arc<Self>> {
+        let config = Config::default();
+
+        let mut nodes_map = HashMap::new();
+        for (node_id, http_host, http_port, pg_host, pg_port) in nodes {
+            let node = Node::new(
+                *node_id,
+                http_host.clone(),
+                *http_port,
+                None,
+                pg_host.clone(),
+                *pg_port,
+                None,
+                None,
+                AvailabilityZone("test_az".to_string()),
+                false,
+            )?;
+            nodes_map.insert(*node_id, node);
+        }
+
+        let mut scheduler = Scheduler::new(nodes_map.values());
+
+        let mut tenants = BTreeMap::new();
+        for (tenant_shard_id, stripe_size, attached, splitting) in shards {
+            // ShardIdentity::new rejects count==0: that is the legacy
+            // unsharded encoding, which has its own constructor.
+            let shard_identity = if tenant_shard_id.shard_count.is_unsharded() {
+                ShardIdentity::unsharded_with_stripe_size(stripe_size)
+            } else {
+                ShardIdentity::new(
+                    tenant_shard_id.shard_number,
+                    tenant_shard_id.shard_count,
+                    stripe_size,
+                )?
+            };
+            let mut shard = TenantShard::new(
+                tenant_shard_id,
+                shard_identity,
+                PlacementPolicy::Attached(1),
+                None,
+            );
+            if let Some(node_id) = attached {
+                shard.intent.set_attached(&mut scheduler, Some(node_id));
+            }
+            if splitting {
+                shard.splitting = SplitState::Splitting;
+            }
+            tenants.insert(tenant_shard_id, shard);
+        }
+
+        let compute_hook = Arc::new(ComputeHook::new(config.clone())?);
+
+        // Fixtures seed the timeline source directly (the production one
+        // reads the storcon database, unavailable to this fixture).
+        let mut seeded_timelines: HashMap<TenantId, Vec<ScTimelineMembers>> = HashMap::new();
+        for (ttid, generation, safekeepers) in timelines {
+            seeded_timelines.entry(ttid.tenant_id).or_default().push(ScTimelineMembers {
+                timeline_id: ttid.timeline_id,
+                generation: u64::from(generation.into_inner()),
+                status: "active".to_string(),
+                members: safekeepers.iter().map(|sk| sk.id.to_string()).collect(),
+                connstrings: safekeepers
+                    .iter()
+                    .map(|sk| {
+                        // Same convention as the production source: a missing
+                        // hostname renders as "unknown".
+                        format!(
+                            "{}:{}",
+                            sk.hostname.as_deref().unwrap_or("unknown"),
+                            compute_hook::SAFEKEEPER_PG_PORT
+                        )
+                    })
+                    .collect(),
+            });
+        }
+        let timeline_source: TimelineMembershipSource = Arc::new(move |tenant_id: TenantId| {
+            let timelines = seeded_timelines.get(&tenant_id).cloned().unwrap_or_default();
+            Box::pin(async move { Ok(timelines) })
+        });
+
+        let persistence = Arc::new(
+            Persistence::new_unconnected("postgres://localhost/storage_controller".to_string())
+                .await,
+        );
+
+        let (delayed_reconcile_tx, delayed_reconcile_rx) =
+            tokio::sync::mpsc::channel(MAX_DELAYED_RECONCILES);
+        let (result_tx, _result_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (abort_tx, _abort_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (startup_completion, startup_complete) = utils::completion::channel();
+        // Completing the barrier immediately: read-path tests must not block
+        // on startup reconciliation that never runs here.
+        drop(startup_completion);
+
+        let cancel = CancellationToken::new();
+        let reconcilers_cancel = cancel.child_token();
+
+        let mut http_client = reqwest::Client::builder();
+        http_client = http_client.pool_max_idle_per_host(0);
+        let http_client = http_client.build()?;
+
+        let heartbeater_ps = Heartbeater::new(
+            http_client.clone(),
+            config.pageserver_jwt_token.clone(),
+            config.max_offline_interval,
+            config.max_warming_up_interval,
+            cancel.clone(),
+        );
+        let heartbeater_sk = Heartbeater::new(
+            http_client.clone(),
+            config.safekeeper_jwt_token.clone(),
+            config.max_offline_interval,
+            config.max_warming_up_interval,
+            cancel.clone(),
+        );
+
+        let key_material_cache = Arc::new(crate::key_material::KeyMaterialCache::new(0));
+        let encryption_enabled_cache =
+            Arc::new(crate::key_material::EncryptionEnabledCache::new(0));
+        let lakebase_admin = crate::key_material::LakebaseAdminClient::new(
+            config.lakebase_admin_url.clone(),
+            config.lakebase_admin_token.clone(),
+            &config.ssl_ca_certs,
+        )?;
+
+        let this = Arc::new(Self {
+            inner: Arc::new(std::sync::RwLock::new(ServiceState::new(
+                nodes_map,
+                HashMap::new(),
+                tenants,
+                scheduler,
+                delayed_reconcile_rx,
+                LeadershipStatus::Leader,
+                reconcilers_cancel.clone(),
+            ))),
+            config: config.clone(),
+            persistence,
+            compute_hook,
+            timeline_source,
+            result_tx,
+            heartbeater_ps,
+            heartbeater_sk,
+            reconciler_concurrency: Arc::new(tokio::sync::Semaphore::new(1)),
+            priority_reconciler_concurrency: Arc::new(tokio::sync::Semaphore::new(1)),
+            delayed_reconcile_tx,
+            abort_tx,
+            startup_complete,
+            cancel,
+            reconcilers_cancel,
+            gate: Gate::default(),
+            reconcilers_gate: Gate::default(),
+            tenant_op_locks: Default::default(),
+            node_op_locks: Default::default(),
+            http_client,
+            key_material_cache,
+            encryption_enabled_cache,
+            lakebase_admin,
+            step_down_barrier: Default::default(),
+        });
+
+        Ok(this)
+    }
+
+    /// Test-fixture teardown: release the scheduler refcounts held by the
+    /// fixture's attached intents.  [`IntentState`]'s Drop debug-asserts that
+    /// no refs leak, so tests using [`Self::new_for_tests`] must call this
+    /// before dropping the service.
+    #[cfg(test)]
+    pub(crate) fn detach_all_for_tests(&self) {
+        let mut locked = self.inner.write().unwrap();
+        let state = &mut *locked;
+        for (_id, shard) in state.tenants.iter_mut() {
+            shard.intent.clear(&mut state.scheduler);
+        }
     }
 
     /// M6：注册/更新 DEK 版本（幂等 upsert，外部推入）。
@@ -2340,6 +2673,19 @@ impl Service {
             &config.ssl_ca_certs,
         )?;
 
+        // The assignments aggregate reads safekeeper timeline membership
+        // from the storcon database; `new_for_tests` installs an in-memory
+        // source.
+        let timeline_source: TimelineMembershipSource = {
+            let persistence = persistence.clone();
+            Arc::new(move |tenant_id: TenantId| {
+                let persistence = persistence.clone();
+                Box::pin(async move {
+                    timeline_members_from_persistence(&persistence, tenant_id).await
+                })
+            })
+        };
+
         let this = Arc::new(Self {
             inner: Arc::new(std::sync::RwLock::new(ServiceState::new(
                 nodes,
@@ -2353,6 +2699,7 @@ impl Service {
             config: config.clone(),
             persistence,
             compute_hook: Arc::new(ComputeHook::new(config.clone())?),
+            timeline_source,
             result_tx,
             heartbeater_ps,
             heartbeater_sk,
@@ -2377,6 +2724,37 @@ impl Service {
             lakebase_admin,
             step_down_barrier: Default::default(),
         });
+
+        // Install the trigger payload source (weak back-reference) when
+        // trigger mode inlines the assignments aggregate; same aggregate
+        // function as the GET endpoint.
+        if config.compute_hook_mode == crate::compute_hook::ComputeHookMode::Trigger
+            && config.compute_hook_payload.is_on()
+        {
+            let weak = Arc::downgrade(&this);
+            this.compute_hook.set_payload_source(Arc::new(
+                move |tenant_id: TenantId, timeline_id: Option<TimelineId>| {
+                    // The aggregate is async (reads the database): own the
+                    // Weak across the await.
+                    let weak = weak.clone();
+                    Box::pin(async move {
+                        let service = weak.upgrade()?;
+                        match service.tenant_assignments(tenant_id, timeline_id).await {
+                            Ok(assignments) => Some(assignments),
+                            // Unknown tenants (e.g. torn-down during teardown) fall
+                            // back to the thin request: the jobserver refetches.
+                            Err(e) => {
+                                tracing::debug!(
+                                    "Trigger payload source returned no assignments for \
+                                     tenant {tenant_id}: {e}"
+                                );
+                                None
+                            }
+                        }
+                    })
+                },
+            ));
+        }
 
         let result_task_this = this.clone();
         tokio::task::spawn(async move {
@@ -5958,6 +6336,119 @@ impl Service {
         Ok(TenantLocateResponse {
             shards: result,
             shard_params,
+        })
+    }
+
+    /// Read-only aggregate of a tenant's pageserver placements and
+    /// safekeeper membership, served by
+    /// `GET /control/v1/tenant/{tenant_id}/assignments`.
+    ///
+    /// Unlike [`Self::tenant_locate`], partially attached tenants do not
+    /// fail: unattached shards are reported Detached (or Pending during a
+    /// split) with zeroed node fields, so consumers can fail closed on
+    /// incomplete placements.
+    pub(crate) async fn tenant_assignments(
+        &self,
+        tenant_id: TenantId,
+        timeline_filter: Option<TimelineId>,
+    ) -> Result<ScTenantAssignments, ApiError> {
+        let mut result = Vec::new();
+        let mut shard_params: Option<ShardParameters> = None;
+        let mut saw_shards = false;
+
+        {
+            let locked = self.inner.read().unwrap();
+            tracing::debug!("Aggregating assignments for tenant {tenant_id}");
+
+            for (tenant_shard_id, shard) in
+                locked.tenants.range(TenantShardId::tenant_range(tenant_id))
+            {
+                saw_shards = true;
+
+                let generation = match shard.generation {
+                    Some(Generation::Valid(v)) => u64::from(v),
+                    _ => 0,
+                };
+
+                let status = match shard.intent.get_attached() {
+                    Some(_) => ScShardStatus::Attached,
+                    None if matches!(shard.splitting, SplitState::Splitting) => {
+                        ScShardStatus::Pending
+                    }
+                    None => ScShardStatus::Detached,
+                };
+
+                // Reuse Node::shard_location to reach the node's address fields
+                // without depending on their visibility, same as tenant_locate.
+                let (node_id, http_addr, pg_addr) = match shard.intent.get_attached() {
+                    Some(node_id) => {
+                        let node = locked
+                            .nodes
+                            .get(node_id)
+                            .expect("Pageservers may not be deleted while referenced");
+                        let loc = node.shard_location(*tenant_shard_id);
+                        (
+                            loc.node_id,
+                            format!("{}:{}", loc.listen_http_addr, loc.listen_http_port),
+                            format!("{}:{}", loc.listen_pg_addr, loc.listen_pg_port),
+                        )
+                    }
+                    None => (NodeId(0), String::new(), String::new()),
+                };
+
+                result.push(ScShard {
+                    shard_id: *tenant_shard_id,
+                    node_id,
+                    generation,
+                    status,
+                    http_addr,
+                    pg_addr,
+                });
+
+                match &shard_params {
+                    None => {
+                        shard_params = Some(ShardParameters {
+                            stripe_size: shard.shard.stripe_size,
+                            count: shard.shard.count,
+                        });
+                    }
+                    Some(params) => {
+                        if params.stripe_size != shard.shard.stripe_size {
+                            // This should never happen.  We enforce at runtime because it's simpler than
+                            // adding an extra per-tenant data structure to store the things that should be the same
+                            return Err(ApiError::BadRequest(anyhow::anyhow!(
+                                "Inconsistent shard stripe size parameters!"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !saw_shards {
+            // Timeline rows are only written for tenants that SC scheduled, so
+            // a tenant without shards is unknown to the scheduler: distinguish
+            // this from "attached but incomplete".
+            return Err(ApiError::NotFound(
+                anyhow::anyhow!("No shards for this tenant ID found").into(),
+            ));
+        }
+        let shard_params = shard_params.expect("saw_shards is true, therefore this is set");
+
+        // Safekeeper membership comes from the storcon database, read
+        // outside the state lock.
+        let mut timelines = (self.timeline_source)(tenant_id).await?;
+        if let Some(timeline_id) = timeline_filter {
+            timelines.retain(|tl| tl.timeline_id == timeline_id);
+        }
+
+        Ok(ScTenantAssignments {
+            tenant_id,
+            placements: ScPlacements {
+                shard_params,
+                shards: result,
+            },
+            safekeepers: ScSafekeeperSet { timelines },
         })
     }
 
@@ -10970,5 +11461,364 @@ mod tests {
             }),
             Some(ShardCount(4)),
         );
+    }
+
+    // ---- tenant_assignments aggregation ----
+
+    fn shard_id(tenant: TenantId, number: u8, count: u8) -> TenantShardId {
+        TenantShardId {
+            tenant_id: tenant,
+            shard_number: ShardNumber(number),
+            shard_count: ShardCount::new(count),
+        }
+    }
+
+    #[tokio::test]
+    async fn tenant_assignments_aggregates_shards_and_safekeepers() -> anyhow::Result<()> {
+        let tenant = TenantId::generate();
+        let timeline = TimelineId::generate();
+
+        let service = Service::new_for_tests(
+            &[(
+                NodeId(1),
+                "10.0.0.1".to_string(),
+                12345,
+                "10.0.0.1".to_string(),
+                6400,
+            )],
+            vec![
+                // Attached to a registered node: fully populated placement.
+                (
+                    shard_id(tenant, 0, 2),
+                    DEFAULT_STRIPE_SIZE,
+                    Some(NodeId(1)),
+                    false,
+                ),
+                // Detached: zeroed placeholder placement, not an error.
+                (shard_id(tenant, 1, 2), DEFAULT_STRIPE_SIZE, None, false),
+            ],
+            vec![(
+                utils::id::TenantTimelineId::new(tenant, timeline),
+                safekeeper_api::membership::SafekeeperGeneration::new(7),
+                vec![compute_hook::SafekeeperInfo {
+                    id: NodeId(2),
+                    hostname: Some("sk-2.example.com".to_string()),
+                }],
+            )],
+        )
+        .await?;
+
+        let assignments = service.tenant_assignments(tenant, None).await?;
+        assert_eq!(assignments.tenant_id, tenant);
+        assert_eq!(assignments.placements.shard_params.stripe_size, DEFAULT_STRIPE_SIZE);
+        assert_eq!(
+            assignments.placements.shard_params.count,
+            ShardCount::new(2)
+        );
+
+        // Shards come out in TenantShardId order.
+        assert_eq!(assignments.placements.shards.len(), 2);
+        let attached = &assignments.placements.shards[0];
+        assert_eq!(attached.shard_id, shard_id(tenant, 0, 2));
+        assert_eq!(attached.node_id, NodeId(1));
+        assert_eq!(attached.generation, 0);
+        assert!(matches!(attached.status, ScShardStatus::Attached));
+        assert_eq!(attached.http_addr, "10.0.0.1:12345");
+        assert_eq!(attached.pg_addr, "10.0.0.1:6400");
+
+        let detached = &assignments.placements.shards[1];
+        assert_eq!(detached.shard_id, shard_id(tenant, 1, 2));
+        assert_eq!(detached.node_id, NodeId(0));
+        assert!(matches!(detached.status, ScShardStatus::Detached));
+        assert_eq!(detached.http_addr, "");
+        assert_eq!(detached.pg_addr, "");
+
+        // Safekeeper membership mirrors the seeded timeline source
+        // (production reads the storcon database).
+        assert_eq!(assignments.safekeepers.timelines.len(), 1);
+        let tl = &assignments.safekeepers.timelines[0];
+        assert_eq!(tl.timeline_id, timeline);
+        assert_eq!(tl.generation, 7);
+        assert_eq!(tl.members, vec!["2".to_string()]);
+        assert_eq!(tl.connstrings, vec!["sk-2.example.com:5454".to_string()]);
+
+        // Timeline filter: a timeline_id that doesn't match filters it out.
+        let filtered = service
+            .tenant_assignments(tenant, Some(TimelineId::generate()))
+            .await?;
+        assert!(filtered.safekeepers.timelines.is_empty());
+        // ...but the filter never affects placements.
+        assert_eq!(filtered.placements.shards.len(), 2);
+
+        service.detach_all_for_tests();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tenant_assignments_unknown_tenant_is_not_found() -> anyhow::Result<()> {
+        let service = Service::new_for_tests(&[], vec![], vec![]).await?;
+
+        match service.tenant_assignments(TenantId::generate(), None).await {
+            Err(ApiError::NotFound(_)) => Ok(()),
+            other => panic!("expected NotFound, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn tenant_assignments_splitting_shard_is_pending() -> anyhow::Result<()> {
+        let tenant = TenantId::generate();
+        let service = Service::new_for_tests(
+            &[(
+                NodeId(1),
+                "10.0.0.1".to_string(),
+                12345,
+                "10.0.0.1".to_string(),
+                6400,
+            )],
+            // A shard in the middle of a split is neither attached nor
+            // detached: report Pending so consumers fail closed.
+            vec![(shard_id(tenant, 0, 1), DEFAULT_STRIPE_SIZE, None, true)],
+            vec![],
+        )
+        .await?;
+
+        let assignments = service.tenant_assignments(tenant, None).await?;
+        assert_eq!(assignments.placements.shards.len(), 1);
+        assert!(matches!(
+            assignments.placements.shards[0].status,
+            ScShardStatus::Pending
+        ));
+        service.detach_all_for_tests();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tenant_assignments_inconsistent_stripe_size_is_bad_request() -> anyhow::Result<()> {
+        let tenant = TenantId::generate();
+        let service = Service::new_for_tests(
+            &[(
+                NodeId(1),
+                "10.0.0.1".to_string(),
+                12345,
+                "10.0.0.1".to_string(),
+                6400,
+            )],
+            vec![
+                (
+                    shard_id(tenant, 0, 2),
+                    DEFAULT_STRIPE_SIZE,
+                    Some(NodeId(1)),
+                    false,
+                ),
+                // Should never happen: enforce rather than emit garbage.
+                (
+                    shard_id(tenant, 1, 2),
+                    ShardStripeSize(999),
+                    Some(NodeId(1)),
+                    false,
+                ),
+            ],
+            vec![],
+        )
+        .await?;
+
+        match service.tenant_assignments(tenant, None).await {
+            Err(ApiError::BadRequest(_)) => {
+                service.detach_all_for_tests();
+                Ok(())
+            }
+            other => panic!("expected BadRequest, got: {other:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Persistence-backed timeline membership.
+    //
+
+    /// Pure-mapping semantics (DB half covered by the `TEST_DATABASE_URL`
+    /// case below): `deleted_at` dropped, `new_sk_set` not leaked, missing
+    /// hostnames "unknown", unparseable ids skipped, ordered by timeline id.
+    #[test]
+    fn timeline_members_mapping_semantics() {
+        use crate::persistence::LsnWrapper;
+
+        let tenant = TenantId::generate();
+        // Deterministic ids, so the sort assertion is stable.
+        let timeline_a = TimelineId::from([0x01; 16]);
+        let timeline_b = TimelineId::from([0x02; 16]);
+
+        let row = |timeline_id: String,
+                   generation: i32,
+                   sk_set: Vec<i64>,
+                   new_sk_set: Option<Vec<i64>>,
+                   deleted_at: Option<chrono::DateTime<chrono::Utc>>| {
+            TimelinePersistence {
+                tenant_id: tenant.to_string(),
+                timeline_id,
+                start_lsn: LsnWrapper(Lsn(0)),
+                generation,
+                sk_set,
+                new_sk_set,
+                cplane_notified_generation: 0,
+                deleted_at,
+                sk_set_notified_generation: 0,
+            }
+        };
+
+        // Out-of-order insertion: output must be sorted by timeline id.
+        let rows = vec![
+            row(timeline_b.to_string(), 3, vec![1], None, None),
+            row(
+                timeline_a.to_string(),
+                7,
+                vec![1, 2],
+                // Two-phase membership change in flight: must not leak into
+                // the aggregate until it is committed into sk_set.
+                Some(vec![3]),
+                None,
+            ),
+            // Tombstoned timeline: dropped.
+            row(
+                TimelineId::generate().to_string(),
+                3,
+                vec![1],
+                None,
+                Some(chrono::Utc::now()),
+            ),
+            // Corrupted timeline id: skipped with a warning.
+            row("not-a-timeline-id".to_string(), 1, vec![1], None, None),
+        ];
+
+        let mut hosts = HashMap::new();
+        hosts.insert(1i64, "sk-1.example.com".to_string());
+        // Safekeeper 2 is deliberately absent from the registry.
+
+        let members = map_timeline_members(rows, &hosts);
+        assert_eq!(members.len(), 2);
+        // Sorted by timeline id.
+        assert_eq!(members[0].timeline_id, timeline_a);
+        assert_eq!(members[0].generation, 7);
+        assert_eq!(members[0].status, "active");
+        assert_eq!(members[0].members, vec!["1".to_string(), "2".to_string()]);
+        assert_eq!(
+            members[0].connstrings,
+            vec![
+                "sk-1.example.com:5454".to_string(),
+                "unknown:5454".to_string(),
+            ]
+        );
+        assert_eq!(members[1].timeline_id, timeline_b);
+        assert_eq!(members[1].members, vec!["1".to_string()]);
+        assert_eq!(
+            members[1].connstrings,
+            vec!["sk-1.example.com:5454".to_string()]
+        );
+
+        // A tenant with no rows maps to empty.
+        assert!(map_timeline_members(Vec::new(), &hosts).is_empty());
+    }
+
+    /// Same contract as persistence.rs's DB-backed tests: skip when
+    /// `TEST_DATABASE_URL` is unset.
+    async fn timeline_test_persistence() -> Option<Arc<Persistence>> {
+        const TEST_DB_ENV: &str = "TEST_DATABASE_URL";
+        let url = match std::env::var(TEST_DB_ENV) {
+            Ok(u) if !u.is_empty() => u,
+            _ => {
+                eprintln!("skipping persistence tests: {TEST_DB_ENV} not set");
+                return None;
+            }
+        };
+        let p = Persistence::new(url).await;
+        p.migration_run().await.expect("migrations must apply");
+        Some(Arc::new(p))
+    }
+
+    /// DB-backed mapping: `deleted_at` dropped, `new_sk_set` not leaked,
+    /// missing hostnames "unknown".
+    #[tokio::test]
+    async fn timeline_members_from_persistence_maps_rows() -> anyhow::Result<()> {
+        use crate::persistence::{LsnWrapper, SafekeeperUpsert};
+
+        let Some(persistence) = timeline_test_persistence().await else {
+            return Ok(());
+        };
+
+        // Unique per run: insert_timeline is on-conflict-do-nothing, so a
+        // shared test database must not carry rows from previous runs.
+        let tenant = TenantId::generate();
+        let timeline_kept = TimelineId::generate();
+        let timeline_deleted = TimelineId::generate();
+
+        persistence
+            .safekeeper_upsert(SafekeeperUpsert {
+                id: 9000001,
+                region_id: "test-region".to_string(),
+                version: 1,
+                host: "sk-9000001.example.com".to_string(),
+                port: 5454,
+                active: None,
+                http_port: 7676,
+                https_port: None,
+                availability_zone_id: "test-az".to_string(),
+            })
+            .await?;
+        // Safekeeper 9000002 is deliberately NOT registered: its connstring
+        // must fall back to "unknown" instead of failing.
+
+        persistence
+            .insert_timeline(TimelinePersistence {
+                tenant_id: tenant.to_string(),
+                timeline_id: timeline_kept.to_string(),
+                start_lsn: LsnWrapper(Lsn(0)),
+                generation: 7,
+                sk_set: vec![9000001, 9000002],
+                // Two-phase membership change in flight: must not leak into
+                // the aggregate until it is committed into sk_set.
+                new_sk_set: Some(vec![9000003]),
+                cplane_notified_generation: 0,
+                deleted_at: None,
+                sk_set_notified_generation: 0,
+            })
+            .await?;
+        persistence
+            .insert_timeline(TimelinePersistence {
+                tenant_id: tenant.to_string(),
+                timeline_id: timeline_deleted.to_string(),
+                start_lsn: LsnWrapper(Lsn(0)),
+                generation: 3,
+                sk_set: vec![9000001],
+                new_sk_set: None,
+                cplane_notified_generation: 0,
+                // Tombstoned timeline: tombstones exist for reads that already
+                // hold the timeline id, not for aggregates.
+                deleted_at: Some(chrono::Utc::now()),
+                sk_set_notified_generation: 0,
+            })
+            .await?;
+
+        let members = timeline_members_from_persistence(&persistence, tenant).await?;
+        assert_eq!(members.len(), 1);
+        let tl = &members[0];
+        assert_eq!(tl.timeline_id, timeline_kept);
+        assert_eq!(tl.generation, 7);
+        assert_eq!(tl.status, "active");
+        assert_eq!(
+            tl.members,
+            vec!["9000001".to_string(), "9000002".to_string()]
+        );
+        assert_eq!(
+            tl.connstrings,
+            vec![
+                "sk-9000001.example.com:5454".to_string(),
+                "unknown:5454".to_string(),
+            ]
+        );
+
+        // A tenant with no rows aggregates to empty (aggregate level: the 404
+        // for unknown tenants comes from missing shards, not timelines).
+        let empty = timeline_members_from_persistence(&persistence, TenantId::generate()).await?;
+        assert!(empty.is_empty());
+        Ok(())
     }
 }

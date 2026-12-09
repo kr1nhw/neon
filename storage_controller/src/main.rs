@@ -18,6 +18,7 @@ use storage_controller::metrics::preinitialize_metrics;
 use storage_controller::persistence::Persistence;
 use storage_controller::service::chaos_injector::ChaosInjector;
 use storage_controller::service::feature_flag::FeatureFlagService;
+use storage_controller::compute_hook::{ComputeHookMode, ComputeHookPayload};
 use storage_controller::service::{
     Config, HEARTBEAT_INTERVAL_DEFAULT, LONG_RECONCILE_THRESHOLD_DEFAULT,
     MAX_OFFLINE_INTERVAL_DEFAULT, MAX_WARMING_UP_INTERVAL_DEFAULT,
@@ -116,8 +117,28 @@ struct Cli {
     /// URL to jobserver (lakebase-admin) for notify-safekeepers (SK changes + compute hot-push).
     /// Used to satisfy other business needs (SK change notification + compute walproposer restart).
     /// If this is None, falls back to `control_plane_url` for backwards compatibility.
+    ///
+    /// In trigger mode, target of the unified reconfigure-trigger endpoint
+    /// (all notification types); required in strict mode.
     #[arg(long)]
     jobserver_url: Option<String>,
+
+    /// How compute hook notifications are delivered.  `legacy` (default):
+    /// notify-attach to `--ops-url`, notify-safekeepers to `--jobserver-url`.
+    /// `trigger`: all notifications go to the jobserver's reconfigure-trigger
+    /// endpoint, which owns mirror writes and compute hot-push.
+    #[arg(long, default_value = "legacy")]
+    compute_hook_mode: ComputeHookMode,
+
+    /// Inline the assignments payload in trigger requests (default `on`);
+    /// `off` falls back to thin requests.
+    #[arg(long, default_value = "on")]
+    compute_hook_payload: ComputeHookPayload,
+
+    /// Fast exponential-backoff attempts for trigger deliveries before the
+    /// slow never-drop aging ladder.
+    #[arg(long, default_value_t = 5)]
+    compute_hook_trigger_fast_attempts: u32,
 
     /// URL to control plane storage API prefix.  Used as the fallback target when
     /// `ops_url` / `jobserver_url` are not configured (backwards compatibility).
@@ -455,6 +476,17 @@ async fn async_main() -> anyhow::Result<()> {
                  storage controller can fetch plaintext DEKs on demand from the management plane"
             );
         }
+        StrictMode::Strict
+            if matches!(args.compute_hook_mode, ComputeHookMode::Trigger)
+                && args.jobserver_url.is_none() =>
+        {
+            // The trigger endpoint only lives on the jobserver; the
+            // `control_plane_url` fallback doesn't carry it.
+            anyhow::bail!(
+                "`--jobserver-url` is required in strict mode when \
+                 `--compute-hook-mode` is trigger.  This is only permitted in `--dev` mode"
+            );
+        }
         StrictMode::Strict => {
             tracing::info!("Starting in strict mode: configuration is OK.")
         }
@@ -466,6 +498,17 @@ async fn async_main() -> anyhow::Result<()> {
     let ssl_ca_certs =
         storage_controller::load_root_cas(args.ssl_ca_file.as_deref().map(|p| p.as_std_path()))
             .await?;
+
+    // In trigger mode, fail startup when the reconfigure-trigger endpoint
+    // is unreachable.
+    if matches!(args.compute_hook_mode, ComputeHookMode::Trigger) {
+        let jobserver_base = args
+            .jobserver_url
+            .as_deref()
+            .or(args.control_plane_url.as_deref())
+            .expect("strict mode validated jobserver_url; dev mode falls back to control_plane_url");
+        storage_controller::compute_hook::ping_reconfigure_trigger(jobserver_base).await?;
+    }
 
     let posthog_config = if let Ok(json) = std::env::var(POSTHOG_CONFIG_ENV) {
         let res: Result<PostHogConfig, _> = serde_json::from_str(&json);
@@ -491,6 +534,9 @@ async fn async_main() -> anyhow::Result<()> {
         ops_url: args.ops_url,
         jobserver_url: args.jobserver_url,
         control_plane_url: args.control_plane_url,
+        compute_hook_mode: args.compute_hook_mode,
+        compute_hook_payload: args.compute_hook_payload,
+        compute_hook_trigger_fast_attempts: args.compute_hook_trigger_fast_attempts,
         max_offline_interval: args
             .max_offline_interval
             .map(humantime::Duration::into)
