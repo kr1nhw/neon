@@ -123,9 +123,8 @@ pub struct TenantLocateResponse {
     pub shard_params: ShardParameters,
 }
 
-/// SDD-20261207001 module A: read-only aggregate of a tenant's pageserver
-/// placements and safekeeper membership, served by
-/// `GET /control/v1/tenant/{tenant_id}/assignments`.
+/// Read-only aggregate of a tenant's pageserver placements and safekeeper
+/// membership, served by `GET /control/v1/tenant/{tenant_id}/assignments`.
 ///
 /// Unlike [`TenantLocateResponse`], this payload targets control-plane consumers
 /// (lakebase jobserver/ops) that must also observe partially attached tenants:
@@ -170,10 +169,10 @@ pub enum ScShardStatus {
     Pending,
 }
 
-/// Safekeeper membership for the timelines of a tenant.  SDD-20261207001
-/// 决策⑥: assembled by the storage controller from the storcon database
-/// (`timelines` rows joined with the safekeeper registry), not from the
-/// notify-safekeepers callback state.
+/// Safekeeper membership for the timelines of a tenant.  Assembled by the
+/// storage controller from the storcon database (`timelines` rows joined
+/// with the safekeeper registry), not from the notify-safekeepers callback
+/// state.
 #[derive(Serialize, Deserialize, Debug)]
 pub struct ScSafekeeperSet {
     pub timelines: Vec<ScTimelineMembers>,

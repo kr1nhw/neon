@@ -79,11 +79,11 @@ pub(crate) struct StorageControllerMetricGroup {
     /// How many shards are stuck and will be ignored when considering to run optimizations
     pub(crate) storage_controller_stuck_reconciles: measured::Gauge,
 
-    /// SDD-20261207001 决策⑤: age in seconds of the most recently attempted
-    /// still-undelivered trigger notification (updated on every trigger
-    /// retry attempt, reset to 0 on delivery).  Best-effort under
-    /// concurrency: the gauge tracks the last writer, so it answers "is
-    /// something stuck and for roughly how long", not "how many".
+    /// Age in seconds of the most recently attempted still-undelivered
+    /// trigger notification (updated on every trigger retry attempt, reset
+    /// to 0 on delivery).  Best-effort under concurrency: the gauge tracks
+    /// the last writer, so it answers "is something stuck and for roughly
+    /// how long", not "how many".
     pub(crate) storage_controller_trigger_pending_age_seconds: measured::Gauge,
 
     /// HTTP request status counters for handled requests

@@ -39,7 +39,6 @@ pub(crate) const API_CONCURRENCY: usize = 32;
 /// [`crate::service::timeline_members_from_persistence`].  The safekeeper
 /// registry rows only carry the hostname (no port), so SC and the lakebase
 /// admin side (SK_PG_PORT, 5454) must agree on this constant.
-/// SDD-20261207001 module A / 决策⑥.
 pub(crate) const SAFEKEEPER_PG_PORT: u16 = 5454;
 
 /// Error type for attempts to call into the control plane compute notification hook
@@ -91,9 +90,9 @@ pub(super) struct ComputeHook {
     // sending large numbers of notifications
     client: reqwest::Client,
 
-    // SDD-20261207001 module D: installed by `Service` after construction (weak
-    // back-reference) when trigger payload mode is on; used to inline the
-    // assignments aggregate in trigger requests.  Read-only afterwards.
+    // Installed by `Service` after construction (weak back-reference) when
+    // trigger payload mode is on; used to inline the assignments aggregate
+    // in trigger requests.  Read-only afterwards.
     payload_source: std::sync::OnceLock<PayloadSource>,
 }
 
@@ -124,9 +123,9 @@ impl ComputeHook {
         })
     }
 
-    /// SDD-20261207001 module D: install the payload source used by trigger
-    /// requests when `compute_hook_payload=on`.  Called once by `Service` right
-    /// after construction; later calls are ignored (first writer wins).
+    /// Install the payload source used by trigger requests when
+    /// `compute_hook_payload=on`.  Called once by `Service` right after
+    /// construction; later calls are ignored (first writer wins).
     pub(super) fn set_payload_source(&self, source: PayloadSource) {
         if self.payload_source.set(source).is_err() {
             tracing::warn!("Compute hook payload source already installed, ignoring");
@@ -268,11 +267,11 @@ impl ComputeHook {
         .and_then(|x| x)
     }
 
-    /// SDD-20261207001 module D: convert a legacy notification request into the
-    /// unified trigger request and PUT it to the jobserver's reconfigure-trigger
-    /// endpoint.  2xx (including `skipped_stale`) is success and clears pending;
+    /// Convert a legacy notification request into the unified trigger
+    /// request and PUT it to the jobserver's reconfigure-trigger endpoint.
+    /// 2xx (including `skipped_stale`) is success and clears pending;
     /// 5xx/timeout keeps pending and retries through the trigger-specific
-    /// never-drop loop (§6.11 定稿 + 决策⑤), not the legacy bounded backoff.
+    /// never-drop loop, not the legacy bounded backoff.
     async fn do_trigger_notify<M: ApiMethod>(
         &self,
         request: &M::Request,
@@ -291,8 +290,8 @@ impl ComputeHook {
 
         let payload = if self.config.compute_hook_payload.is_on() {
             match self.payload_source.get() {
-                // SDD-20261207001 决策⑥: the aggregate reads the storcon
-                // database, so sourcing the inline payload is async.
+                // The aggregate reads the storcon database, so sourcing
+                // the inline payload is async.
                 Some(source) => source(tenant_id, timeline_id).await,
                 None => None,
             }
@@ -425,10 +424,9 @@ impl ComputeHook {
             // Because attach and other notifications write different tables, there is no double-write race.
             // `control_plane_url` is the unified fallback for backwards compatibility.
             //
-            // SDD-20261207001 module D: `compute_hook_mode=trigger` bypasses the
-            // A3 split entirely (every notification type becomes a unified
-            // trigger request to the jobserver, which owns mirror writes and
-            // compute hot-push).
+            // In `compute_hook_mode=trigger` the A3 split is bypassed entirely
+            // (every notification type becomes a unified trigger request to
+            // the jobserver, which owns mirror writes and compute hot-push).
             if self.config.compute_hook_mode == ComputeHookMode::Trigger {
                 self.do_trigger_notify::<M>(&request, cancel).await
             } else {

@@ -1081,11 +1081,10 @@ async fn handle_tenant_locate(
     json_response(StatusCode::OK, service.tenant_locate(tenant_id)?)
 }
 
-/// SDD-20261207001 module A: read-only aggregate of a tenant's pageserver
-/// placements and safekeeper membership, for lakebase control-plane consumers
-/// (jobserver/ops read-through and reconcile jobs).  Unlike tenant_locate this
-/// does not fail on partially attached tenants: see
-/// [`Service::tenant_assignments`].
+/// Read-only aggregate of a tenant's pageserver placements and safekeeper
+/// membership, for lakebase control-plane consumers (jobserver/ops
+/// read-through and reconcile jobs).  Unlike tenant_locate this does not
+/// fail on partially attached tenants: see [`Service::tenant_assignments`].
 async fn handle_tenant_assignments(
     service: Arc<Service>,
     req: Request<Body>,
@@ -1105,8 +1104,8 @@ async fn handle_tenant_assignments(
 
     json_response(
         StatusCode::OK,
-        // SDD-20261207001 决策⑥: safekeeper membership comes from the storcon
-        // database, so the aggregate is async.
+        // Safekeeper membership comes from the storcon database, so the
+        // aggregate is async.
         service.tenant_assignments(tenant_id, timeline_id).await?,
     )
 }
@@ -2782,8 +2781,8 @@ pub fn make_router(
                 RequestName("control_v1_tenant_describe"),
             )
         })
-        // SDD-20261207001 module A: read-only aggregate of placements + SK
-        // membership for lakebase jobserver/ops read-through and reconcile.
+        // Read-only aggregate of placements + SK membership for lakebase
+        // jobserver/ops read-through and reconcile.
         .get("/control/v1/tenant/:tenant_id/assignments", |r| {
             tenant_service_handler(
                 r,
@@ -3031,8 +3030,8 @@ mod test {
         );
     }
 
-    // SDD-20261207001 module A: dispatch a real GET through the router to
-    // cover the /assignments route registration and handler end to end.
+    // Dispatch a real GET through the router to cover the /assignments route
+    // registration and handler end to end.
     #[tokio::test]
     async fn tenant_assignments_route_serves_aggregate() -> anyhow::Result<()> {
         use hyper::service::Service as HyperService;

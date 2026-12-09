@@ -1,6 +1,6 @@
-//! SDD-20261207001 module D: the unified reconfigure-trigger request types
-//! and delivery helpers, split out of the compute hook module for review.
-//! See `super::ComputeHook` for the delivery pipeline.
+//! The unified reconfigure-trigger request types and delivery helpers,
+//! split out of the compute hook module.  See `super::ComputeHook` for
+//! the delivery pipeline.
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,19 +12,19 @@ use utils::id::{TenantId, TimelineId};
 
 use super::NotifyError;
 
-/// SDD-20261207001 module D: path of the jobserver's unified recompute trigger
-/// endpoint.  In [`ComputeHookMode::Trigger`], both notify-attach and
-/// notify-safekeepers notifications are converted into a single request to
-/// this endpoint on the jobserver, which owns mirror writes (rollback mode)
-/// and compute hot-push.
+/// Path of the jobserver's unified reconfigure-trigger endpoint.  In
+/// [`ComputeHookMode::Trigger`], both notify-attach and notify-safekeepers
+/// notifications are converted into a single request to this endpoint on
+/// the jobserver, which owns mirror writes (rollback mode) and compute
+/// hot-push.
 const TRIGGER_API_PATH: &str = "internal/compute/reconfigure-trigger";
 
-/// SDD-20261207001 module D: how compute hook notifications are delivered.
+/// How compute hook notifications are delivered.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ComputeHookMode {
     /// Legacy behaviour: notify-attach goes to `ops_url`, notify-safekeepers (and
     /// future notification types) go to `jobserver_url`.  This is the default and
-    /// must remain byte-for-byte identical to the pre-module-D behaviour.
+    /// must remain byte-for-byte identical to the legacy behaviour.
     #[default]
     Legacy,
     /// All notification types (attach and safekeeper) are converted to
@@ -34,11 +34,10 @@ pub enum ComputeHookMode {
     Trigger,
 }
 
-/// SDD-20261207001 module D: whether trigger requests inline the full
-/// assignments payload (same shape as `GET /control/v1/tenant/{id}/assignments`)
-/// or stay thin and let the jobserver refetch it.  Default is `on` (T-胖:
-/// trigger requests carry the aggregate inline); `off` is the escape hatch
-/// back to thin requests (01-design §10).
+/// Whether trigger requests inline the full assignments payload (same
+/// shape as `GET /control/v1/tenant/{id}/assignments`) or stay thin and
+/// let the jobserver refetch it.  Default is `on`; `off` is the escape
+/// hatch back to thin requests.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ComputeHookPayload {
     Off,
@@ -52,11 +51,10 @@ impl ComputeHookPayload {
     }
 }
 
-/// SDD-20261207001 module D: request body for the jobserver's unified
-/// reconfigure-trigger endpoint.  Field names match the Java `TriggerRequest`
-/// record (snake_case JSON): the jobserver treats 2xx (including
-/// `skipped_stale`) as success and 5xx/timeout as
-/// "keep pending, retry with backoff".
+/// Request body for the jobserver's unified reconfigure-trigger endpoint.
+/// Field names match the Java `TriggerRequest` record (snake_case JSON):
+/// the jobserver treats 2xx (including `skipped_stale`) as success and
+/// 5xx/timeout as "keep pending, retry with backoff".
 #[derive(Serialize, Debug)]
 pub(super) struct TriggerRequest {
     pub(super) tenant_id: TenantId,
@@ -69,12 +67,12 @@ pub(super) struct TriggerRequest {
 
 /// Sources the payload for trigger requests when [`Config::compute_hook_payload`]
 /// is on: the same aggregate that serves `GET /control/v1/tenant/{id}/assignments`
-/// (module A's `Service::tenant_assignments`), installed post-construction by
+/// (`Service::tenant_assignments`), installed post-construction by
 /// `Service` to avoid a circular Arc.
 ///
-/// SDD-20261207001 决策⑥: the aggregate reads the storcon database (safekeeper
-/// timeline membership is durable there, complete from the moment of timeline
-/// creation), so the source is async and returns a boxed future.
+/// The aggregate reads the storcon database (safekeeper timeline membership
+/// is durable there, complete from the moment of timeline creation), so the
+/// source is async and returns a boxed future.
 pub(crate) type PayloadSource = Arc<
     dyn Fn(
             TenantId,
@@ -89,10 +87,10 @@ pub(super) fn trigger_endpoint_url(base_url: &str) -> String {
     format!("{}/{}", base_url.trim_end_matches('/'), TRIGGER_API_PATH)
 }
 
-/// SDD-20261207001 module D: startup reachability check for the jobserver's
-/// reconfigure-trigger endpoint, used when `compute_hook_mode=trigger`
-/// (strict-mode style: an unreachable jobserver fails startup instead of
-/// silently queueing notifications that can never be delivered).
+/// Startup reachability check for the jobserver's reconfigure-trigger
+/// endpoint, used when `compute_hook_mode=trigger` (strict-mode style: an
+/// unreachable jobserver fails startup instead of silently queueing
+/// notifications that can never be delivered).
 ///
 /// Any HTTP response (including 4xx/5xx from an unexpected body) proves the
 /// endpoint is deployed and reachable: we send an intentionally bodyless-ish
@@ -131,18 +129,18 @@ pub async fn ping_reconfigure_trigger(base_url: &str) -> anyhow::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// SDD-20261207001 §6.11 + 决策⑤: trigger delivery retry policy.
+// Trigger delivery retry policy.
 //
 
 /// Age at which a still-undelivered trigger notification escalates its retry
-/// log to WARN (决策⑤: 把静默心跳变成可运维可见).
+/// log to WARN.
 const TRIGGER_AGE_WARN: Duration = Duration::from_secs(30 * 60);
 
 /// Age at which a still-undelivered trigger notification escalates its retry
 /// log to ERROR.
 const TRIGGER_AGE_ERROR: Duration = Duration::from_secs(60 * 60);
 
-/// SDD-20261207001 决策⑤: delay before the next trigger delivery attempt.
+/// Delay before the next trigger delivery attempt.
 ///
 /// Fast phase (attempts `1..=fast_attempts`): exponential backoff, 100ms
 /// doubling, capped at 30s.  Slow phase (every attempt after that): aging
@@ -171,9 +169,9 @@ pub(super) fn trigger_retry_delay(attempt: u32, fast_attempts: u32) -> Duration 
 }
 
 impl super::ComputeHook {
-    /// SDD-20261207001 §6.11 定稿 + 决策⑤: delivery loop for trigger requests.
-    /// Unlike the legacy bounded backoff loop (`do_notify`: ~10 attempts, then
-    /// surfaces the error), this loop never drops a retryable failure: after
+    /// Delivery loop for trigger requests.  Unlike the legacy bounded
+    /// backoff loop (`do_notify`: ~10 attempts, then surfaces the error),
+    /// this loop never drops a retryable failure: after
     /// `Config::compute_hook_trigger_fast_attempts` fast exponential attempts
     /// it degrades to the [`trigger_retry_delay`] aging ladder and keeps
     /// retrying until the request is delivered (any 2xx), the failure turns
@@ -181,12 +179,12 @@ impl super::ComputeHook {
     /// or the storage controller shuts down.  The notification stays pending
     /// the whole time; only a 2xx clears it (see `notify_execute`).
     ///
-    /// Age visibility (决策⑤): elapsed time since the first attempt is
-    /// exported as the `storage_controller_trigger_pending_age_seconds` gauge
-    /// and logged with escalating severity (WARN after 30min, ERROR after
-    /// 1h), so a long-failing jobserver surfaces in monitoring instead of an
-    /// infinite quiet heartbeat.  After a jobserver recovery, the next ladder
-    /// step (60min at worst) delivers.
+    /// Age visibility: elapsed time since the first attempt is exported as
+    /// the `storage_controller_trigger_pending_age_seconds` gauge and logged
+    /// with escalating severity (WARN after 30min, ERROR after 1h), so a
+    /// long-failing jobserver surfaces in monitoring instead of an infinite
+    /// quiet heartbeat.  After a jobserver recovery, the next ladder step
+    /// (60min at worst) delivers.
     pub(super) async fn do_notify_trigger<Req: serde::Serialize + std::fmt::Debug>(
         &self,
         url: &String,

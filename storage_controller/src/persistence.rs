@@ -215,7 +215,7 @@ impl Persistence {
         Self { connection_pool }
     }
 
-    /// SDD-20261207001: test-only constructor.  Builds the same pool type as
+    /// Test-only constructor.  Builds the same pool type as
     /// [`Self::new`], but without eager connections (no `min_idle`, no
     /// check-out probing), so unit tests can hold a [`Persistence`] handle
     /// without any database: any code path that actually touches the database

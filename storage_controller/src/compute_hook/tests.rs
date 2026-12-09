@@ -58,8 +58,8 @@ fn sc_assignments_json_contract() {
         },
         safekeepers: ScSafekeeperSet {
             // Literal member list (the aggregate's persistence mapping lives
-            // behind 决策⑥'s TimelineMembershipSource): one registered sk and
-            // one with the "unknown" hostname convention.
+            // behind TimelineMembershipSource): one registered sk and one
+            // with the "unknown" hostname convention.
             timelines: vec![ScTimelineMembers {
                 timeline_id: timeline,
                 generation: 7,
@@ -238,7 +238,7 @@ fn tenant_updates() -> anyhow::Result<()> {
     Ok(())
 }
 
-// ---- SDD-20261207001 module D: unified trigger request ----
+// ---- unified trigger request ----
 
 fn attach_request(tenant: TenantId) -> NotifyAttachRequest {
     NotifyAttachRequest {
@@ -264,9 +264,8 @@ fn safekeepers_request(tenant: TenantId, timeline: TimelineId) -> NotifySafekeep
     }
 }
 
-/// Trigger mapping for attach notifications (01-design §6.7 SC 项: 三类
-/// 通知映射 + timeline 空): tenant-scoped, no timeline, no generation,
-/// reason `ps_attach`, payload omitted when off.
+/// Trigger mapping for attach notifications: tenant-scoped, no timeline,
+/// no generation, reason `ps_attach`, payload omitted when off.
 #[test]
 fn trigger_request_attach_class_contract() {
     let tenant = TenantId::from([0xab; 16]);
@@ -319,9 +318,8 @@ fn trigger_request_sk_class_contract() {
     assert_eq!(json["reason"], serde_json::json!("sk_generation"));
 }
 
-/// Payload on (01-design §6.7 SC 项: payload 开/关): the inline payload is
-/// the same aggregate as the GET endpoint (module A contract), embedded
-/// under the `payload` key.
+/// Payload on: the inline payload is the same aggregate as the GET
+/// endpoint, embedded under the `payload` key.
 #[test]
 fn trigger_request_payload_inline_contract() {
     use pageserver_api::controller_api::{
@@ -395,9 +393,8 @@ fn trigger_endpoint_url_composition() {
     );
 }
 
-/// Startup ping (T-5.1 AC: ping 失败用例): any HTTP response counts as
-/// reachable (we send a synthetic body, 4xx is expected); transport-level
-/// failure rejects.
+/// Startup ping: any HTTP response counts as reachable (we send a
+/// synthetic body, 4xx is expected); transport-level failure rejects.
 #[tokio::test]
 async fn ping_reconfigure_trigger_success_on_http_response() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -458,8 +455,7 @@ async fn ping_reconfigure_trigger_failure_on_unreachable() {
     assert!(result.is_err(), "unreachable endpoint must fail the ping");
 }
 
-/// Defaults: mode stays legacy (byte-identical baseline until rollout step 3
-/// flips it); payload defaults ON (T-胖, 01-design §6.2 -- `off` is the escape
+/// Defaults: mode stays legacy; payload defaults ON (`off` is the escape
 /// hatch).
 #[test]
 fn compute_hook_mode_defaults_to_legacy() {
@@ -468,11 +464,10 @@ fn compute_hook_mode_defaults_to_legacy() {
 }
 
 // ---------------------------------------------------------------------------
-// SDD-20261207001 module D: delivery-path coverage for the notify pipeline
-// (CI gate: diff coverage >= 80%).  These tests drive `notify_execute` /
-// `do_trigger_notify` against a local mock HTTP server, exercising the
-// Trigger/Legacy mode routing and the payload on/off branches that the
-// contract tests above cannot reach.
+// Delivery-path coverage for the notify pipeline.  These tests drive
+// `notify_execute` / `do_trigger_notify` against a local mock HTTP server,
+// exercising the Trigger/Legacy mode routing and the payload on/off
+// branches that the contract tests above cannot reach.
 // ---------------------------------------------------------------------------
 
 /// Minimal one-shot-per-connection HTTP/1.1 mock server: captures the raw
@@ -720,9 +715,8 @@ async fn notify_execute_noop_returns_ok() {
 }
 
 // ---------------------------------------------------------------------------
-// SDD-20261207001: state-machine arm coverage (update/remove_shard, timeline
-// maybe_send) and legacy safekeepers routing, which the delivery tests above
-// don't reach.
+// State-machine arm coverage (update/remove_shard, timeline maybe_send) and
+// legacy safekeepers routing, which the delivery tests above don't reach.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -903,8 +897,8 @@ async fn notify_safekeepers_legacy_routes_to_jobserver_url() {
     ))
     .unwrap();
 
-    // The SK-class legacy callback targets jobserver_url (module D routing),
-    // not ops_url which is used by notify-attach.
+    // The SK-class legacy callback targets jobserver_url, not ops_url which
+    // is used by notify-attach.
     let result = hook
         .notify_safekeepers(
             SafekeepersUpdate {
@@ -1027,11 +1021,11 @@ async fn set_payload_source_first_writer_wins() {
 }
 
 // ---------------------------------------------------------------------------
-// SDD-20261207001 §6.11 定稿 + 决策⑤: trigger retry policy.
+// Trigger retry policy.
 //
 
-/// 决策⑤: fast exponential phase, then the aging ladder 5min -> 15min ->
-/// 60min cap (V-17 阶梯间隔断言, pure-function form).
+/// Fast exponential phase, then the aging ladder 5min -> 15min -> 60min cap
+/// (pure-function form).
 #[test]
 fn trigger_retry_delay_fast_then_aging_ladder() {
     use super::trigger::trigger_retry_delay;
@@ -1062,9 +1056,9 @@ fn trigger_retry_delay_fast_then_aging_ladder() {
     assert_eq!(trigger_retry_delay(1, 0), Duration::from_secs(300));
 }
 
-/// §6.11 定稿: a retryable failure (503) is never dropped -- the trigger
-/// delivery keeps retrying through the ladder; SC shutdown (cancellation) is
-/// the only exit besides delivery.  V-17 "pending 永不清除（5xx 持续）".
+/// A retryable failure (503) is never dropped -- the trigger delivery keeps
+/// retrying through the ladder; SC shutdown (cancellation) is the only exit
+/// besides delivery.
 #[tokio::test]
 async fn notify_execute_trigger_mode_never_drops_retryable_failures() {
     let (addr, received, server) = spawn_mock_server("503 Service Unavailable").await;
