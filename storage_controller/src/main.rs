@@ -118,30 +118,25 @@ struct Cli {
     /// Used to satisfy other business needs (SK change notification + compute walproposer restart).
     /// If this is None, falls back to `control_plane_url` for backwards compatibility.
     ///
-    /// In `--compute-hook-mode=trigger` this URL is the target of the
-    /// unified `PUT /internal/compute/reconfigure-trigger` endpoint (all
-    /// notification types) and is required in strict mode.
+    /// In trigger mode, target of the unified reconfigure-trigger endpoint
+    /// (all notification types); required in strict mode.
     #[arg(long)]
     jobserver_url: Option<String>,
 
-    /// How compute hook notifications are delivered.
-    /// `legacy` (default): notify-attach goes to `--ops-url`, notify-safekeepers
-    /// to `--jobserver-url`.  `trigger`: every notification is converted to a
-    /// unified trigger request to `{--jobserver-url}/internal/compute/reconfigure-trigger`,
-    /// where the jobserver owns mirror writes and compute hot-push.
+    /// How compute hook notifications are delivered.  `legacy` (default):
+    /// notify-attach to `--ops-url`, notify-safekeepers to `--jobserver-url`.
+    /// `trigger`: all notifications go to the jobserver's reconfigure-trigger
+    /// endpoint, which owns mirror writes and compute hot-push.
     #[arg(long, default_value = "legacy")]
     compute_hook_mode: ComputeHookMode,
 
-    /// Inline the full assignments payload (same aggregate as
-    /// `GET /control/v1/tenant/{id}/assignments`) in trigger requests,
-    /// instead of letting the jobserver refetch it.  Default `on`; `off` is
-    /// the escape hatch back to thin requests.
+    /// Inline the assignments payload in trigger requests (default `on`);
+    /// `off` falls back to thin requests.
     #[arg(long, default_value = "on")]
     compute_hook_payload: ComputeHookPayload,
 
-    /// Fast exponential-backoff attempts for trigger deliveries before
-    /// degrading to the slow aging ladder (5min/15min/60min cap) that never
-    /// gives up.
+    /// Fast exponential-backoff attempts for trigger deliveries before the
+    /// slow never-drop aging ladder.
     #[arg(long, default_value_t = 5)]
     compute_hook_trigger_fast_attempts: u32,
 
@@ -485,9 +480,8 @@ async fn async_main() -> anyhow::Result<()> {
             if matches!(args.compute_hook_mode, ComputeHookMode::Trigger)
                 && args.jobserver_url.is_none() =>
         {
-            // The unified trigger endpoint only lives on the jobserver, and
-            // `control_plane_url` fallback targets a storage API prefix that
-            // doesn't carry it -- require an explicit jobserver URL.
+            // The trigger endpoint only lives on the jobserver; the
+            // `control_plane_url` fallback doesn't carry it.
             anyhow::bail!(
                 "`--jobserver-url` is required in strict mode when \
                  `--compute-hook-mode` is trigger.  This is only permitted in `--dev` mode"
@@ -505,9 +499,8 @@ async fn async_main() -> anyhow::Result<()> {
         storage_controller::load_root_cas(args.ssl_ca_file.as_deref().map(|p| p.as_std_path()))
             .await?;
 
-    // In trigger mode, refuse to start when the jobserver's
-    // reconfigure-trigger endpoint is unreachable (strict-style fail-fast:
-    // notifications that could never be delivered should not queue).
+    // In trigger mode, fail startup when the reconfigure-trigger endpoint
+    // is unreachable.
     if matches!(args.compute_hook_mode, ComputeHookMode::Trigger) {
         let jobserver_base = args
             .jobserver_url

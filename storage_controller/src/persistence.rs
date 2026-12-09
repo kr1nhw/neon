@@ -215,11 +215,9 @@ impl Persistence {
         Self { connection_pool }
     }
 
-    /// Test-only constructor.  Builds the same pool type as
-    /// [`Self::new`], but without eager connections (no `min_idle`, no
-    /// check-out probing), so unit tests can hold a [`Persistence`] handle
-    /// without any database: any code path that actually touches the database
-    /// would fail, which is the point -- read-path tests must not need it.
+    /// Test-only: same pool as [`Self::new`] without eager connections, so
+    /// tests can hold a handle with no database (read paths must not need
+    /// one).
     #[cfg(test)]
     pub(crate) async fn new_unconnected(database_url: String) -> Self {
         let mut mgr_config = ManagerConfig::default();

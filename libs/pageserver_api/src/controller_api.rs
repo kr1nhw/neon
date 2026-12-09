@@ -126,12 +126,10 @@ pub struct TenantLocateResponse {
 /// Read-only aggregate of a tenant's pageserver placements and safekeeper
 /// membership, served by `GET /control/v1/tenant/{tenant_id}/assignments`.
 ///
-/// Unlike [`TenantLocateResponse`], this payload targets control-plane consumers
-/// (lakebase jobserver/ops) that must also observe partially attached tenants:
-/// shards without an attached pageserver are reported with status
-/// Detached (or Pending while a shard split is in flight) instead of failing the
-/// request, with a zeroed `node_id` and empty `http_addr`/`pg_addr` so that the
-/// consumer can fail closed on incomplete placements rather than speculate.
+/// Unlike [`TenantLocateResponse`], partially attached tenants do not
+/// fail: unattached shards are reported Detached (or Pending during a
+/// split) with zeroed node fields and empty addresses, so consumers can
+/// fail closed on incomplete placements.
 #[derive(Serialize, Deserialize, Debug)]
 pub struct ScTenantAssignments {
     pub tenant_id: TenantId,
@@ -169,10 +167,8 @@ pub enum ScShardStatus {
     Pending,
 }
 
-/// Safekeeper membership for the timelines of a tenant.  Assembled by the
-/// storage controller from the storcon database (`timelines` rows joined
-/// with the safekeeper registry), not from the notify-safekeepers callback
-/// state.
+/// Safekeeper membership for the timelines of a tenant, assembled from the
+/// storcon database rather than the notify-safekeepers callback state.
 #[derive(Serialize, Deserialize, Debug)]
 pub struct ScSafekeeperSet {
     pub timelines: Vec<ScTimelineMembers>,

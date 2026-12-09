@@ -420,24 +420,19 @@ pub struct Config {
     /// If both are None, the compute hook will assume it is running in a test environment
     /// and try to invoke neon_local instead.
     ///
-    /// In `compute_hook_mode=trigger` this URL is the target of the unified
-    /// `PUT /internal/compute/reconfigure-trigger` endpoint (all notification
-    /// types), not just notify-safekeepers.
+    /// In trigger mode, target of the unified reconfigure-trigger endpoint
+    /// (all notification types), not just notify-safekeepers.
     pub jobserver_url: Option<String>,
 
-    /// How compute hook notifications are delivered (legacy split callbacks
-    /// vs. unified trigger endpoint).  Defaults to legacy.
+    /// How compute hook notifications are delivered; defaults to legacy.
     pub compute_hook_mode: crate::compute_hook::ComputeHookMode,
 
-    /// Inline the full assignments payload in trigger requests (same
-    /// aggregate as `GET /control/v1/tenant/{id}/assignments`) instead of
-    /// letting the jobserver refetch.  Defaults to on; `off` is the escape
-    /// hatch back to thin requests.
+    /// Inline the assignments payload in trigger requests (default) or let
+    /// the jobserver refetch (`off` = thin requests).
     pub compute_hook_payload: crate::compute_hook::ComputeHookPayload,
 
-    /// Number of fast exponential-backoff attempts for trigger deliveries
-    /// before degrading to the slow aging ladder (5min -> 15min -> 60min
-    /// cap) that never gives up.
+    /// Fast exponential-backoff attempts for trigger deliveries before the
+    /// slow never-drop aging ladder.
     pub compute_hook_trigger_fast_attempts: u32,
 
     /// Prefix for storage API endpoints of the control plane. We use this prefix to compute
@@ -551,8 +546,7 @@ pub struct Config {
     pub handle_ps_local_disk_loss: bool,
 }
 
-/// Test-only defaults so that unit tests can construct a [`Config`] with
-/// `..Default::default()` instead of listing every field.
+/// Test-only: lets unit tests build a [`Config`] with `..Default::default()`.
 #[cfg(test)]
 impl Default for Config {
     fn default() -> Self {
@@ -624,17 +618,10 @@ enum InitialShardScheduleOutcome {
 }
 
 /// Source of the safekeeper timeline membership served by
-/// [`Service::tenant_assignments`] (and inlined into trigger payloads, which
-/// use the same aggregate).
-///
-/// Production installs a closure over the storcon database: the `timelines`
-/// rows written by timeline creation/migration joined with the safekeeper
-/// registry for hostnames.  This is durable (survives SC restarts) and
-/// complete (a timeline is visible from the moment its creation quorum is
-/// committed), unlike the compute-hook notify cache which is only populated
-/// on membership changes -- that cache remains the state backing legacy
-/// notify callbacks and is not consulted by the aggregate.
-/// `new_for_tests` installs an in-memory closure instead.
+/// [`Service::tenant_assignments`].  Production reads the storcon database
+/// (`timelines` joined with the safekeeper registry), which is durable and
+/// complete from timeline creation; the notify cache (legacy callbacks) is
+/// not consulted.  `new_for_tests` installs an in-memory closure.
 pub(crate) type TimelineMembershipSource = Arc<
     dyn Fn(TenantId) -> futures::future::BoxFuture<'static, Result<Vec<ScTimelineMembers>, ApiError>>
         + Send
@@ -642,16 +629,9 @@ pub(crate) type TimelineMembershipSource = Arc<
 >;
 
 /// Assemble the safekeeper timeline membership of a tenant from the storcon
-/// database.
-///
-/// Semantics (must stay aligned with what the notify path guarantees):
-/// - only the committed membership (`sk_set`) is exposed; two-phase changes
-///   (`new_sk_set`) become visible when they take effect;
-/// - rows marked `deleted_at` are dropped;
-/// - a safekeeper absent from the registry renders as hostname `unknown`
-///   (admin-side convention) rather than failing the whole aggregate;
-/// - unparseable timeline ids (data corruption) are skipped with a warning;
-/// - output is ordered by timeline id for deterministic responses.
+/// database: only committed `sk_set` is exposed, `deleted_at` rows are
+/// dropped, hostnames missing from the registry render as "unknown", and
+/// output is ordered by timeline id.
 async fn timeline_members_from_persistence(
     persistence: &Arc<Persistence>,
     tenant_id: TenantId,
@@ -670,8 +650,8 @@ async fn timeline_members_from_persistence(
     Ok(map_timeline_members(rows, &hosts))
 }
 
-/// Pure row-to-DTO mapping half of [`timeline_members_from_persistence`],
-/// split out so the mapping is unit-testable without a database.
+/// Pure row-to-DTO half of [`timeline_members_from_persistence`],
+/// unit-testable without a database.
 fn map_timeline_members(
     rows: Vec<TimelinePersistence>,
     hosts: &HashMap<i64, String>,
@@ -1003,18 +983,11 @@ impl Service {
         &self.http_client
     }
 
-    /// Test fixture for read-path tests ([`Self::tenant_assignments`], the
-    /// `/assignments` HTTP route).  Builds a minimal in-memory `Service`
-    /// around the given shard placements and safekeeper membership: no
-    /// database is contacted (lazy pool, see [`Persistence::new_unconnected`])
-    /// and no reconcilers run.
-    ///
-    /// - `nodes`: `(node_id, http_host, http_port, pg_host, pg_port)`
-    /// - `shards`: `(shard id, stripe size, attached node or None, splitting)`
-    ///   -- attached shards also need an entry in `nodes`.
-    /// - `timelines`: safekeeper membership seeded into the aggregate's
-    ///   in-memory [`TimelineMembershipSource`] (production reads the storcon
-    ///   database, which this fixture does not contact).
+    /// Test fixture: builds a minimal in-memory `Service` for read-path
+    /// tests ([`Self::tenant_assignments`], the `/assignments` route); no
+    /// database is contacted and no reconcilers run.  Attached shards also
+    /// need an entry in `nodes`; `timelines` seeds the in-memory
+    /// [`TimelineMembershipSource`].
     #[cfg(test)]
     pub(crate) async fn new_for_tests(
         nodes: &[(NodeId, String, u16, String, u16)],
@@ -1076,9 +1049,8 @@ impl Service {
 
         let compute_hook = Arc::new(ComputeHook::new(config.clone())?);
 
-        // Fixtures seed the aggregate's timeline source directly (the
-        // production source reads the storcon database, which
-        // `Persistence::new_unconnected` below cannot serve).
+        // Fixtures seed the timeline source directly (the production one
+        // reads the storcon database, unavailable to this fixture).
         let mut seeded_timelines: HashMap<TenantId, Vec<ScTimelineMembers>> = HashMap::new();
         for (ttid, generation, safekeepers) in timelines {
             seeded_timelines.entry(ttid.tenant_id).or_default().push(ScTimelineMembers {
@@ -2701,9 +2673,9 @@ impl Service {
             &config.ssl_ca_certs,
         )?;
 
-        // The assignments aggregate reads safekeeper timeline membership from
-        // the storcon database.  Install the production source;
-        // `new_for_tests` installs an in-memory one.
+        // The assignments aggregate reads safekeeper timeline membership
+        // from the storcon database; `new_for_tests` installs an in-memory
+        // source.
         let timeline_source: TimelineMembershipSource = {
             let persistence = persistence.clone();
             Arc::new(move |tenant_id: TenantId| {
@@ -2753,19 +2725,17 @@ impl Service {
             step_down_barrier: Default::default(),
         });
 
-        // Install the trigger payload source (weak back-reference into this
-        // Service) when trigger mode carries the full assignments aggregate.
-        // Uses the same aggregate function that serves
-        // `GET /control/v1/tenant/{id}/assignments`, so the trigger payload
-        // and the GET endpoint cannot disagree.
+        // Install the trigger payload source (weak back-reference) when
+        // trigger mode inlines the assignments aggregate; same aggregate
+        // function as the GET endpoint.
         if config.compute_hook_mode == crate::compute_hook::ComputeHookMode::Trigger
             && config.compute_hook_payload.is_on()
         {
             let weak = Arc::downgrade(&this);
             this.compute_hook.set_payload_source(Arc::new(
                 move |tenant_id: TenantId, timeline_id: Option<TimelineId>| {
-                    // The aggregate reads the storcon database, so the
-                    // source must be async: own the Weak across the await.
+                    // The aggregate is async (reads the database): own the
+                    // Weak across the await.
                     let weak = weak.clone();
                     Box::pin(async move {
                         let service = weak.upgrade()?;
@@ -6369,21 +6339,14 @@ impl Service {
         })
     }
 
-    /// Read-only aggregate of pageserver placements and safekeeper
-    /// membership for one tenant, served by
+    /// Read-only aggregate of a tenant's pageserver placements and
+    /// safekeeper membership, served by
     /// `GET /control/v1/tenant/{tenant_id}/assignments`.
     ///
-    /// Unlike [`Self::tenant_locate`], a tenant whose shards are not all attached
-    /// does not result in an error: those shards are reported with status
-    /// Detached (or Pending while a shard split is in flight) and zeroed node
-    /// fields, so that control-plane consumers (lakebase jobserver/ops) can fail
-    /// closed on incomplete placements instead of speculating.  A tenant is only
-    /// reported as unknown (404) when SC holds no shards for it.
-    ///
-    /// Safekeeper membership is sourced from the storcon database via
-    /// [`TimelineMembershipSource`] (durable and complete from timeline
-    /// creation), which is why this is async; the notify cache inside the
-    /// compute hook is not consulted.
+    /// Unlike [`Self::tenant_locate`], partially attached tenants do not
+    /// fail: unattached shards are reported Detached (or Pending during a
+    /// split) with zeroed node fields, so consumers can fail closed on
+    /// incomplete placements.
     pub(crate) async fn tenant_assignments(
         &self,
         tenant_id: TenantId,
@@ -6472,10 +6435,8 @@ impl Service {
         }
         let shard_params = shard_params.expect("saw_shards is true, therefore this is set");
 
-        // Safekeeper membership comes from the storcon database: durable and
-        // complete from the moment of timeline creation.  Runs outside the
-        // ServiceState read lock, holding no locks across the database
-        // roundtrip.
+        // Safekeeper membership comes from the storcon database, read
+        // outside the state lock.
         let mut timelines = (self.timeline_source)(tenant_id).await?;
         if let Some(timeline_id) = timeline_filter {
             timelines.retain(|tl| tl.timeline_id == timeline_id);
@@ -11674,14 +11635,9 @@ mod tests {
     // Persistence-backed timeline membership.
     //
 
-    /// Pure-mapping semantics, no database needed (the DB roundtrip half is
-    /// covered by the `TEST_DATABASE_URL` case below):
-    /// - `deleted_at` rows are dropped;
-    /// - the uncommitted `new_sk_set` of a two-phase change is not leaked;
-    /// - a safekeeper missing from the registry renders as hostname
-    ///   "unknown" rather than failing the aggregate;
-    /// - unparseable timeline ids are skipped;
-    /// - output is ordered by timeline id.
+    /// Pure-mapping semantics (DB half covered by the `TEST_DATABASE_URL`
+    /// case below): `deleted_at` dropped, `new_sk_set` not leaked, missing
+    /// hostnames "unknown", unparseable ids skipped, ordered by timeline id.
     #[test]
     fn timeline_members_mapping_semantics() {
         use crate::persistence::LsnWrapper;
@@ -11778,12 +11734,8 @@ mod tests {
         Some(Arc::new(p))
     }
 
-    /// The aggregate's safekeeper membership is assembled from the
-    /// storcon database -- durable across SC restarts and complete from the
-    /// moment of timeline creation.  `deleted_at` rows are dropped, the
-    /// uncommitted `new_sk_set` of a two-phase change is not leaked, and a
-    /// safekeeper missing from the registry renders as hostname "unknown"
-    /// rather than failing the aggregate.
+    /// DB-backed mapping: `deleted_at` dropped, `new_sk_set` not leaked,
+    /// missing hostnames "unknown".
     #[tokio::test]
     async fn timeline_members_from_persistence_maps_rows() -> anyhow::Result<()> {
         use crate::persistence::{LsnWrapper, SafekeeperUpsert};

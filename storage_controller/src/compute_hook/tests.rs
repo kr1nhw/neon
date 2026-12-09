@@ -393,8 +393,8 @@ fn trigger_endpoint_url_composition() {
     );
 }
 
-/// Startup ping: any HTTP response counts as reachable (we send a
-/// synthetic body, 4xx is expected); transport-level failure rejects.
+/// Startup ping: any HTTP response counts as reachable; transport-level
+/// failure rejects.
 #[tokio::test]
 async fn ping_reconfigure_trigger_success_on_http_response() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -455,8 +455,7 @@ async fn ping_reconfigure_trigger_failure_on_unreachable() {
     assert!(result.is_err(), "unreachable endpoint must fail the ping");
 }
 
-/// Defaults: mode stays legacy; payload defaults ON (`off` is the escape
-/// hatch).
+/// Defaults: mode legacy, payload on.
 #[test]
 fn compute_hook_mode_defaults_to_legacy() {
     assert_eq!(ComputeHookMode::default(), ComputeHookMode::Legacy);
@@ -464,10 +463,8 @@ fn compute_hook_mode_defaults_to_legacy() {
 }
 
 // ---------------------------------------------------------------------------
-// Delivery-path coverage for the notify pipeline.  These tests drive
-// `notify_execute` / `do_trigger_notify` against a local mock HTTP server,
-// exercising the Trigger/Legacy mode routing and the payload on/off
-// branches that the contract tests above cannot reach.
+// Delivery-path coverage: drives `notify_execute` / `do_trigger_notify`
+// against a mock HTTP server (Trigger/Legacy routing, payload on/off).
 // ---------------------------------------------------------------------------
 
 /// Minimal one-shot-per-connection HTTP/1.1 mock server: captures the raw
@@ -1024,8 +1021,7 @@ async fn set_payload_source_first_writer_wins() {
 // Trigger retry policy.
 //
 
-/// Fast exponential phase, then the aging ladder 5min -> 15min -> 60min cap
-/// (pure-function form).
+/// Fast exponential phase, then the aging ladder 5min/15min/60min cap.
 #[test]
 fn trigger_retry_delay_fast_then_aging_ladder() {
     use super::trigger::trigger_retry_delay;
@@ -1056,9 +1052,8 @@ fn trigger_retry_delay_fast_then_aging_ladder() {
     assert_eq!(trigger_retry_delay(1, 0), Duration::from_secs(300));
 }
 
-/// A retryable failure (503) is never dropped -- the trigger delivery keeps
-/// retrying through the ladder; SC shutdown (cancellation) is the only exit
-/// besides delivery.
+/// A retryable failure (503) is never dropped: the delivery keeps retrying
+/// through the ladder; shutdown is the only exit besides delivery.
 #[tokio::test]
 async fn notify_execute_trigger_mode_never_drops_retryable_failures() {
     let (addr, received, server) = spawn_mock_server("503 Service Unavailable").await;
@@ -1070,8 +1065,7 @@ async fn notify_execute_trigger_mode_never_drops_retryable_failures() {
         Some(format!("http://{addr}")),
         None,
     );
-    // One fast attempt, then the (minutes-long) ladder: keeps the test fast
-    // while proving the loop does not give up on retryable errors.
+    // One fast attempt, then the minutes-long ladder: keeps the test fast.
     config.compute_hook_trigger_fast_attempts = 1;
     let hook = Arc::new(ComputeHook::new(config).unwrap());
     let cancel = CancellationToken::new();
@@ -1082,9 +1076,7 @@ async fn notify_execute_trigger_mode_never_drops_retryable_failures() {
         tokio::spawn(async move { hook.notify_execute(&tenants, send_result, &cancel).await })
     };
 
-    // Attempt 1 fires immediately and fails retryably (503); attempt 2 fires
-    // after the 200ms fast-phase delay and fails again, putting the loop into
-    // the 5min ladder.  The task must still be retrying, not done.
+    // Two failed attempts land the loop in the 5min ladder: still retrying.
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(!task.is_finished(), "trigger delivery must keep retrying");
     assert!(received.lock().unwrap().len() >= 2);

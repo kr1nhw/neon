@@ -1081,10 +1081,9 @@ async fn handle_tenant_locate(
     json_response(StatusCode::OK, service.tenant_locate(tenant_id)?)
 }
 
-/// Read-only aggregate of a tenant's pageserver placements and safekeeper
-/// membership, for lakebase control-plane consumers (jobserver/ops
-/// read-through and reconcile jobs).  Unlike tenant_locate this does not
-/// fail on partially attached tenants: see [`Service::tenant_assignments`].
+/// Serves [`Service::tenant_assignments`]: read-only aggregate of placements
+/// and safekeeper membership that does not fail on partially attached
+/// tenants.
 async fn handle_tenant_assignments(
     service: Arc<Service>,
     req: Request<Body>,
@@ -1104,8 +1103,8 @@ async fn handle_tenant_assignments(
 
     json_response(
         StatusCode::OK,
-        // Safekeeper membership comes from the storcon database, so the
-        // aggregate is async.
+        // The aggregate is async (safekeeper membership comes from the
+        // database).
         service.tenant_assignments(tenant_id, timeline_id).await?,
     )
 }
@@ -2781,8 +2780,7 @@ pub fn make_router(
                 RequestName("control_v1_tenant_describe"),
             )
         })
-        // Read-only aggregate of placements + SK membership for lakebase
-        // jobserver/ops read-through and reconcile.
+        // Read-only aggregate for lakebase jobserver/ops read-through.
         .get("/control/v1/tenant/:tenant_id/assignments", |r| {
             tenant_service_handler(
                 r,
