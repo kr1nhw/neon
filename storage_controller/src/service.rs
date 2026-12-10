@@ -12003,4 +12003,83 @@ mod tests {
         println!("last 5 spawn times (s): {:?}", &spawn_times[spawn_times.len() - 5..]);
         println!("log events fired: {log_events:?}");
     }
+
+    /// Integration: drives `reconcile_all` itself over fixture shards, covering the
+    /// in-loop backoff skip, the three threshold-log launches, the launch-instant
+    /// refresh, and the counter-reset recovery path.
+    #[tokio::test]
+    async fn reconcile_all_applies_backoff_and_resets_counter() -> anyhow::Result<()> {
+        let tenant = TenantId::generate();
+        let mk = |n: u8| shard_id(tenant, n, 8);
+
+        let service = Service::new_for_tests(
+            &[(
+                NodeId(1),
+                "10.0.0.1".to_string(),
+                12345,
+                "10.0.0.1".to_string(),
+                6400,
+            )],
+            (0u8..5)
+                .map(|n| (mk(n), DEFAULT_STRIPE_SIZE, Some(NodeId(1)), false))
+                .collect(),
+            vec![],
+        )
+        .await?;
+        // The fixture semaphore only has one permit; raise it so all three
+        // past-window shards can actually launch reconcilers.
+        service.reconciler_concurrency.add_permits(2);
+
+        // 400s since last launch: outside the 40s..300s backoff windows below.
+        let long_ago = Instant::now() - Duration::from_secs(400);
+        // The skipped shard keeps the instant set below.
+        let in_window_at = Instant::now();
+        {
+            let mut locked = service.inner.write().unwrap();
+            // Three shards past their backoff windows: one launch per threshold
+            // log level (warn at 10, error at 50, error at 100).
+            for (n, count) in [
+                (0u8, MAX_CONSECUTIVE_RECONCILES),
+                (1, RECONCILE_SEVERELY_STUCK_THRESHOLD),
+                (2, RECONCILE_CIRCUIT_BREAKER_THRESHOLD),
+            ] {
+                let shard = locked.tenants.get_mut(&mk(n)).unwrap();
+                shard.consecutive_reconciles_count = count;
+                shard.last_reconcile_launch_at = Some(long_ago);
+            }
+            // Still inside its 40s backoff window: skipped without launching.
+            let shard = locked.tenants.get_mut(&mk(3)).unwrap();
+            shard.consecutive_reconciles_count = MAX_CONSECUTIVE_RECONCILES;
+            shard.last_reconcile_launch_at = Some(in_window_at);
+            // Stopped shard needs no reconcile: counter resets, recovery logs.
+            let shard = locked.tenants.get_mut(&mk(4)).unwrap();
+            shard.set_scheduling_policy(ShardSchedulingPolicy::Stop);
+            shard.consecutive_reconciles_count = 15;
+        }
+
+        let result = service.reconcile_all();
+        assert_eq!(result.spawned_reconciles, 3);
+        assert_eq!(result.stuck_reconciles, 4);
+
+        {
+            let locked = service.inner.read().unwrap();
+            // Launched shards refreshed their launch instant.
+            for n in 0u8..=2 {
+                let shard = locked.tenants.get(&mk(n)).unwrap();
+                assert!(shard
+                    .last_reconcile_launch_at
+                    .unwrap()
+                    .elapsed()
+                    < Duration::from_secs(400));
+            }
+            // Backoff-skipped shard keeps its counter and old instant.
+            let shard = locked.tenants.get(&mk(3)).unwrap();
+            assert_eq!(shard.consecutive_reconciles_count, MAX_CONSECUTIVE_RECONCILES);
+            assert_eq!(shard.last_reconcile_launch_at, Some(in_window_at));
+            // Stopped shard's counter was reset to zero.
+            let shard = locked.tenants.get(&mk(4)).unwrap();
+            assert_eq!(shard.consecutive_reconciles_count, 0);
+        }
+        Ok(())
+    }
 }
