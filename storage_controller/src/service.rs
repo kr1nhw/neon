@@ -11950,9 +11950,10 @@ mod tests {
         let mut spawn_times: Vec<u64> = Vec::new();
         let mut log_events: Vec<&'static str> = Vec::new();
 
-        // 100 failed reconcile launches (BUG2026111307731-style stuck shard).
+        // 100 failed reconcile launches (BUG2026111307731-style stuck shard), plus the
+        // launch attempted with the counter at 100 (the circuit-breaker log point).
         let mut t: u64 = 0;
-        while count < 100 {
+        while count <= RECONCILE_CIRCUIT_BREAKER_THRESHOLD {
             let since = last_launch.map(|l| t - l).unwrap_or(u64::MAX);
             if !in_backoff_window(count, Duration::from_secs(since)) {
                 if count == MAX_CONSECUTIVE_RECONCILES {
@@ -11973,7 +11974,7 @@ mod tests {
         // Retries decouple from the 20s cadence: after 10 failures, spawn gaps
         // grow to 40s..300s, so 100 failures take far longer than 20*100s and
         // use far fewer spawns-per-minute than a fixed-interval retry storm.
-        let fixed_storm_end = 20 * 100;
+        let fixed_storm_end = 20 * 101;
         assert!(
             spawn_times.last().unwrap() + TICK > fixed_storm_end,
             "backoff must stretch the 100-failure timeline beyond the no-backoff case"
@@ -11993,7 +11994,7 @@ mod tests {
         assert!(!in_backoff_window(count, Duration::from_secs(since_after_recovery)));
 
         println!(
-            "stuck-shard simulation: {} spawns for 100 failures, end time {}s (fixed 20s storm: {}s)",
+            "stuck-shard simulation: {} launches to trip the count=100 log (100 failures), last launch at {}s; fixed 20s storm would end at {}s",
             spawn_times.len(),
             spawn_times.last().unwrap(),
             fixed_storm_end
