@@ -233,6 +233,30 @@ const RECONCILE_SEVERELY_STUCK_THRESHOLD: usize = 50;
 // Consecutive reconciles at which stuck-shard logging suggests manual intervention.
 const RECONCILE_CIRCUIT_BREAKER_THRESHOLD: usize = 100;
 
+/// Backoff period for a shard with `consecutive_reconciles_count` unrecovered reconciles:
+/// `BACKGROUND_RECONCILE_PERIOD * 2^(count / STUCK_BACKOFF_THRESHOLD)`, capped at
+/// `STUCK_BACKOFF_MAX_PERIOD`.  Returns `None` below the threshold (no backoff).
+fn stuck_backoff_period(consecutive_reconciles_count: usize) -> Option<Duration> {
+    if consecutive_reconciles_count < STUCK_BACKOFF_THRESHOLD {
+        return None;
+    }
+    let backoff_exp =
+        u32::try_from(consecutive_reconciles_count / STUCK_BACKOFF_THRESHOLD).unwrap_or(u32::MAX);
+    Some(std::cmp::min(
+        BACKGROUND_RECONCILE_PERIOD * 2u32.saturating_pow(backoff_exp),
+        STUCK_BACKOFF_MAX_PERIOD,
+    ))
+}
+
+/// Whether a shard with this failure count, last launched `since_last_launch` ago,
+/// should still be skipped by `reconcile_all` (i.e. it is inside its backoff window).
+fn in_backoff_window(consecutive_reconciles_count: usize, since_last_launch: Duration) -> bool {
+    match stuck_backoff_period(consecutive_reconciles_count) {
+        Some(backoff_period) => since_last_launch < backoff_period,
+        None => false,
+    }
+}
+
 // Depth of the channel used to enqueue shards for reconciliation when they can't do it immediately.
 // This channel is finite-size to avoid using excessive memory if we get into a state where reconciles are finishing more slowly
 // than they're being pushed onto the queue.
@@ -9672,22 +9696,12 @@ impl Service {
             // to zero as soon as the shard no longer needs reconciliation, so the backoff
             // lifts automatically on recovery and cannot block self-healing.
             let mut backoff_skipped = false;
-            if shard.consecutive_reconciles_count >= STUCK_BACKOFF_THRESHOLD {
-                let backoff_exp = u32::try_from(
-                    shard.consecutive_reconciles_count / STUCK_BACKOFF_THRESHOLD,
-                )
-                .unwrap_or(u32::MAX);
-                let backoff_period = std::cmp::min(
-                    BACKGROUND_RECONCILE_PERIOD * 2u32.saturating_pow(backoff_exp),
-                    STUCK_BACKOFF_MAX_PERIOD,
-                );
-                if let Some(last_launch) = shard.last_reconcile_launch_at {
-                    if last_launch.elapsed() < backoff_period {
-                        backoff_skipped = true;
-                        // Keep stuck shards observable while backing off: they still count
-                        // toward the stuck_reconciles metric.
-                        stuck_reconciles += 1;
-                    }
+            if let Some(last_launch) = shard.last_reconcile_launch_at {
+                if in_backoff_window(shard.consecutive_reconciles_count, last_launch.elapsed()) {
+                    backoff_skipped = true;
+                    // Keep stuck shards observable while backing off: they still count
+                    // toward the stuck_reconciles metric.
+                    stuck_reconciles += 1;
                 }
             }
 
@@ -11906,5 +11920,86 @@ mod tests {
         let empty = timeline_members_from_persistence(&persistence, TenantId::generate()).await?;
         assert!(empty.is_empty());
         Ok(())
+    }
+
+    /// Backoff table: 20s * 2^(count/10), capped at 300s, none below the threshold.
+    #[test]
+    fn test_stuck_backoff_period() {
+        assert_eq!(stuck_backoff_period(0), None);
+        assert_eq!(stuck_backoff_period(9), None);
+        assert_eq!(stuck_backoff_period(10), Some(Duration::from_secs(40)));
+        assert_eq!(stuck_backoff_period(19), Some(Duration::from_secs(40)));
+        assert_eq!(stuck_backoff_period(20), Some(Duration::from_secs(80)));
+        assert_eq!(stuck_backoff_period(30), Some(Duration::from_secs(160)));
+        assert_eq!(stuck_backoff_period(40), Some(Duration::from_secs(300)));
+        assert_eq!(stuck_backoff_period(100), Some(Duration::from_secs(300)));
+        // No overflow on a pathological counter.
+        assert_eq!(stuck_backoff_period(usize::MAX), Some(Duration::from_secs(300)));
+    }
+
+    /// Simulates one stuck shard against the production decision path: every 20s tick
+    /// (BACKGROUND_RECONCILE_PERIOD), a reconcile is spawned unless the shard is inside
+    /// its backoff window; each spawn fails and increments the counter (process_result
+    /// semantics).  Verifies that retries back off, that threshold logs fire exactly once
+    /// each, and that recovery resets the backoff immediately.
+    #[test]
+    fn test_stuck_shard_backoff_scenario() {
+        const TICK: u64 = BACKGROUND_RECONCILE_PERIOD.as_secs();
+        let mut count: usize = 0;
+        let mut last_launch: Option<u64> = None;
+        let mut spawn_times: Vec<u64> = Vec::new();
+        let mut log_events: Vec<&'static str> = Vec::new();
+
+        // 100 failed reconcile launches (BUG2026111307731-style stuck shard).
+        let mut t: u64 = 0;
+        while count < 100 {
+            let since = last_launch.map(|l| t - l).unwrap_or(u64::MAX);
+            if !in_backoff_window(count, Duration::from_secs(since)) {
+                if count == MAX_CONSECUTIVE_RECONCILES {
+                    log_events.push("WARN stuck");
+                } else if count == RECONCILE_SEVERELY_STUCK_THRESHOLD {
+                    log_events.push("ERROR severely stuck");
+                } else if count == RECONCILE_CIRCUIT_BREAKER_THRESHOLD {
+                    log_events.push("ERROR circuit breaker");
+                }
+                spawn_times.push(t);
+                last_launch = Some(t);
+                // Spawned reconcile completes before the next tick and fails.
+                count += 1;
+            }
+            t += TICK;
+        }
+
+        // Retries decouple from the 20s cadence: after 10 failures, spawn gaps
+        // grow to 40s..300s, so 100 failures take far longer than 20*100s and
+        // use far fewer spawns-per-minute than a fixed-interval retry storm.
+        let fixed_storm_end = 20 * 100;
+        assert!(
+            spawn_times.last().unwrap() + TICK > fixed_storm_end,
+            "backoff must stretch the 100-failure timeline beyond the no-backoff case"
+        );
+        let gaps: Vec<u64> = spawn_times.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(gaps.iter().all(|g| *g >= TICK));
+        assert!(gaps.iter().any(|g| *g >= 280), "some gap must reach ~300s cap");
+        // Threshold logs fire exactly once each, not once per pass.
+        assert_eq!(
+            log_events,
+            vec!["WARN stuck", "ERROR severely stuck", "ERROR circuit breaker"]
+        );
+
+        // Recovery: the shard cleans up, counter resets, backoff lifts immediately.
+        count = 0;
+        let since_after_recovery = TICK; // one tick later
+        assert!(!in_backoff_window(count, Duration::from_secs(since_after_recovery)));
+
+        println!(
+            "stuck-shard simulation: {} spawns for 100 failures, end time {}s (fixed 20s storm: {}s)",
+            spawn_times.len(),
+            spawn_times.last().unwrap(),
+            fixed_storm_end
+        );
+        println!("first 12 spawn times (s): {:?}", &spawn_times[..12]);
+        println!("last 5 spawn times (s): {:?}", &spawn_times[spawn_times.len() - 5..]);
+        println!("log events fired: {log_events:?}");
     }
 }
