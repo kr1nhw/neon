@@ -12035,6 +12035,13 @@ mod tests {
         let in_window_at = Instant::now();
         {
             let mut locked = service.inner.write().unwrap();
+            // Fixture nodes start Offline; `dirty()` filters on node
+            // availability, so activate the node first.
+            locked
+                .nodes
+                .get_mut(&NodeId(1))
+                .unwrap()
+                .set_availability(NodeAvailability::Active(PageserverUtilization::full()));
             // Three shards past their backoff windows: one launch per threshold
             // log level (warn at 10, error at 50, error at 100).
             for (n, count) in [
