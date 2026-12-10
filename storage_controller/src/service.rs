@@ -12088,6 +12088,16 @@ mod tests {
             let shard = locked.tenants.get(&mk(4)).unwrap();
             assert_eq!(shard.consecutive_reconciles_count, 0);
         }
+
+        // Teardown: clear intents so the fixture satisfies IntentState's drop
+        // leak check (same convention as the tenant_shard unit tests).
+        {
+            let mut locked = service.inner.write().unwrap();
+            let (_, tenants, scheduler) = locked.parts_mut();
+            for shard in tenants.values_mut() {
+                shard.intent.clear(scheduler);
+            }
+        }
         Ok(())
     }
 }
