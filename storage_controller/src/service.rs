@@ -959,10 +959,9 @@ impl ReconcileAllResult {
         stuck_reconciles: usize,
         has_delayed_reconciles: bool,
     ) -> Self {
-        assert!(
-            spawned_reconciles >= stuck_reconciles,
-            "It is impossible to have less spawned reconciles than stuck reconciles"
-        );
+        // No `spawned >= stuck` assertion: backoff-skipped stuck shards are
+        // counted in `stuck_reconciles` without being launched, so stuck may
+        // legitimately exceed spawned.
         Self {
             spawned_reconciles,
             stuck_reconciles,
