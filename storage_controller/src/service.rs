@@ -12036,12 +12036,14 @@ mod tests {
         {
             let mut locked = service.inner.write().unwrap();
             // Fixture nodes start Offline; `dirty()` filters on node
-            // availability, so activate the node first.
-            locked
-                .nodes
+            // availability, so activate the node first.  `nodes` is shared via
+            // Arc, so rebuild it with the activated node.
+            let mut nodes_map = (*locked.nodes).clone();
+            nodes_map
                 .get_mut(&NodeId(1))
                 .unwrap()
                 .set_availability(NodeAvailability::Active(PageserverUtilization::full()));
+            locked.nodes = Arc::new(nodes_map);
             // Three shards past their backoff windows: one launch per threshold
             // log level (warn at 10, error at 50, error at 100).
             for (n, count) in [
