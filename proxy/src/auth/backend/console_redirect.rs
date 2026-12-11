@@ -13,13 +13,14 @@ use crate::compute::AuthInfo;
 use crate::config::AuthenticationConfig;
 use crate::context::RequestContext;
 use crate::control_plane::client::cplane_proxy_v1;
-use crate::control_plane::{self, NodeInfo};
+use crate::control_plane::messages::AuthGuardPolicy;
+use crate::control_plane::{self, ControlPlaneApi, NodeInfo};
 use crate::error::{ReportableError, UserFacingError};
 use crate::pqproto::BeMessage;
 use crate::proxy::NeonOptions;
 use crate::proxy::wake_compute::WakeComputeBackend;
 use crate::stream::PqStream;
-use crate::types::RoleName;
+use crate::types::{EndpointId, RoleName};
 use crate::{auth, compute, waiters};
 
 #[derive(Debug, Error)]
@@ -104,6 +105,34 @@ impl ConsoleRedirectBackend {
             .map(|(node_info, auth_info, user_info)| {
                 (ConsoleRedirectNodeInfo(node_info), auth_info, user_info)
             })
+    }
+
+    /// 端点/库确定后控制面下发的认证失败预算段（`auth_guard`）。
+    ///
+    /// console-redirect 入口没有 `get_endpoint_access_control` 的调用点（访问控制在控制台侧
+    /// 完成），认证失败预算的第二次判定要拿到同一份下发策略只能在这里补一次查询。查询失败或控制面
+    /// 未下发该段时返回 `None`，判定退回进程预算（与第一次判定同口径，不放宽任何阈值）。
+    pub(crate) async fn auth_guard_policy(
+        &self,
+        ctx: &RequestContext,
+        endpoint: &EndpointId,
+        role: &RoleName,
+    ) -> Option<AuthGuardPolicy> {
+        match self
+            .api
+            .get_endpoint_access_control(ctx, endpoint, role)
+            .await
+        {
+            Ok(control) => control.policies.auth_guard,
+            Err(err) => {
+                tracing::debug!(
+                    error = ?err,
+                    "console-redirect: endpoint access control unavailable, \
+                     gate 3 falls back to the process auth budget"
+                );
+                None
+            }
+        }
     }
 }
 

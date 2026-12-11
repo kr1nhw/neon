@@ -1,6 +1,6 @@
 //! TLS 会话复用的独立测试类。
 //!
-//! 覆盖 FE2026110200188（US3 item 6）「TLS 会话复用」在 proxy 侧的落地。
+//! 覆盖「TLS 会话复用」在 proxy 侧的落地。
 //!
 //! rustls 的默认是「256 个 TLS 1.2 session id、完全不发 TLS 1.3 ticket」，
 //! 而 TLS 1.3 只有 ticket 一种复用手段，于是默认配置下**每次重连都要完整握手**。
@@ -20,9 +20,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rustls::server::{ProducesTickets, StoresServerSessions};
-
-use super::*;
 use crate::tls::PG_ALPN_PROTOCOL;
 use crate::tls::server_config::{TLS_SESSION_CACHE_ENTRIES, configure_tls, new_session_ticketer};
 
@@ -147,8 +144,10 @@ fn configure_tls_enables_both_resumption_mechanisms() {
     let tls = certs.tls_config();
 
     // 有状态：TLS 1.2 session id 缓存
+    // 注：锁定的 rustls 0.23.29 已把 `StoresServerSessions::enabled()` 更名为 `can_cache()`，
+    // 基线提交里的本行调用旧方法导致 `cargo test -p proxy` 测试目标编译失败（与本 FE 无关的基线缺陷）。
     assert!(
-        tls.pg_config.session_storage.enabled(),
+        tls.pg_config.session_storage.can_cache(),
         "stateful resumption (session id cache) must be enabled"
     );
     // 无状态：TLS 1.3 session ticket
@@ -176,7 +175,7 @@ fn configure_tls_shares_one_ticketer_between_protocols() {
 
 #[test]
 fn session_cache_capacity_matches_requirement() {
-    // FE2026110200188 要求每副本 10000 条；rustls 默认只有 256 条
+    // 需求要求每副本 10000 条；rustls 默认只有 256 条
     assert_eq!(TLS_SESSION_CACHE_ENTRIES, 10_000);
 }
 

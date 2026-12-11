@@ -60,6 +60,14 @@ struct RequestContextInner {
     pub(crate) cold_start_info: ColdStartInfo,
     pg_options: Option<StartupMessageParams>,
     testodrome_query_id: Option<SmolStr>,
+    /// 本次请求生效的认证失败预算/退避参数（端点策略段下发时写入，见
+    /// [`crate::admission::runtime::AdmissionRuntime::check_auth_budget_with_policy`]）。
+    ///
+    /// 按请求保存而不是进程级单值：端点 A（收紧退避）与端点 B（无段）并发时，B 的判定
+    /// 不能把 A 的失败响应参数刷回进程默认值。
+    auth_guard: Option<crate::admission::AuthGuardConfig>,
+    /// 握手当前所处的阶段：握手预算在各阶段入口处写入，外层握手总超时按它归因。
+    handshake_stage: crate::proxy::handshake_guard::HandshakeStage,
 
     // extra
     // This sender is here to keep the request monitoring channel open while requests are taking place.
@@ -104,6 +112,8 @@ impl Clone for RequestContext {
             cold_start_info: inner.cold_start_info,
             pg_options: inner.pg_options.clone(),
             testodrome_query_id: inner.testodrome_query_id.clone(),
+            auth_guard: inner.auth_guard,
+            handshake_stage: inner.handshake_stage,
 
             sender: None,
             disconnect_sender: None,
@@ -148,6 +158,8 @@ impl RequestContext {
             cold_start_info: ColdStartInfo::Unknown,
             pg_options: None,
             testodrome_query_id: None,
+            auth_guard: None,
+            handshake_stage: crate::proxy::handshake_guard::HandshakeStage::Startup,
 
             sender: LOG_CHAN.get().and_then(|tx| tx.upgrade()),
             disconnect_sender: LOG_CHAN_DISCONNECT.get().and_then(|tx| tx.upgrade()),
@@ -228,6 +240,18 @@ impl RequestContext {
         self.0.try_lock().expect("should not deadlock").project
     }
 
+    /// 认证失败预算的库实例作用域：控制面 `project_id`（LakeBase 侧 = 库实例 ID，全局唯一），
+    /// 未确定时用 `-` 占位。
+    ///
+    /// 预算键必须用它而不是客户端 StartupMessage 里的库名：同一库有 `db`、`db--branch`、
+    /// `ep-<id>`、`db-direct` 等等价写法，按客户端字符串分桶会让同一库的预算被拆成多份。
+    pub(crate) fn budget_scope(&self) -> String {
+        match self.get_project_id() {
+            Some(project_id) => project_id.to_string(),
+            None => "-".to_owned(),
+        }
+    }
+
     pub(crate) fn set_endpoint_id(&self, endpoint_id: EndpointId) {
         self.0
             .try_lock()
@@ -271,6 +295,30 @@ impl RequestContext {
     pub(crate) fn set_jwt_issuer(&self, jwt_issuer: String) {
         let mut this = self.0.try_lock().expect("should not deadlock");
         this.jwt_issuer = Some(jwt_issuer);
+    }
+
+    /// 记录本次请求生效的认证失败预算/退避参数（判定时写入，失败响应退避读同一份）。
+    pub(crate) fn set_auth_guard_config(&self, config: crate::admission::AuthGuardConfig) {
+        let mut this = self.0.try_lock().expect("should not deadlock");
+        this.auth_guard = Some(config);
+    }
+
+    /// 握手进入某个阶段：外层握手总超时命中时，拒绝事件与耗时观测按这个阶段归因。
+    pub(crate) fn set_handshake_stage(
+        &self,
+        stage: crate::proxy::handshake_guard::HandshakeStage,
+    ) {
+        self.0.try_lock().expect("should not deadlock").handshake_stage = stage;
+    }
+
+    /// 握手当前所处的阶段（尚未开始读取时为 Startup）。
+    pub(crate) fn handshake_stage(&self) -> crate::proxy::handshake_guard::HandshakeStage {
+        self.0.try_lock().expect("should not deadlock").handshake_stage
+    }
+
+    /// 本次请求生效的认证失败预算/退避参数；未做过策略判定时为 `None`（调用方退回进程配置）。
+    pub(crate) fn auth_guard_config(&self) -> Option<crate::admission::AuthGuardConfig> {
+        self.0.try_lock().expect("should not deadlock").auth_guard
     }
 
     pub fn has_private_peer_addr(&self) -> bool {

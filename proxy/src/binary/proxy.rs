@@ -24,6 +24,8 @@ use tracing::{debug, error, info, warn};
 use utils::sentry_init::init_sentry;
 use utils::{project_build_tag, project_git_version};
 
+use crate::admission::AdmissionConfig;
+use crate::admission::runtime::AdmissionRuntime;
 use crate::auth::backend::jwt::JwkCache;
 #[cfg(any(test, feature = "testing"))]
 use crate::auth::backend::local::LocalBackend;
@@ -36,7 +38,7 @@ use crate::config::RestConfig;
 use crate::config::refresh_config_loop;
 use crate::config::{
     self, AuthenticationConfig, CacheOptions, ComputeConfig, HttpConfig, ProjectInfoCacheOptions,
-    ProxyConfig, ProxyProtocolV2, remote_storage_from_toml,
+    ProxyConfig, ProxyProtocolV2, PublicAccessConfig, remote_storage_from_toml,
 };
 use crate::context::parquet::ParquetUploadArgs;
 use crate::http::health_server::AppMetrics;
@@ -76,6 +78,134 @@ enum AuthBackendType {
 }
 
 /// Neon proxy/router
+/// `--admission-*`：抗滥用准入的进程级参数（运行期以 I-1 下发段为准）。
+#[derive(Debug, Clone, clap::Args)]
+struct AdmissionCliArgs {
+    /// 未认证连接按来源 IP 的上限
+    #[clap(long, env = "PROXY_ADMISSION_PER_IP_LIMIT", default_value_t = 50)]
+    admission_per_ip_limit: u32,
+    /// 未认证 IP 计数键 TTL（毫秒，不小于 1000）
+    #[clap(
+        long,
+        env = "PROXY_ADMISSION_IP_COUNTER_TTL_MS",
+        default_value_t = 30_000,
+        value_parser = crate::rate_limiter::unauth_renewal::ip_counter_ttl_ms_parser()
+    )]
+    admission_ip_counter_ttl_ms: u64,
+    /// TLS 阶段超时（毫秒）
+    #[clap(long, env = "PROXY_ADMISSION_TLS_TIMEOUT_MS", default_value_t = 10_000)]
+    admission_tls_timeout_ms: u64,
+    /// Startup 阶段超时（毫秒）
+    #[clap(
+        long,
+        env = "PROXY_ADMISSION_STARTUP_TIMEOUT_MS",
+        default_value_t = 5_000
+    )]
+    admission_startup_timeout_ms: u64,
+    /// 认证阶段超时（毫秒）
+    #[clap(
+        long,
+        env = "PROXY_ADMISSION_AUTH_TIMEOUT_MS",
+        default_value_t = 10_000
+    )]
+    admission_auth_timeout_ms: u64,
+    /// Startup 报文长度上限（字节，冻结 10240）
+    #[clap(
+        long,
+        env = "PROXY_ADMISSION_MAX_STARTUP_BYTES",
+        default_value_t = 10240
+    )]
+    admission_max_startup_bytes: usize,
+    /// 认证报文长度上限（字节，冻结 10240）
+    #[clap(long, env = "PROXY_ADMISSION_MAX_AUTH_BYTES", default_value_t = 10240)]
+    admission_max_auth_bytes: usize,
+    /// 认证失败退避基线（毫秒）
+    #[clap(long, env = "PROXY_ADMISSION_BACKOFF_BASE_MS", default_value_t = 100)]
+    admission_backoff_base_ms: u64,
+    /// 认证失败退避上限（毫秒）
+    #[clap(long, env = "PROXY_ADMISSION_BACKOFF_MAX_MS", default_value_t = 5000)]
+    admission_backoff_max_ms: u64,
+    /// 触发退避的失败次数阈值
+    #[clap(long, env = "PROXY_ADMISSION_BACKOFF_THRESHOLD", default_value_t = 3)]
+    admission_backoff_threshold: u32,
+    /// 认证失败预算：按来源 IP 每分钟
+    #[clap(
+        long,
+        env = "PROXY_ADMISSION_AUTH_PER_IP_FAILURES_PER_MIN",
+        default_value_t = 10
+    )]
+    admission_auth_per_ip_failures_per_min: u32,
+    /// console-redirect 入口的认证失败预算：按来源 IP 每分钟（独立维度，1—1000）
+    ///
+    /// 该入口没有口令校验，控制台变慢、用户放弃与连接池整点超时都会表现为确认超时；这些
+    /// 失败记独立维度、用更高阈值，避免锁死同一 NAT 出口上口令正确的 TCP 连接。
+    #[clap(
+        long,
+        env = "PROXY_ADMISSION_AUTH_CONSOLE_PER_IP_FAILURES_PER_MIN",
+        default_value_t = 30,
+        value_parser = clap::value_parser!(u32).range(1..=1000)
+    )]
+    admission_auth_console_per_ip_failures_per_min: u32,
+    /// 认证失败预算：按「库:角色」每分钟
+    #[clap(
+        long,
+        env = "PROXY_ADMISSION_AUTH_PER_DB_USER_FAILURES_PER_MIN",
+        default_value_t = 10
+    )]
+    admission_auth_per_db_user_failures_per_min: u32,
+    /// 认证失败预算：按库每分钟
+    #[clap(
+        long,
+        env = "PROXY_ADMISSION_AUTH_PER_DB_FAILURES_PER_MIN",
+        default_value_t = 100
+    )]
+    admission_auth_per_db_failures_per_min: u32,
+    /// 认证失败的统一基础延迟（毫秒，与指数退避叠加时取较大值）
+    #[clap(
+        long,
+        env = "PROXY_ADMISSION_AUTH_FAIL_DELAY_BASE_MS",
+        default_value_t = 100
+    )]
+    admission_auth_fail_delay_base_ms: u64,
+    /// Redis 单次脚本超时（毫秒，冻结 200）
+    #[clap(long, env = "PROXY_ADMISSION_REDIS_TIMEOUT_MS", default_value_t = 200)]
+    admission_redis_timeout_ms: u64,
+    /// 共享 Redis URL（准入租约/IP 计数/失败计数；未配置 = 本地账本 fail-closed 模式）
+    #[clap(long, env = "PROXY_ADMISSION_REDIS_URL")]
+    admission_redis_url: Option<String>,
+}
+
+impl AdmissionCliArgs {
+    /// 逐字段映射成 `PublicAccessConfig`：每个准入参数都必须有对应的 CLI/env 入口，
+    /// 不再用 `..PublicAccessConfig::default()` 兜住未接线的字段（否则部署侧无法按实例规模调整）。
+    fn to_config(&self) -> PublicAccessConfig {
+        PublicAccessConfig {
+            per_ip_limit: self.admission_per_ip_limit,
+            ip_counter_ttl: std::time::Duration::from_millis(self.admission_ip_counter_ttl_ms),
+            handshake_tls_timeout: std::time::Duration::from_millis(self.admission_tls_timeout_ms),
+            handshake_startup_timeout: std::time::Duration::from_millis(
+                self.admission_startup_timeout_ms,
+            ),
+            handshake_auth_timeout: std::time::Duration::from_millis(
+                self.admission_auth_timeout_ms,
+            ),
+            handshake_max_startup_bytes: self.admission_max_startup_bytes,
+            handshake_max_auth_bytes: self.admission_max_auth_bytes,
+            auth_per_ip_failures_per_min: self.admission_auth_per_ip_failures_per_min,
+            auth_console_per_ip_failures_per_min: self
+                .admission_auth_console_per_ip_failures_per_min,
+            auth_per_db_user_failures_per_min: self.admission_auth_per_db_user_failures_per_min,
+            auth_per_db_failures_per_min: self.admission_auth_per_db_failures_per_min,
+            auth_backoff_base_ms: self.admission_backoff_base_ms,
+            auth_backoff_max_ms: self.admission_backoff_max_ms,
+            auth_fail_delay_base_ms: self.admission_auth_fail_delay_base_ms,
+            auth_backoff_threshold: self.admission_backoff_threshold,
+            redis_command_timeout: std::time::Duration::from_millis(
+                self.admission_redis_timeout_ms,
+            ),
+        }
+    }
+}
 #[derive(Parser)]
 #[command(version = GIT_VERSION, about)]
 struct ProxyCliArgs {
@@ -224,6 +354,10 @@ struct ProxyCliArgs {
     endpoint_cache_config: String,
     #[clap(flatten)]
     parquet_upload: ParquetUploadArgs,
+
+    /// 抗滥用准入参数组（--admission-*）
+    #[clap(flatten)]
+    admission: AdmissionCliArgs,
 
     /// http endpoint to receive periodic metric updates
     #[clap(long)]
@@ -375,7 +509,9 @@ pub async fn run() -> anyhow::Result<()> {
     };
 
     let args = ProxyCliArgs::parse();
-    let config = build_config(&args)?;
+    // 主链路 Redis 先解析：准入共享计数默认复用这个实例，`build_config` 需要它的句柄。
+    let redis_client = configure_redis(&args).await?;
+    let config = build_config(&args, redis_client.as_ref()).await?;
     let auth_backend = build_auth_backend(&args)?;
 
     match auth_backend {
@@ -383,7 +519,6 @@ pub async fn run() -> anyhow::Result<()> {
         Either::Right(auth_backend) => info!("Authentication backend: {auth_backend:?}"),
     }
     info!("Using region: {}", args.aws_region);
-    let redis_client = configure_redis(&args).await?;
 
     // Check that we can bind to address before further initialization
     info!("Starting http on {}", args.http);
@@ -641,7 +776,10 @@ pub async fn run() -> anyhow::Result<()> {
 }
 
 /// ProxyConfig is created at proxy startup, and lives forever.
-fn build_config(args: &ProxyCliArgs) -> anyhow::Result<&'static ProxyConfig> {
+async fn build_config(
+    args: &ProxyCliArgs,
+    main_redis: Option<&ConnectionWithCredentialsProvider>,
+) -> anyhow::Result<&'static ProxyConfig> {
     let thread_pool = ThreadPool::new(args.scram_thread_pool_size);
     Metrics::get()
         .proxy
@@ -777,6 +915,18 @@ fn build_config(args: &ProxyCliArgs) -> anyhow::Result<&'static ProxyConfig> {
         }
     }
 
+    // 抗滥用准入：进程默认值（可被 CLI 覆盖）→ 运行时（三层准入限制 + 埋点 + 后台任务）。
+    let public_access = args.admission.to_config();
+    let admission_config = AdmissionConfig::from(&public_access);
+    // 共享 Redis：默认复用主链路实例（LakeBase 部署为 Cluster），未接入时准入全链路走本地账本。
+    let admission_shared =
+        build_admission_shared(args, main_redis, public_access.redis_command_timeout).await;
+    let admission_runtime = std::sync::Arc::new(match admission_shared {
+        Some(shared) => AdmissionRuntime::with_shared_redis(admission_config, shared),
+        None => AdmissionRuntime::new(admission_config, None),
+    });
+    let _admission_tasks = admission_runtime.start_background();
+
     let config = ProxyConfig {
         tls_config,
         metric_collection,
@@ -784,6 +934,7 @@ fn build_config(args: &ProxyCliArgs) -> anyhow::Result<&'static ProxyConfig> {
         authentication_config,
         proxy_protocol_v2: args.proxy_protocol_v2,
         lakebase_key_refresh: args.lakebase_key_refresh,
+        admission: admission_runtime,
         handshake_timeout: args.handshake_timeout,
         wake_compute_retry_config: config::RetryConfig::parse(&args.wake_compute_retry)?,
         connect_compute_locks,
@@ -1049,6 +1200,122 @@ async fn configure_redis(
     Ok(redis_client)
 }
 
+/// 准入共享 Redis 的来源（决定启动日志与连接拓扑）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdmissionSharedSource {
+    /// `PROXY_ADMISSION_REDIS_URL` 覆盖项：按单机客户端连接该 URL（灰度、回归与回退用）。
+    Override,
+    /// 复用主链路 Redis：拓扑跟随 `--redis-cluster`。
+    MainRedis,
+    /// 两者都没有：准入走本地账本（跨副本预算不聚合）。
+    LocalLedger,
+}
+
+/// 准入共享 Redis 的来源判定（纯函数，便于离线断言三种装配形态）。
+fn admission_shared_source(
+    override_url: Option<&str>,
+    has_main_redis: bool,
+) -> AdmissionSharedSource {
+    if override_url.is_some_and(|url| !url.trim().is_empty()) {
+        AdmissionSharedSource::Override
+    } else if has_main_redis {
+        AdmissionSharedSource::MainRedis
+    } else {
+        AdmissionSharedSource::LocalLedger
+    }
+}
+
+/// 装配准入共享 Redis 客户端。
+///
+/// 默认复用主链路实例（同一 Redis、独立连接：不共享 socket 与重连状态，一条链路抖动不拖累
+/// 另一条）；设置 `PROXY_ADMISSION_REDIS_URL` 时按单机客户端连接该 URL；两者都没有时返回
+/// `None`，准入全部走本地账本。
+async fn build_admission_shared(
+    args: &ProxyCliArgs,
+    main_redis: Option<&ConnectionWithCredentialsProvider>,
+    command_timeout: std::time::Duration,
+) -> Option<std::sync::Arc<crate::admission::shared_redis::SharedRedis>> {
+    let source = admission_shared_source(
+        args.admission.admission_redis_url.as_deref(),
+        main_redis.is_some(),
+    );
+    let provider = match source {
+        AdmissionSharedSource::LocalLedger => {
+            info!("admission local ledger only");
+            return None;
+        }
+        AdmissionSharedSource::Override => {
+            // 覆盖项按单机客户端处理：回退到既有独立实例时不引入 Cluster 语义。
+            let url = args
+                .admission
+                .admission_redis_url
+                .as_deref()
+                .unwrap_or_default();
+            ConnectionWithCredentialsProvider::new_with_static_credentials(url, false)
+        }
+        AdmissionSharedSource::MainRedis => main_redis?.clone(),
+    };
+    let cluster = provider.is_cluster();
+    let shared = crate::admission::shared_redis::SharedRedis::new(
+        RedisKVClient::new(provider),
+        command_timeout,
+    );
+    // 与主 Redis 路径一致：启动建连重试 3 次；失败记 WARN 并保持降级语义（后续命令会懒重连）。
+    let shared_for_connect = std::sync::Arc::clone(&shared);
+    match connect_admission_redis_with_retry(
+        move || {
+            let shared = std::sync::Arc::clone(&shared_for_connect);
+            async move { shared.connect().await }
+        },
+        3,
+    )
+    .await
+    {
+        Ok(()) => match source {
+            AdmissionSharedSource::Override => {
+                info!("admission shared redis: standalone url (shared counters enabled)");
+            }
+            AdmissionSharedSource::MainRedis => info!(
+                cluster,
+                "admission shared redis: reuse main redis (shared counters enabled)"
+            ),
+            AdmissionSharedSource::LocalLedger => {}
+        },
+        Err(err) => warn!(
+            error = %err,
+            cluster,
+            "admission shared redis connect failed after 3 attempts; degraded, will retry on demand"
+        ),
+    }
+    Some(shared)
+}
+
+/// 准入共享 Redis 的启动建连：最多 `attempts` 次，间隔 100/200ms（与主 Redis 路径同语义）。
+///
+/// 抽成泛型函数便于用 mock 连接器断言「重试次数与最终失败」，不依赖真实 Redis。
+async fn connect_admission_redis_with_retry<F, Fut>(
+    mut connect: F,
+    attempts: u32,
+) -> Result<(), String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let mut last_error = String::from("no attempts");
+    for attempt in 0..attempts {
+        match connect().await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_error = err;
+                if attempt + 1 < attempts {
+                    let backoff = std::time::Duration::from_millis(100 * u64::from(attempt + 1));
+                    tokio::time::sleep(backoff).await;
+                }
+            }
+        }
+    }
+    Err(last_error)
+}
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -1074,6 +1341,67 @@ mod tests {
                 RateBucketInfo::new(20, Duration::from_secs(30)),
             ]
         );
+    }
+
+    /// 认证失败预算的三维失败预算与统一失败延迟必须有 CLI/env 入口，并逐字段落到进程配置。
+    #[test]
+    fn admission_auth_guard_budget_flags_map_to_process_config() {
+        let args = super::ProxyCliArgs::parse_from([
+            "proxy",
+            "--admission-auth-per-ip-failures-per-min",
+            "7",
+            "--admission-auth-per-db-user-failures-per-min",
+            "9",
+            "--admission-auth-per-db-failures-per-min",
+            "11",
+            "--admission-auth-console-per-ip-failures-per-min",
+            "41",
+            "--admission-auth-fail-delay-base-ms",
+            "13",
+        ]);
+        let cfg = args.admission.to_config();
+        assert_eq!(cfg.auth_per_ip_failures_per_min, 7);
+        assert_eq!(cfg.auth_per_db_user_failures_per_min, 9);
+        assert_eq!(cfg.auth_per_db_failures_per_min, 11);
+        assert_eq!(cfg.auth_console_per_ip_failures_per_min, 41);
+        assert_eq!(cfg.auth_fail_delay_base_ms, 13);
+
+        // 缺省时与 `PublicAccessConfig::default()` 完全一致（CLI 默认值不得与进程配置漂移）。
+        let defaults = super::ProxyCliArgs::parse_from(["proxy"])
+            .admission
+            .to_config();
+        let expected = crate::config::PublicAccessConfig::default();
+        assert_eq!(format!("{defaults:?}"), format!("{expected:?}"));
+    }
+
+    /// console 入口的来源 IP 阈值限定在 1—1000：0 会让判定恒为达限（console 入口全拒），
+    /// 上界防止把独立维放宽成事实上的不限制。
+    #[test]
+    fn admission_console_ip_budget_is_range_checked() {
+        for value in ["0", "1001"] {
+            let parsed = super::ProxyCliArgs::try_parse_from([
+                "proxy",
+                "--admission-auth-console-per-ip-failures-per-min",
+                value,
+            ]);
+            assert!(
+                parsed.is_err(),
+                "an out-of-range console per-IP budget must be rejected at parse time: {value}"
+            );
+        }
+        for value in ["1", "1000"] {
+            let parsed = super::ProxyCliArgs::parse_from([
+                "proxy",
+                "--admission-auth-console-per-ip-failures-per-min",
+                value,
+            ]);
+            assert_eq!(
+                parsed
+                    .admission
+                    .admission_auth_console_per_ip_failures_per_min,
+                value.parse::<u32>().expect("valid number")
+            );
+        }
     }
 
     #[test]
@@ -1107,5 +1435,110 @@ mod tests {
         )
         .unwrap();
         assert_eq!(url.as_str(), "https://other-jobserver:8080/");
+    }
+}
+
+#[cfg(test)]
+mod admission_shared_redis_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::{
+        AdmissionSharedSource, admission_shared_source, connect_admission_redis_with_retry,
+    };
+
+    /// 装配形态：覆盖项优先，其次复用主链路，两者都没有才走本地账本。
+    #[test]
+    fn shared_redis_source_prefers_override_then_main_redis() {
+        assert_eq!(
+            admission_shared_source(Some("redis://127.0.0.1:6382/0"), true),
+            AdmissionSharedSource::Override
+        );
+        assert_eq!(
+            admission_shared_source(Some("redis://127.0.0.1:6382/0"), false),
+            AdmissionSharedSource::Override
+        );
+        assert_eq!(
+            admission_shared_source(None, true),
+            AdmissionSharedSource::MainRedis,
+            "without an override the main redis is reused by default"
+        );
+        assert_eq!(
+            admission_shared_source(None, false),
+            AdmissionSharedSource::LocalLedger
+        );
+        // 空串/纯空白按未配置处理（部署模板里留空占位时不至于连到空 URL）。
+        assert_eq!(
+            admission_shared_source(Some(""), true),
+            AdmissionSharedSource::MainRedis
+        );
+        assert_eq!(
+            admission_shared_source(Some("   "), false),
+            AdmissionSharedSource::LocalLedger
+        );
+    }
+
+    /// 重试语义：前两次失败、第三次成功 → Ok，且恰好调用 3 次。
+    #[tokio::test(start_paused = true)]
+    async fn retry_stops_at_first_success() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let counter = Arc::clone(&calls);
+        let result = connect_admission_redis_with_retry(
+            || {
+                let counter = Arc::clone(&counter);
+                async move {
+                    let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n < 3 {
+                        Err(format!("attempt {n} failed"))
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+            3,
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    /// 全部失败 → 返回最后一次错误（装配路径据此打 WARN，不 panic）。
+    #[tokio::test(start_paused = true)]
+    async fn retry_returns_last_error_after_attempts() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let counter = Arc::clone(&calls);
+        let result = connect_admission_redis_with_retry(
+            || {
+                let counter = Arc::clone(&counter);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Err::<(), String>("connection refused".to_string())
+                }
+            },
+            3,
+        )
+        .await;
+        assert_eq!(result, Err("connection refused".to_string()));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    /// 不可达 URL：`SharedRedis::connect()` 返回 Err 而不 panic（启动走 WARN + 降级）。
+    #[tokio::test(start_paused = true)]
+    async fn unreachable_url_connect_returns_error_without_panic() {
+        let provider = crate::redis::connection_with_credentials_provider::ConnectionWithCredentialsProvider::new_with_static_credentials(
+            "redis://127.0.0.1:1",
+            false,
+        );
+        let client = crate::redis::kv_ops::RedisKVClient::new(provider);
+        let shared = crate::admission::shared_redis::SharedRedis::new(
+            client,
+            std::time::Duration::from_millis(200),
+        );
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(5), shared.connect()).await;
+        match result {
+            Ok(inner) => assert!(inner.is_err(), "unreachable redis must fail, got {inner:?}"),
+            Err(_) => panic!("connect attempt must not hang"),
+        }
     }
 }

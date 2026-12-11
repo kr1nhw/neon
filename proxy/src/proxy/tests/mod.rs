@@ -1,6 +1,13 @@
 //! A group of high-level tests for connection establishing logic and auth.
 #![allow(clippy::unimplemented)]
 
+mod admission_entry_test;
+mod admission_gates_test;
+mod auth_stage_budget_test;
+mod console_redirect_failure_test;
+mod contract_fixture_test;
+mod handshake_budget_test;
+mod handshake_reject_budget_test;
 mod mitm;
 mod project_info_test;
 mod read_only_test;
@@ -183,7 +190,16 @@ async fn dummy_proxy(
     tls: Option<TlsConfig>,
     auth: impl TestAuth + Send,
 ) -> anyhow::Result<()> {
-    let mut stream = match handshake(&RequestContext::test(), client, tls.as_ref(), false).await? {
+    let handshake_budget = crate::proxy::handshake_guard::HandshakeBudget::default();
+    let mut stream = match handshake(
+        &RequestContext::test(),
+        client,
+        tls.as_ref(),
+        false,
+        &handshake_budget,
+    )
+    .await?
+    {
         HandshakeData::Startup(stream, _) => stream,
         HandshakeData::Cancel(_) => bail!("cancellation not supported"),
     };
@@ -545,7 +561,7 @@ fn helper_create_uncached_node_info() -> NodeInfo {
             branch_id: (&BranchId::from("branch")).into(),
             compute_id: "compute".into(),
             cold_start_info: crate::control_plane::messages::ColdStartInfo::Warm,
-                    read_only: false,
+            read_only: false,
         },
     }
 }
@@ -586,8 +602,98 @@ fn config() -> ComputeConfig {
     }
 }
 
+/// wake_compute 结果计数（`wake_compute_requests_total`）某个结果标签的当前累计值（进程级 Prometheus 文本快照）。
+///
+/// 断言「本次建连落且只落一次最终结果」的用例先取 [`wake_compute_test_lock`]，其它会推进 wake_compute 结果计数的建连
+/// 用例也同样取它，增量才只可能由被测代码满足。
+fn wake_compute_requests(result: &str) -> f64 {
+    let prefix = format!("wake_compute_requests_total{{result=\"{result}\"}}");
+    crate::metrics::snapshot_text()
+        .lines()
+        .find(|line| line.starts_with(&prefix))
+        .and_then(|line| line.rsplit(' ').next()?.parse::<f64>().ok())
+        .unwrap_or(0.0)
+}
+
+/// wake_compute 结果计数的用例串行锁。
+///
+/// wake_compute 结果计数是进程级计数器：同一测试二进制里的每条建连用例（`connect_to_compute_inner` 与
+/// `proxy::wake_compute` 的各条分支）都会推进它。读写它的用例一律先取这把锁，断言才只可能
+/// 由被测代码满足，而不是被别的用例的记账顺手满足。
+async fn wake_compute_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: once_cell::sync::Lazy<tokio::sync::Mutex<()>> =
+        once_cell::sync::Lazy::new(|| tokio::sync::Mutex::new(()));
+    LOCK.lock().await
+}
+
+fn admission_config(
+    per_ip_limit: u32,
+    max_startup_bytes: usize,
+) -> crate::admission::AdmissionConfig {
+    crate::admission::AdmissionConfig::from(&crate::config::PublicAccessConfig {
+        per_ip_limit,
+        handshake_max_startup_bytes: max_startup_bytes,
+        ..crate::config::PublicAccessConfig::default()
+    })
+}
+
+fn runtime_with(per_ip_limit: u32) -> Arc<crate::admission::runtime::AdmissionRuntime> {
+    Arc::new(crate::admission::runtime::AdmissionRuntime::new(
+        admission_config(per_ip_limit, 10 * 1024),
+        None,
+    ))
+}
+
+/// 与 `RequestContext::test()` 的来源地址一致：生产入口按 `ctx.peer_addr()` 判定。
+fn test_ip() -> std::net::IpAddr {
+    "127.0.0.1".parse().expect("valid ip")
+}
+
+fn admission_granted() -> f64 {
+    const GRANTED: &str = "admission_requests_total{result=\"granted\"}";
+    crate::metrics::snapshot_text()
+        .lines()
+        .find(|line| line.starts_with(GRANTED))
+        .and_then(|line| line.rsplit(' ').next()?.parse::<f64>().ok())
+        .unwrap_or(0.0)
+}
+
+/// `stage="auth"` 握手阶段耗时观测的进程级累计值（`proxy_handshake_duration_seconds` 全部序列）。
+///
+/// 指标是进程级的，读写它的用例先取 [`auth_stage_metric_lock`]，增量才只可能由被测代码满足。
+fn auth_stage_observed_total() -> f64 {
+    crate::metrics::snapshot_text()
+        .lines()
+        .filter(|line| line.starts_with("proxy_handshake_duration_seconds"))
+        .filter(|line| line.contains("stage=\"auth\""))
+        .filter_map(|line| line.rsplit_once(' '))
+        .filter_map(|(_, value)| value.trim().parse::<f64>().ok())
+        .sum()
+}
+
+/// `stage="auth"` 握手阶段耗时观测的样本数（Prometheus 文本的 `_count` 序列）。
+fn auth_stage_sample_count() -> u64 {
+    const COUNT: &str = "proxy_handshake_duration_seconds_count";
+    crate::metrics::snapshot_text()
+        .lines()
+        .filter(|line| line.starts_with(COUNT))
+        .filter(|line| line.contains("stage=\"auth\""))
+        .filter_map(|line| line.rsplit_once(' '))
+        .filter_map(|(_, value)| value.trim().parse::<f64>().ok())
+        .map(|value| value.round() as u64)
+        .sum()
+}
+
+/// 读写 `stage="auth"` 耗时观测的用例串行锁。
+async fn auth_stage_metric_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: once_cell::sync::Lazy<tokio::sync::Mutex<()>> =
+        once_cell::sync::Lazy::new(|| tokio::sync::Mutex::new(()));
+    LOCK.lock().await
+}
+
 #[tokio::test]
 async fn connect_to_compute_success() {
+    let _wake_compute = wake_compute_test_lock().await;
     let _ = env_logger::try_init();
     use ConnectAction::*;
     let ctx = RequestContext::test();
@@ -602,6 +708,7 @@ async fn connect_to_compute_success() {
 
 #[tokio::test]
 async fn connect_to_compute_retry() {
+    let _wake_compute = wake_compute_test_lock().await;
     let _ = env_logger::try_init();
     use ConnectAction::*;
     let ctx = RequestContext::test();
@@ -617,6 +724,7 @@ async fn connect_to_compute_retry() {
 /// Test that we don't retry if the error is not retryable.
 #[tokio::test]
 async fn connect_to_compute_non_retry_1() {
+    let _wake_compute = wake_compute_test_lock().await;
     let _ = env_logger::try_init();
     use ConnectAction::*;
     let ctx = RequestContext::test();
@@ -632,6 +740,7 @@ async fn connect_to_compute_non_retry_1() {
 /// Even for non-retryable errors, we should retry at least once.
 #[tokio::test]
 async fn connect_to_compute_non_retry_2() {
+    let _wake_compute = wake_compute_test_lock().await;
     let _ = env_logger::try_init();
     use ConnectAction::*;
     let ctx = RequestContext::test();
@@ -647,6 +756,7 @@ async fn connect_to_compute_non_retry_2() {
 /// Retry for at most `NUM_RETRIES_CONNECT` times.
 #[tokio::test]
 async fn connect_to_compute_non_retry_3() {
+    let _wake_compute = wake_compute_test_lock().await;
     let _ = env_logger::try_init();
     tokio::time::pause();
     use ConnectAction::*;
@@ -676,6 +786,7 @@ async fn connect_to_compute_non_retry_3() {
 /// Should retry wake compute.
 #[tokio::test]
 async fn wake_retry() {
+    let _wake_compute = wake_compute_test_lock().await;
     let _ = env_logger::try_init();
     use ConnectAction::*;
     let ctx = RequestContext::test();
@@ -688,9 +799,130 @@ async fn wake_retry() {
     mechanism.verify();
 }
 
+/// 每条建连请求在 `proxy::wake_compute` 出口落且只落一个最终结果。
+///
+/// 预取（early-wake）命中时建连复用预取结果、不经过本出口，那次最终结果由消费处
+/// （`connect_to_compute_inner`）记录；未命中预取的真实 wake 由本出口记录，两者互斥。
+/// 本用例覆盖本出口的成功与失败两条终态，预取命中路径见
+/// [`prefetched_node_info_records_wake_compute_success_once`]。
+#[tokio::test]
+async fn wake_compute_records_one_final_result_per_call() {
+    let _wake_compute = wake_compute_test_lock().await;
+
+    /// 只按 `fail` 开关返回终态结果的 wake 后端。
+    #[derive(Clone, Copy)]
+    struct MockWake {
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl crate::proxy::wake_compute::WakeComputeBackend for MockWake {
+        async fn wake_compute(
+            &self,
+            _ctx: &RequestContext,
+        ) -> Result<CachedNodeInfo, control_plane::errors::WakeComputeError> {
+            if self.fail {
+                Err(control_plane::errors::WakeComputeError::BadComputeAddress(
+                    "bad".into(),
+                ))
+            } else {
+                Ok(CachedNodeInfo::new_uncached(
+                    helper_create_uncached_node_info(),
+                ))
+            }
+        }
+    }
+
+    let retry = RetryConfig {
+        max_retries: 0,
+        base_delay: Duration::from_millis(1),
+        backoff_factor: 1.0,
+    };
+    let ctx = RequestContext::test();
+
+    let fail_before = wake_compute_requests("fail");
+    let mut num_retries = 0;
+    let err = match crate::proxy::wake_compute::wake_compute(
+        &mut num_retries,
+        &ctx,
+        &MockWake { fail: true },
+        retry,
+    )
+    .await
+    {
+        Ok(_) => panic!("a non-retriable wake failure must surface"),
+        Err(err) => err,
+    };
+    assert!(!err.could_retry());
+    assert!(
+        wake_compute_requests("fail") > fail_before,
+        "a failed wake_compute must be recorded in the wake_compute result counter"
+    );
+
+    let success_before = wake_compute_requests("success");
+    let mut num_retries = 0;
+    crate::proxy::wake_compute::wake_compute(
+        &mut num_retries,
+        &ctx,
+        &MockWake { fail: false },
+        retry,
+    )
+    .await
+    .expect("a successful wake must return node info");
+    assert!(
+        wake_compute_requests("success") > success_before,
+        "a successful wake_compute must be recorded in the wake_compute result counter"
+    );
+}
+
+/// 预取命中只复用结果，不重复记账：那次 wake 调用的结果在发起处（认证前并行段）记，
+/// 消费分支（`connect_to_compute_inner`）不再记，否则一次调用会落两个结果。
+///
+/// 序列里不含 `Wake`：`TestConnectMechanism` 只在序列指定的位置返回 wake 结果，`verify()`
+/// 证明本次建连没有走到 wake（真被调用会 panic）。用例断言两个结果标签都不涨——
+/// 在消费分支补记一次（把结果记两次）本用例即失败。
+#[tokio::test]
+async fn prefetched_node_info_does_not_double_count_wake_compute() {
+    let _wake_compute = wake_compute_test_lock().await;
+    let _ = env_logger::try_init();
+
+    let ctx = RequestContext::test();
+    let mechanism = TestConnectMechanism::new(vec![ConnectAction::Connect]);
+    let user_info = helper_create_connect_info(&mechanism);
+    let config = config();
+    let pre_fetched = helper_create_cached_node_info(mechanism.cache);
+
+    let success_before = wake_compute_requests("success");
+    let fail_before = wake_compute_requests("fail");
+
+    connect_to_compute_inner(
+        &ctx,
+        &mechanism,
+        &user_info,
+        config.retry,
+        &config,
+        Some(pre_fetched),
+    )
+    .await
+    .expect("a pre-fetched node info must be used as-is");
+    mechanism.verify();
+
+    assert_eq!(
+        wake_compute_requests("success") - success_before,
+        0.0,
+        "reusing the pre-fetched node info must not record a second wake result"
+    );
+    assert_eq!(
+        wake_compute_requests("fail") - fail_before,
+        0.0,
+        "a successful connect must not record a wake failure"
+    );
+}
+
 /// Wake failed with a non-retryable error.
 #[tokio::test]
 async fn wake_non_retry() {
+    let _wake_compute = wake_compute_test_lock().await;
     let _ = env_logger::try_init();
     use ConnectAction::*;
     let ctx = RequestContext::test();
@@ -706,6 +938,7 @@ async fn wake_non_retry() {
 #[tokio::test]
 #[traced_test]
 async fn fail_but_wake_invalidates_cache() {
+    let _wake_compute = wake_compute_test_lock().await;
     let ctx = RequestContext::test();
     let mech = TestConnectMechanism::new(vec![
         ConnectAction::Wake,
@@ -728,6 +961,7 @@ async fn fail_but_wake_invalidates_cache() {
 #[tokio::test]
 #[traced_test]
 async fn fail_no_wake_skips_cache_invalidation() {
+    let _wake_compute = wake_compute_test_lock().await;
     let ctx = RequestContext::test();
     let mech = TestConnectMechanism::new(vec![
         ConnectAction::Wake,
@@ -749,6 +983,7 @@ async fn fail_no_wake_skips_cache_invalidation() {
 #[tokio::test]
 #[traced_test]
 async fn retry_but_wake_invalidates_cache() {
+    let _wake_compute = wake_compute_test_lock().await;
     let _ = env_logger::try_init();
     use ConnectAction::*;
 
@@ -772,6 +1007,7 @@ async fn retry_but_wake_invalidates_cache() {
 #[tokio::test]
 #[traced_test]
 async fn retry_no_wake_skips_invalidation() {
+    let _wake_compute = wake_compute_test_lock().await;
     let _ = env_logger::try_init();
     use ConnectAction::*;
 
@@ -795,6 +1031,7 @@ async fn retry_no_wake_skips_invalidation() {
 #[tokio::test]
 #[traced_test]
 async fn retry_no_wake_error_fast() {
+    let _wake_compute = wake_compute_test_lock().await;
     let _ = env_logger::try_init();
     use ConnectAction::*;
 
@@ -818,6 +1055,7 @@ async fn retry_no_wake_error_fast() {
 #[tokio::test]
 #[traced_test]
 async fn retry_cold_wake_skips_invalidation() {
+    let _wake_compute = wake_compute_test_lock().await;
     let _ = env_logger::try_init();
     use ConnectAction::*;
 
@@ -837,10 +1075,19 @@ async fn retry_cold_wake_skips_invalidation() {
 
 #[test]
 fn read_only_option_parses_bare_form() {
-    assert_eq!(super::read_only_option("read_only=true"), Some(("read_only", "true")));
-    assert_eq!(super::read_only_option("read_only=false"), Some(("read_only", "false")));
+    assert_eq!(
+        super::read_only_option("read_only=true"),
+        Some(("read_only", "true"))
+    );
+    assert_eq!(
+        super::read_only_option("read_only=false"),
+        Some(("read_only", "false"))
+    );
     // 大小写不敏感由调用方处理，这里保留原值
-    assert_eq!(super::read_only_option("read_only=TRUE"), Some(("read_only", "TRUE")));
+    assert_eq!(
+        super::read_only_option("read_only=TRUE"),
+        Some(("read_only", "TRUE"))
+    );
 }
 
 #[test]
@@ -860,7 +1107,10 @@ fn proxy_option_handles_both_syntaxes() {
     // neon_ 形式
     assert_eq!(super::proxy_option("neon_lsn:0/2"), Some(("lsn", "0/2")));
     // 裸 read_only 形式
-    assert_eq!(super::proxy_option("read_only=true"), Some(("read_only", "true")));
+    assert_eq!(
+        super::proxy_option("read_only=true"),
+        Some(("read_only", "true"))
+    );
     // 普通参数不被识别
     assert_eq!(super::proxy_option("-c geqo=off"), None);
     assert_eq!(super::proxy_option("endpoint=mydb"), None);
@@ -879,7 +1129,10 @@ fn neon_options_includes_read_only_in_cache_key() {
 #[test]
 fn neon_options_read_write_has_no_read_only() {
     let options = NeonOptions::parse_options_raw("read_only=false");
-    assert_eq!(options.get(NeonOptions::READ_ONLY).as_deref(), Some("false"));
+    assert_eq!(
+        options.get(NeonOptions::READ_ONLY).as_deref(),
+        Some("false")
+    );
     assert!(!options.is_ephemeral());
 }
 

@@ -1,0 +1,45 @@
+{
+  "generated_by" : "lakebase-admin-main ContractAccessControlFixtureTest",
+  "contract" : "control-plane--proxy §2.1 C-1",
+  "cases" : [ {
+    "name" : "four_keys_with_auth_guard",
+    "response" : {
+      "role_secret" : "SCRAM-SHA-256$4096:fixture",
+      "project_id" : "db-42",
+      "allowed_ips" : [ "10.0.0.0/8" ],
+      "auth_guard" : {
+        "per_ip_failures_per_min" : 10,
+        "per_db_user_failures_per_min" : 20,
+        "per_db_failures_per_min" : 500,
+        "backoff_base_ms" : 100,
+        "backoff_max_ms" : 2000,
+        "backoff_threshold" : 3,
+        "fail_delay_base_ms" : 100
+      }
+    }
+  }, {
+    "name" : "legacy_three_keys",
+    "response" : {
+      "role_secret" : "SCRAM-SHA-256$4096:fixture",
+      "project_id" : "db-42",
+      "allowed_ips" : [ "10.0.0.0/8" ]
+    }
+  }, {
+    "name" : "empty_allowed_ips",
+    "response" : {
+      "role_secret" : "SCRAM-SHA-256$4096:fixture",
+      "project_id" : "db-42",
+      "allowed_ips" : [ ]
+    }
+  }, {
+    "name" : "legacy_three_keys_with_unknown_fields",
+    "response" : {
+      "role_secret" : "SCRAM-SHA-256$4096:fixture",
+      "project_id" : "db-42",
+      "allowed_ips" : [ ],
+      "future_segment" : {
+        "whatever" : true
+      }
+    }
+  } ]
+}

@@ -33,6 +33,11 @@ pub struct Metrics {
 
     #[metric(namespace = "cache")]
     pub cache: CacheMetrics,
+
+    /// 抗滥用准入：未认证并发、握手预算、认证失败预算与 Redis 观测的指标组。除拒绝计数的
+    /// 库级 `db_id` 外标签全部固定枚举，角色名与来源 IP 不进标签。
+    #[metric(flatten)]
+    pub admission: AdmissionMetrics,
 }
 
 impl Metrics {
@@ -48,6 +53,7 @@ impl Metrics {
             metrics.proxy.redis_events_count.init_all_dense();
             metrics.proxy.retries_metric.init_all_dense();
             metrics.proxy.connection_failures_total.init_all_dense();
+            metrics.admission.init_dense();
 
             metrics
         })
@@ -762,4 +768,270 @@ pub enum CacheOutcome {
 pub struct CacheOutcomeGroup {
     pub cache: CacheKind,
     pub outcome: CacheOutcome,
+}
+
+// ------------------------------------------- 抗滥用准入（并发与预算限制、拒绝与退避、Redis 观测）
+
+#[derive(FixedCardinalityLabel, Clone, Copy, Debug)]
+#[label(singleton = "result")]
+pub enum AdmissionResult {
+    Granted,
+    Rejected,
+}
+
+/// 入站连接状态的连接状态标签（`link_state`）。
+#[derive(FixedCardinalityLabel, Clone, Copy, Debug)]
+#[label(singleton = "link_state")]
+pub enum LinkState {
+    Unauth,
+    AuthDone,
+}
+
+/// Redis 失败比的 Redis 失败原因（目录 `reason` 维度：域内值只有 `timeout` 与 `redis_error`）。
+/// 当前实现把脚本超时归 `timeout`，其余命令/连接错误归 `redis_error`。
+#[derive(FixedCardinalityLabel, Clone, Copy, Debug)]
+#[label(singleton = "reason")]
+pub enum RedisFailureReason {
+    Timeout,
+    RedisError,
+}
+
+/// wake_compute 请求结果（`success`/`error`/`fail`，与目录 `result` 值域并集）。
+#[derive(FixedCardinalityLabel, Clone, Copy, Debug)]
+#[label(singleton = "result")]
+pub enum WakeComputeResult {
+    Success,
+    Error,
+    Fail,
+}
+
+/// 拒绝计数拒绝计数标签组：`reason` + 库级 `db_id`（动态标签；取值经
+/// `admission::db_label` 净化并封顶——库未确定或不合法时落 `-`，超出取值域归 `other`；
+/// 角色名与来源 IP 不进标签）。
+#[derive(LabelGroup, Copy, Clone)]
+#[label(set = AdmissionRejectedSet)]
+pub struct AdmissionRejected<'a> {
+    pub reason: AdmissionRejectReason,
+    #[label(dynamic_with = ThreadedRodeo, default)]
+    pub db_id: &'a str,
+}
+
+/// 拒绝计数/准入结果计数的拒绝原因标签。
+#[derive(FixedCardinalityLabel, Clone, Copy, Debug)]
+#[label(singleton = "reason")]
+pub enum AdmissionRejectReason {
+    UnauthLimit,
+    HandshakeBudget,
+    AuthFailed,
+}
+
+impl AdmissionRejectReason {
+    pub(crate) fn from_reason(reason: crate::admission::RejectReason) -> Self {
+        use crate::admission::RejectReason;
+        match reason {
+            RejectReason::UnauthLimit => Self::UnauthLimit,
+            RejectReason::HandshakeBudget => Self::HandshakeBudget,
+            RejectReason::AuthFailed => Self::AuthFailed,
+        }
+    }
+}
+
+#[derive(FixedCardinalityLabel, Clone, Copy, Debug)]
+#[label(singleton = "dimension")]
+pub enum AuthFailDimLabel {
+    Ip,
+    Role,
+    Global,
+    /// console-redirect 入口的来源 IP 维：与口令失败的 `ip` 维分开计数，
+    /// 否则控制台确认超时会顶起 `auth_guard_throttle_total{dimension="ip"}`，
+    /// 告警上看起来与口令喷洒完全一样。
+    ConsoleIp,
+}
+
+impl AuthFailDimLabel {
+    pub(crate) fn from_dimension(d: crate::auth::failure_guard::AuthFailDimension) -> Self {
+        use crate::auth::failure_guard::AuthFailDimension;
+        match d {
+            AuthFailDimension::Ip => Self::Ip,
+            AuthFailDimension::Role => Self::Role,
+            AuthFailDimension::Global => Self::Global,
+        }
+    }
+
+    /// 判定来源 + 命中维度的标签映射：console 入口的来源 IP 维落 `console_ip`，
+    /// 其余（console 的角色/库维与 TCP 的三维）沿用维度名。
+    pub(crate) fn from_source_dimension(
+        source: crate::auth::failure_guard::IpFailureSource,
+        d: crate::auth::failure_guard::AuthFailDimension,
+    ) -> Self {
+        use crate::auth::failure_guard::{AuthFailDimension, IpFailureSource};
+        match (source, d) {
+            (IpFailureSource::Console, AuthFailDimension::Ip) => Self::ConsoleIp,
+            _ => Self::from_dimension(d),
+        }
+    }
+}
+
+/// 抗滥用准入指标组（并发与预算限制、拒绝与退避、Redis 与 wake_compute 观测）；租约与排队相关
+/// 指标已下线）。
+///
+/// 除拒绝计数的库级 `db_id` 外，标签全部取固定枚举；`db_id` 由拒绝路径传库名（未认证并发上限尚无
+/// StartupMessage 时传 `-`，握手预算与认证失败预算传 StartupMessage 的库名），取值在
+/// [`record_rejection`] 里按白名单限长与取值域上限收敛。角色名与来源 IP 不进任何标签。
+#[derive(MetricGroup)]
+#[metric(new())]
+pub struct AdmissionMetrics {
+    /// 准入请求总数（granted/rejected）。
+    pub admission_requests_total: CounterVec<StaticLabelSet<AdmissionResult>>,
+    /// 准入拒绝总数（按 reason）。
+    pub admission_rejected_total: CounterVec<AdmissionRejectedSet>,
+    /// 握手分阶段耗时（tls/startup/auth）。
+    #[metric(metadata = Thresholds::exponential_buckets(0.001, 2.0))]
+    pub proxy_handshake_duration_seconds:
+        HistogramVec<StaticLabelSet<crate::proxy::handshake_guard::HandshakeStage>, 16>,
+    /// 按链路状态的入站连接数。
+    ///
+    /// `link_state` 两态口径（与 B 的值域一致）：
+    /// - `unauth`：TCP 已接入、通过未认证并发上限，握手/认证尚未完成；
+    /// - `auth_done`：握手完成、正在认证（认证结束即退出该状态）。
+    pub proxy_inbound_connections: GaugeVec<StaticLabelSet<LinkState>>,
+    /// wake_compute 请求数（按结果）。
+    pub wake_compute_requests_total: CounterVec<StaticLabelSet<WakeComputeResult>>,
+    /// wake_compute 拒绝比（0—100 整数百分比）。
+    pub wake_compute_reject_ratio: Gauge,
+    /// 认证退避次数（按维度）。
+    pub proxy_auth_backoff_total: CounterVec<StaticLabelSet<AuthFailDimLabel>>,
+    /// 认证失败预算节流次数（按维度；告警判据）。
+    pub auth_guard_throttle_total: CounterVec<StaticLabelSet<AuthFailDimLabel>>,
+    /// 共享 Redis 命令失败率。
+    pub admission_redis_failure_ratio: GaugeVec<StaticLabelSet<RedisFailureReason>>,
+    /// 认证失败预算的水位表淘汰次数（满表降级：淘汰最旧条目以继续记账，见
+    /// `auth::failure_guard` 的 `note_eviction`）。
+    pub admission_watermark_evicted_total: Counter,
+    /// console 入口确认后命中认证失败预算的次数（只记账、不终止当前连接）。
+    ///
+    /// 这些命中不落 [`Self::admission_rejected_total`]：连接在客户端看来已认证成功，
+    /// 拒绝只对下一条连接生效。该序列即「因预算被延后拒绝的连接数」，与拒绝曲线分开看。
+    pub admission_auth_budget_deferred_total: Counter,
+}
+
+impl Default for AdmissionMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AdmissionMetrics {
+    /// 稠密标签组合一次性初始化，避免首建连热路径做标签注册。
+    pub(crate) fn init_dense(&mut self) {
+        self.admission_requests_total.init_all_dense();
+        self.admission_rejected_total.init_all_dense();
+        self.proxy_auth_backoff_total.init_all_dense();
+        self.auth_guard_throttle_total.init_all_dense();
+        self.proxy_handshake_duration_seconds.init_all_dense();
+        self.proxy_inbound_connections.init_all_dense();
+        self.wake_compute_requests_total.init_all_dense();
+        self.admission_redis_failure_ratio.init_all_dense();
+    }
+}
+
+// ---------------------------------------------------------------- P0-2 指标统一入口
+//
+// 所有埋点都经这些函数，保证标签维度与 B 目录一致；测试用 [`snapshot_text`] 读回 Prometheus 文本断言「值真的变了」。
+
+/// 拒绝计数（`reason` + 库级 `db_id`）。
+///
+/// `db_id` 是库确定后由调用方传入的库名；库名来自未认证客户端的 StartupMessage，因此取值
+/// 在这里按 [`crate::admission::db_label`] 净化并封顶（未确定/不合法落 `-`，超出取值域归
+/// `other`），动态标签的取值个数不会随客户端输入无界增长。
+pub(crate) fn record_rejection(reason: AdmissionRejectReason, db_id: &str) {
+    let db_id = crate::admission::db_label::bounded_db_label(db_id);
+    Metrics::get()
+        .admission
+        .admission_rejected_total
+        .inc(AdmissionRejected { reason, db_id });
+}
+
+/// 握手分阶段耗时观测。
+pub(crate) fn observe_handshake(
+    stage: crate::proxy::handshake_guard::HandshakeStage,
+    seconds: f64,
+) {
+    Metrics::get()
+        .admission
+        .proxy_handshake_duration_seconds
+        .observe(stage, seconds);
+}
+
+/// 入站连接状态 gauge 增减。
+pub(crate) fn inbound_connections_add(state: LinkState, delta: i64) {
+    // measured 0.0.22 的 GaugeVec 支持 inc/dec（见 `GaugeVec::inc/dec`）。
+    let gauge = &Metrics::get().admission.proxy_inbound_connections;
+    if delta >= 0 {
+        gauge.inc(state);
+    } else {
+        gauge.dec(state);
+    }
+}
+
+/// Redis 失败比（按 reason，0—100 整数百分比）。
+pub(crate) fn set_redis_failure_ratio(reason: RedisFailureReason, percent: i64) {
+    Metrics::get()
+        .admission
+        .admission_redis_failure_ratio
+        .set(reason, percent);
+}
+
+/// wake_compute 请求结果。
+pub(crate) fn record_wake_compute(result: WakeComputeResult) {
+    Metrics::get()
+        .admission
+        .wake_compute_requests_total
+        .inc(result);
+    WAKE_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if !matches!(result, WakeComputeResult::Success) {
+        WAKE_FAIL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// wake_compute 结果计数/wake_compute 拒绝比的进程内计数（wake_compute 拒绝比拒绝比在 1s 任务里换算落 Gauge）。
+pub(crate) static WAKE_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static WAKE_FAIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 由 wake_compute 结果计数换算拒绝比（0—100 整数百分比；无请求时保持 0）。
+pub(crate) fn update_wake_reject_ratio() {
+    let total = WAKE_TOTAL.load(std::sync::atomic::Ordering::Relaxed);
+    if total == 0 {
+        return;
+    }
+    let fail = WAKE_FAIL.load(std::sync::atomic::Ordering::Relaxed);
+    let percent = (fail as f64 * 100.0 / total as f64).round() as i64;
+    Metrics::get()
+        .admission
+        .wake_compute_reject_ratio
+        .set(percent);
+}
+
+/// 读回当前 Prometheus 文本（仅测试；用于断言标签与取值）。
+#[cfg(test)]
+pub(crate) fn snapshot_text() -> String {
+    use measured::MetricGroup;
+    use measured::text::BufferedTextEncoder;
+
+    let mut encoder = BufferedTextEncoder::new();
+    Metrics::get()
+        .collect_group_into(&mut encoder)
+        .unwrap_or_else(|infallible| match infallible {});
+    String::from_utf8(encoder.finish().to_vec()).expect("metrics text is utf8")
+}
+
+/// Redis 失败比（`admission_redis_failure_ratio`）的用例串行锁。
+///
+/// Redis 失败比是进程级单例 Gauge，同一测试二进制里的用例会互相看到对方写入的值。读写它的用例
+/// 一律先取这把锁，断言才只可能由被测代码满足（而不是被别的用例的落值顺手满足）。
+#[cfg(test)]
+pub(crate) async fn redis_failure_ratio_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: once_cell::sync::Lazy<tokio::sync::Mutex<()>> =
+        once_cell::sync::Lazy::new(|| tokio::sync::Mutex::new(()));
+    LOCK.lock().await
 }

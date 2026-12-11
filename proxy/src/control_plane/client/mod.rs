@@ -49,9 +49,7 @@ impl ControlPlaneApi for ControlPlaneClient {
             #[cfg(any(test, feature = "testing"))]
             Self::PostgresMock(api) => api.get_role_access_control(ctx, endpoint, role).await,
             #[cfg(test)]
-            Self::Test(_api) => {
-                unreachable!("this function should never be called in the test backend")
-            }
+            Self::Test(api) => api.get_role_access_control(),
         }
     }
 
@@ -104,6 +102,12 @@ pub(crate) trait TestControlPlaneClient: Send + Sync + 'static {
     fn wake_compute(&self) -> Result<CachedNodeInfo, errors::WakeComputeError>;
 
     fn get_access_control(&self) -> Result<EndpointAccessControl, errors::GetAuthInfoError>;
+
+    /// 认证用的角色密钥。默认给一个 mock 密钥（永远不会认证成功）：只有需要走到 SCRAM
+    /// 报文读取的用例才经过这里，其余用例的认证在读取报文之前就已结束。
+    fn get_role_access_control(&self) -> Result<RoleAccessControl, errors::GetAuthInfoError> {
+        Ok(RoleAccessControl { secret: None })
+    }
 
     fn dyn_clone(&self) -> Box<dyn TestControlPlaneClient>;
 }

@@ -263,6 +263,54 @@ pub(crate) struct GetEndpointAccessControl {
 
     #[serde(default)]
     pub(crate) rate_limits: EndpointRateLimitConfig,
+
+    /// 端点/库确定后才可用的准入策略段（认证失败预算与退避）。
+    ///
+    /// 缺该键、字段不完整或类型不符时为 `None`：视为控制面未下发，判定退回进程配置。
+    #[serde(default, deserialize_with = "optional_auth_guard_policy")]
+    pub(crate) auth_guard: Option<AuthGuardPolicy>,
+}
+
+/// 认证失败预算与退避：控制面在 `get_endpoint_access_control` 响应里按需下发的
+/// `auth_guard` 段。
+///
+/// 七个字段全部为整数、snake_case；段内缺任一字段即视为未下发（见
+/// [`optional_auth_guard_policy`]）。
+///
+/// 三个失败阈值的作用域都是单个库实例（`{tenant}:{db}`）：`per_ip_failures_per_min`
+/// 按来源 IP 计，`per_db_user_failures_per_min` 按库内数据库用户名（`{tenant}:{db}:{role}`，
+/// `role` 是数据库用户名，不是平台 IAM 角色）计，`per_db_failures_per_min` 按（租户, 库）计；
+/// 三者都不是进程级或跨库累计。`backoff_threshold` 与 `fail_delay_base_ms` 是失败响应退避的
+/// 阈值与基础延迟，与预算同面下发。
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub struct AuthGuardPolicy {
+    pub per_ip_failures_per_min: u32,
+    pub per_db_user_failures_per_min: u32,
+    pub per_db_failures_per_min: u32,
+    pub backoff_base_ms: u64,
+    pub backoff_max_ms: u64,
+    pub backoff_threshold: u32,
+    pub fail_delay_base_ms: u64,
+}
+
+/// `auth_guard` 段的宽容解析：整段解析失败（缺字段、类型不符）退化为「未下发」，
+/// 不让一个可选段的形状问题打挂整条访问控制响应；但丢弃必须留 WARN（含原因），
+/// 否则控制面下发的收紧预算会被静默回退到更宽松的进程配置。
+fn optional_auth_guard_policy<'de, D>(deserializer: D) -> Result<Option<AuthGuardPolicy>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(raw.and_then(|value| match serde_json::from_value(value) {
+        Ok(policy) => Some(policy),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "auth_guard segment is malformed; falling back to process auth budget"
+            );
+            None
+        }
+    }))
 }
 
 #[derive(Copy, Clone, Deserialize, Default, Debug)]
@@ -621,6 +669,102 @@ mod tests {
         let json = serde_json::to_value(&req).expect("serialize");
         assert_eq!(json["tenant_id"], serde_json::Value::Null);
         assert_eq!(json["reason"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn parse_access_control_three_keys_and_ignore_unknown_fields() {
+        // 控制面返回三键之外的段（未来新增的未知段）一律忽略。
+        let body = r#"{
+          "role_secret": "SCRAM-SHA-256$4096:salt$stored:server",
+          "project_id": "0198c1d2-7b3e-7a41-9d2f-6c5b8e4a1f03",
+          "allowed_ips": ["10.0.0.0/8"],
+          "future_segment": {"whatever": true},
+          "unknown_segment": {"whatever": true}
+        }"#;
+        let parsed: super::GetEndpointAccessControl = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            &*parsed.role_secret,
+            "SCRAM-SHA-256$4096:salt$stored:server"
+        );
+        assert!(parsed.project_id.is_some());
+        assert_eq!(
+            parsed.allowed_ips.as_deref(),
+            Some(&["10.0.0.0/8".parse().unwrap()][..])
+        );
+    }
+
+    #[test]
+    fn parse_access_control_with_only_required_keys() {
+        let body = r#"{"role_secret":"s","project_id":"0198c1d2-7b3e-7a41-9d2f-6c5b8e4a1f03","allowed_ips":[]}"#;
+        let parsed: super::GetEndpointAccessControl = serde_json::from_str(body).unwrap();
+        assert_eq!(&*parsed.role_secret, "s");
+        assert!(parsed.project_id.is_some());
+        assert!(parsed.allowed_ips.unwrap_or_default().is_empty());
+        // 不带 `auth_guard` 键 → 未下发，Proxy 退回进程配置。
+        assert!(parsed.auth_guard.is_none());
+    }
+
+    #[test]
+    fn parse_access_control_with_auth_guard_policy() {
+        // 段内七个整数字段逐字落值，段外多余键不影响解析。
+        let body = r#"{
+          "role_secret": "s",
+          "project_id": "0198c1d2-7b3e-7a41-9d2f-6c5b8e4a1f03",
+          "allowed_ips": ["10.0.0.0/8"],
+          "auth_guard": {
+            "per_ip_failures_per_min": 2,
+            "per_db_user_failures_per_min": 5,
+            "per_db_failures_per_min": 100,
+            "backoff_base_ms": 50,
+            "backoff_max_ms": 400,
+            "backoff_threshold": 3,
+            "fail_delay_base_ms": 100,
+            "future_field": 1
+          }
+        }"#;
+        let parsed: super::GetEndpointAccessControl = serde_json::from_str(body).unwrap();
+        let policy = parsed
+            .auth_guard
+            .expect("auth_guard segment must be parsed");
+        assert_eq!(policy.per_ip_failures_per_min, 2);
+        assert_eq!(policy.per_db_user_failures_per_min, 5);
+        assert_eq!(policy.per_db_failures_per_min, 100);
+        assert_eq!(policy.backoff_base_ms, 50);
+        assert_eq!(policy.backoff_max_ms, 400);
+        assert_eq!(policy.backoff_threshold, 3);
+        assert_eq!(policy.fail_delay_base_ms, 100);
+    }
+
+    #[test]
+    fn incomplete_auth_guard_segment_is_treated_as_not_delivered() {
+        // 段内缺字段（或字段类型不符）→ 整段视为未下发，响应其余部分照常解析。
+        for segment in [
+            r#"{"per_ip_failures_per_min": 2}"#,
+            r#"{"per_ip_failures_per_min": 2, "per_db_user_failures_per_min": 5,
+                "per_db_failures_per_min": 100, "backoff_base_ms": 50}"#,
+            r#"{"per_ip_failures_per_min": "2", "per_db_user_failures_per_min": 5,
+                "per_db_failures_per_min": 100, "backoff_base_ms": 50,
+                "backoff_max_ms": 400}"#,
+            "null",
+        ] {
+            let body = format!(r#"{{"role_secret":"s","allowed_ips":[],"auth_guard":{segment}}}"#);
+            let parsed: super::GetEndpointAccessControl = serde_json::from_str(&body).unwrap();
+            assert!(
+                parsed.auth_guard.is_none(),
+                "incomplete segment must degrade to None: {segment}"
+            );
+        }
+    }
+
+    /// R18：段被丢弃时必须留 WARN（含原因），不能静默回退到更宽松的进程预算。
+    #[tracing_test::traced_test]
+    #[test]
+    fn malformed_auth_guard_segment_is_logged() {
+        let body = r#"{"role_secret":"s","allowed_ips":[],
+          "auth_guard":{"per_ip_failures_per_min":"2"}}"#;
+        let parsed: super::GetEndpointAccessControl = serde_json::from_str(body).unwrap();
+        assert!(parsed.auth_guard.is_none());
+        assert!(logs_contain("auth_guard segment is malformed"));
     }
 
     #[test]

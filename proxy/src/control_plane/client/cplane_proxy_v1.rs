@@ -33,7 +33,8 @@ use crate::control_plane::messages::{
     ColdStartInfo, Details, EndpointJwksResponse, ErrorInfo, Reason, Status,
 };
 use crate::control_plane::{
-    AccessBlockerFlags, AuthInfo, AuthSecret, EndpointAccessControl, NodeInfo, RoleAccessControl,
+    AccessBlockerFlags, AdmissionPolicies, AuthInfo, AuthSecret, EndpointAccessControl, NodeInfo,
+    RoleAccessControl,
 };
 use crate::metrics::Metrics;
 use crate::proxy::retry::CouldRetry;
@@ -42,6 +43,65 @@ use crate::types::{EndpointCacheKey, EndpointId, RoleName};
 use crate::{compute, http, scram};
 
 pub(crate) const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+
+/// 控制面 `get_endpoint_access_control` 响应 → 运行期访问控制。
+///
+/// 单独抽成函数是为了让「wire 段 → 运行期生效点」这一跳有单测覆盖：`auth_guard` 段必须真的
+/// 来自响应体（缺段才退化成 `from_wire(None)`，判定退回进程配置），`project_id` 必须随访问
+/// 控制一起缓存，否则缓存命中时认证失败预算的水位键会丢掉租户维度。
+pub(crate) fn endpoint_access_control_from(auth_info: AuthInfo) -> EndpointAccessControl {
+    EndpointAccessControl {
+        allowed_ips: Arc::new(auth_info.allowed_ips),
+        allowed_vpce: Arc::new(auth_info.allowed_vpc_endpoint_ids),
+        flags: auth_info.access_blocker_flags,
+        rate_limits: auth_info.rate_limits,
+        // 响应里没有 `auth_guard` 段时等价于 `from_wire(None)`：判定退回进程配置。
+        policies: Arc::new(AdmissionPolicies::from_wire(auth_info.auth_guard)),
+        project_id: auth_info.project_id,
+    }
+}
+
+/// 控制面响应体 → 运行期 `AuthInfo`（`get_endpoint_access_control` 的反序列化产物入口）。
+///
+/// 单独抽出来让「wire 段 → 运行期策略」这一跳可单测：`auth_guard` 段与 `project_id` 必须原样
+/// 带出，否则控制面收紧的失败预算会静默回退到进程配置、认证失败预算的水位键丢掉租户维度。
+pub(crate) fn auth_info_from_wire(
+    body: GetEndpointAccessControl,
+) -> Result<AuthInfo, GetAuthInfoError> {
+    let secret = if body.role_secret.is_empty() {
+        None
+    } else {
+        let secret = scram::ServerSecret::parse(&body.role_secret)
+            .map(AuthSecret::Scram)
+            .ok_or(GetAuthInfoError::BadSecret)?;
+        Some(secret)
+    };
+    let allowed_ips = body.allowed_ips.unwrap_or_default();
+    Metrics::get()
+        .proxy
+        .allowed_ips_number
+        .observe(allowed_ips.len() as f64);
+    let allowed_vpc_endpoint_ids = body.allowed_vpc_endpoint_ids.unwrap_or_default();
+    Metrics::get()
+        .proxy
+        .allowed_vpc_endpoint_ids
+        .observe(allowed_vpc_endpoint_ids.len() as f64);
+    let block_public_connections = body.block_public_connections.unwrap_or_default();
+    let block_vpc_connections = body.block_vpc_connections.unwrap_or_default();
+    Ok(AuthInfo {
+        secret,
+        allowed_ips,
+        allowed_vpc_endpoint_ids,
+        project_id: body.project_id,
+        account_id: body.account_id,
+        access_blocker_flags: AccessBlockerFlags {
+            public_access_blocked: block_public_connections,
+            vpc_access_blocked: block_vpc_connections,
+        },
+        rate_limits: body.rate_limits,
+        auth_guard: body.auth_guard,
+    })
+}
 
 #[derive(Clone)]
 pub struct NeonControlPlaneClient {
@@ -91,28 +151,24 @@ impl NeonControlPlaneClient {
         extract: impl FnOnce(&EndpointAccessControl, &RoleAccessControl) -> T,
     ) -> Result<T, GetAuthInfoError> {
         match self.do_get_auth_req(ctx, endpoint, role).await {
-            Ok(auth_info) => {
-                let control = EndpointAccessControl {
-                    allowed_ips: Arc::new(auth_info.allowed_ips),
-                    allowed_vpce: Arc::new(auth_info.allowed_vpc_endpoint_ids),
-                    flags: auth_info.access_blocker_flags,
-                    rate_limits: auth_info.rate_limits,
-                };
-                let role_control = RoleAccessControl {
-                    secret: auth_info.secret,
-                };
+            Ok(mut auth_info) => {
+                let secret = auth_info.secret.take();
+                let account_id = auth_info.account_id;
+                let project_id = auth_info.project_id;
+                let control = endpoint_access_control_from(auth_info);
+                let role_control = RoleAccessControl { secret };
                 let res = extract(&control, &role_control);
 
                 self.caches.project_info.insert_endpoint_access(
-                    auth_info.account_id,
-                    auth_info.project_id,
+                    account_id,
+                    project_id,
                     cache_key.into(),
                     role.into(),
                     control,
                     role_control,
                 );
 
-                if let Some(project_id) = auth_info.project_id {
+                if let Some(project_id) = project_id {
                     ctx.set_project_id(project_id);
                 }
 
@@ -203,38 +259,7 @@ impl NeonControlPlaneClient {
                 }
             };
 
-            let secret = if body.role_secret.is_empty() {
-                None
-            } else {
-                let secret = scram::ServerSecret::parse(&body.role_secret)
-                    .map(AuthSecret::Scram)
-                    .ok_or(GetAuthInfoError::BadSecret)?;
-                Some(secret)
-            };
-            let allowed_ips = body.allowed_ips.unwrap_or_default();
-            Metrics::get()
-                .proxy
-                .allowed_ips_number
-                .observe(allowed_ips.len() as f64);
-            let allowed_vpc_endpoint_ids = body.allowed_vpc_endpoint_ids.unwrap_or_default();
-            Metrics::get()
-                .proxy
-                .allowed_vpc_endpoint_ids
-                .observe(allowed_vpc_endpoint_ids.len() as f64);
-            let block_public_connections = body.block_public_connections.unwrap_or_default();
-            let block_vpc_connections = body.block_vpc_connections.unwrap_or_default();
-            Ok(AuthInfo {
-                secret,
-                allowed_ips,
-                allowed_vpc_endpoint_ids,
-                project_id: body.project_id,
-                account_id: body.account_id,
-                access_blocker_flags: AccessBlockerFlags {
-                    public_access_blocked: block_public_connections,
-                    vpc_access_blocked: block_vpc_connections,
-                },
-                rate_limits: body.rate_limits,
-            })
+            auth_info_from_wire(body)
         }
         .inspect_err(|e| tracing::debug!(error = ?e))
         .instrument(info_span!("do_get_auth_info"))
@@ -479,25 +504,34 @@ impl super::ControlPlaneApi for NeonControlPlaneClient {
 
         // `ep_controls` is keyed by (endpoint, role): the same endpointish may be
         // used by different tenants, so the cache lookup must be role-scoped too.
-        if let Some(control) = self.caches.project_info.get_endpoint_access(&key, role) {
-            return match control {
+        let control = if let Some(control) =
+            self.caches.project_info.get_endpoint_access(&key, role)
+        {
+            match control {
                 Err(msg) => {
                     info!(
                         key = &*key,
                         "found cached get_endpoint_access_control error"
                     );
 
-                    Err(GetAuthInfoError::ApiError(ControlPlaneError::Message(msg)))
+                    return Err(GetAuthInfoError::ApiError(ControlPlaneError::Message(msg)));
                 }
                 Ok(control) => {
                     debug!(key = &*key, "found cached endpoint access control");
-                    Ok(control)
+                    control
                 }
-            };
-        }
+            }
+        } else {
+            self.get_and_cache_auth_info(ctx, endpoint, role, &key, |control, _| control.clone())
+                .await?
+        };
 
-        self.get_and_cache_auth_info(ctx, endpoint, role, &key, |control, _| control.clone())
-            .await
+        // 命中缓存时也要把租户带回请求上下文：认证失败预算的第二判定与失败记账都按租户维度
+        // 组织水位键，不能因为走了缓存就退化成 `-` 维度。
+        if let Some(project_id) = control.project_id {
+            ctx.set_project_id(project_id);
+        }
+        Ok(control)
     }
 
     #[tracing::instrument(skip_all)]
@@ -721,6 +755,50 @@ mod tests {
             http_status_code: status,
             status: None,
         }))
+    }
+
+    /// 控制面 `auth_guard` 段从 wire 到运行期策略的整跳：反序列化 → `AuthInfo` → `AdmissionPolicies`。
+    ///
+    /// 丢掉任一环（响应里的段不再带进 `AuthInfo`，或 `from_wire` 不落策略），端点上收紧的失败
+    /// 预算就会静默回退进程配置，本用例即失败。
+    #[test]
+    fn auth_guard_segment_reaches_runtime_policies() {
+        let body: GetEndpointAccessControl = serde_json::from_str(
+            r#"{
+                "role_secret": "",
+                "project_id": "db-42",
+                "allowed_ips": ["10.0.0.0/8"],
+                "auth_guard": {
+                    "per_ip_failures_per_min": 3,
+                    "per_db_user_failures_per_min": 7,
+                    "per_db_failures_per_min": 111,
+                    "backoff_base_ms": 50,
+                    "backoff_max_ms": 900,
+                    "backoff_threshold": 5,
+                    "fail_delay_base_ms": 250
+                }
+            }"#,
+        )
+        .expect("wire body must deserialize");
+
+        let info = auth_info_from_wire(body).expect("wire body must map to AuthInfo");
+        assert_eq!(
+            info.project_id.as_deref(),
+            Some("db-42"),
+            "project_id must be carried with the access control result (the failure budget keys are tenant-scoped)"
+        );
+
+        let policies = crate::control_plane::AdmissionPolicies::from_wire(info.auth_guard);
+        let policy = policies
+            .auth_guard
+            .expect("the auth_guard segment must reach the runtime policy");
+        assert_eq!(policy.per_ip_failures_per_min, 3);
+        assert_eq!(policy.per_db_user_failures_per_min, 7);
+        assert_eq!(policy.per_db_failures_per_min, 111);
+        assert_eq!(policy.backoff_base_ms, 50);
+        assert_eq!(policy.backoff_max_ms, 900);
+        assert_eq!(policy.backoff_threshold, 5);
+        assert_eq!(policy.fail_delay_base_ms, 250);
     }
 
     /// BUG2026111910939: an unparsable 5xx/429 body must be classified as retryable, otherwise the

@@ -1,5 +1,6 @@
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 use std::{io, task};
 
 use rustls::ServerConfig;
@@ -10,8 +11,11 @@ use tokio_rustls::server::TlsStream;
 use crate::error::{ErrorKind, ReportableError, UserFacingError};
 use crate::metrics::Metrics;
 use crate::pqproto::{
-    BeMessage, FE_PASSWORD_MESSAGE, FeStartupPacket, SQLSTATE_INTERNAL_ERROR, WriteBuf,
-    read_message, read_startup,
+    BeMessage, DEFAULT_MAX_STARTUP_BYTES, FE_PASSWORD_MESSAGE, FeStartupPacket, ReadMessageError,
+    SQLSTATE_INTERNAL_ERROR, WriteBuf, read_message, read_startup_with_limit,
+};
+use crate::proxy::handshake_guard::{
+    HandshakeBudget, HandshakeBudgetError, HandshakeStage, check_auth_len, run_stage_remaining,
 };
 use crate::tls::TlsServerEndPoint;
 
@@ -24,11 +28,45 @@ pub struct PqStream<S> {
     stream: S,
     read: Vec<u8>,
     write: WriteBuf,
+    /// 握手预算的握手预算（握手完成时注入；认证阶段读取用其中的 Auth 段）。
+    handshake_budget: HandshakeBudget,
+    /// 认证阶段起点：本次认证的第一次报文读取时开表，后续读取共用剩余预算，
+    /// 阶段耗时在 [`Self::finish_auth_stage`] 收口时按累计耗时只观测一次。
+    auth_started: Option<tokio::time::Instant>,
 }
 
 impl<S> PqStream<S> {
     pub fn get_ref(&self) -> &S {
         &self.stream
+    }
+
+    /// 注入握手预算：认证报文读取统一走 `auth_timeout` + `max_auth_bytes`。
+    pub fn set_handshake_budget(&mut self, budget: &HandshakeBudget) {
+        self.handshake_budget = *budget;
+    }
+
+    /// 认证阶段的剩余预算：本次认证的第一次读取开表，后续读取返回同一阶段的剩余量。
+    ///
+    /// 与 `run_stage` 的超时同用 tokio 时钟，paused 用例才能复现预算口径。
+    fn auth_remaining(&mut self, auth_timeout: Duration) -> Duration {
+        let started = *self
+            .auth_started
+            .get_or_insert_with(tokio::time::Instant::now);
+        auth_timeout.saturating_sub(started.elapsed())
+    }
+
+    /// 认证结束的收口：本次认证读过报文时按累计耗时观测一次 `stage="auth"`。
+    ///
+    /// 一次认证只落一个样本：SCRAM 要读两次报文，按读取次数观测会把同一次认证的耗时样本
+    /// 翻倍。生产调用点是认证入口（`auth::Backend::authenticate`）的收口处；没有读过报文
+    /// （例如 JWT 认证）就不留样本。
+    pub(crate) fn finish_auth_stage(&mut self) {
+        if let Some(started) = self.auth_started.take() {
+            crate::metrics::observe_handshake(
+                HandshakeStage::Auth,
+                started.elapsed().as_secs_f64(),
+            );
+        }
     }
 
     /// Construct a new libpq protocol wrapper over a stream without the first startup message.
@@ -38,6 +76,8 @@ impl<S> PqStream<S> {
             stream,
             read: Vec::new(),
             write: WriteBuf::new(),
+            handshake_budget: HandshakeBudget::default(),
+            auth_started: None,
         }
     }
 }
@@ -46,52 +86,100 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PqStream<S> {
     /// Construct a new libpq protocol wrapper and read the first startup message.
     ///
     /// This is not cancel safe.
-    pub async fn parse_startup(mut stream: S) -> io::Result<(Self, FeStartupPacket)> {
-        let startup = read_startup(&mut stream).await?;
+    pub async fn parse_startup(stream: S) -> io::Result<(Self, FeStartupPacket)> {
+        Self::parse_startup_with_limit(stream, DEFAULT_MAX_STARTUP_BYTES).await
+    }
+
+    /// 同 [Self::parse_startup]，但把 Startup 报文上限改为握手预算的 max_startup_bytes。
+    ///
+    /// 超限在长度校验处直接断开（不读剩余报文、不分配大缓冲）。
+    pub async fn parse_startup_with_limit(
+        mut stream: S,
+        max_startup_bytes: usize,
+    ) -> io::Result<(Self, FeStartupPacket)> {
+        let startup = read_startup_with_limit(&mut stream, max_startup_bytes).await?;
         Ok((
             Self {
                 stream,
                 read: Vec::new(),
                 write: WriteBuf::new(),
+                handshake_budget: HandshakeBudget::default(),
+                auth_started: None,
             },
             startup,
         ))
     }
 
-    /// Tell the client that encryption is not supported.
+    /// 加密协商被拒：写回 `N` 并 flush。随后的 Startup 报文由
+    /// [`Self::read_startup_within_budget`] 按 Startup 阶段的剩余预算读取。
     ///
     /// This is not cancel safe
-    pub async fn reject_encryption(&mut self) -> io::Result<FeStartupPacket> {
+    pub async fn write_encryption_rejected(&mut self) -> io::Result<()> {
         // N for No.
         self.write.encryption(b'N');
-        self.flush().await?;
-        read_startup(&mut self.stream).await
+        self.flush().await
+    }
+
+    /// 加密协商被拒后的下一个 Startup 报文：与首次读取同属 Startup 阶段，共用该阶段的剩余
+    /// 预算与报文上限（`max_startup_bytes`）。超时与超长都按握手预算拒绝。
+    pub async fn read_startup_within_budget(
+        &mut self,
+        remaining: Duration,
+        max_startup_bytes: usize,
+    ) -> Result<FeStartupPacket, HandshakeBudgetError> {
+        run_stage_remaining(
+            HandshakeStage::Startup,
+            remaining,
+            read_startup_with_limit(&mut self.stream, max_startup_bytes),
+        )
+        .await
     }
 }
 
 impl<S: AsyncRead + Unpin> PqStream<S> {
-    /// Read a raw postgres packet, which will respect the max length requested.
-    /// This is not cancel safe.
-    async fn read_raw_expect(&mut self, tag: u8, max: u32) -> io::Result<&mut [u8]> {
+    /// 读取指定 tag 的报文，并把读取长度限制交给调用方（认证阶段传 `max_auth_bytes`）。
+    ///
+    /// 超长时返回 [`ReadMessageError::TooLarge`]（带实际长度与上限），供握手预算映射成
+    /// startup/auth 超长拒绝；底层 IO 错误原样返回。这不是 cancel safe 的。
+    pub async fn read_message_with_limit(
+        &mut self,
+        tag: u8,
+        max: u32,
+    ) -> Result<&mut [u8], ReadMessageError> {
         let (actual_tag, msg) = read_message(&mut self.stream, &mut self.read, max).await?;
         if actual_tag != tag {
-            return Err(io::Error::other(format!(
+            return Err(ReadMessageError::Io(io::Error::other(format!(
                 "incorrect message tag, expected {:?}, got {:?}",
                 tag as char, actual_tag as char,
-            )));
+            ))));
         }
         Ok(msg)
     }
 
-    /// Read a postgres password message, which will respect the max length requested.
-    /// This is not cancel safe.
-    pub async fn read_password_message(&mut self) -> io::Result<&mut [u8]> {
-        // passwords are usually pretty short
-        // and SASL SCRAM messages are no longer than 256 bytes in my testing
-        // (a few hashes and random bytes, encoded into base64).
-        const MAX_PASSWORD_LENGTH: u32 = 512;
-        self.read_raw_expect(FE_PASSWORD_MESSAGE, MAX_PASSWORD_LENGTH)
-            .await
+    /// 认证阶段报文读取（握手预算的 Auth 段）：阶段超时或报文超长一律映射为
+    /// [`HandshakeBudgetError`]，对客按 `reason=handshake_budget` 拒绝。
+    ///
+    /// 读取上限取 `max_auth_bytes`（默认 10240），不再使用固定的 512 字节。
+    /// 超时取 Auth 段的**剩余**预算：SCRAM 一次认证要读两次报文（首个 SASL 报文与随后的
+    /// 交换），两次各拿一份完整 `auth_timeout` 会把认证停留的真实上界翻倍。计时从本次认证的
+    /// 第一次读取起算，阶段耗时观测由 [`Self::finish_auth_stage`] 按累计耗时只落一次。
+    pub async fn read_password_message(&mut self) -> Result<&mut [u8], HandshakeBudgetError> {
+        let budget = self.handshake_budget;
+        let max = u32::try_from(budget.max_auth_bytes).unwrap_or(u32::MAX);
+        let remaining = self.auth_remaining(budget.auth_timeout);
+        run_stage_remaining(
+            HandshakeStage::Auth,
+            remaining,
+            self.read_message_with_limit(FE_PASSWORD_MESSAGE, max),
+        )
+        .await
+        .map_err(|err| match err {
+            // 长度类错误统一由 Auth 段预算复算，保证 `limit` 口径与配置一致。
+            HandshakeBudgetError::AuthTooLarge { actual, .. } => {
+                check_auth_len(actual, &budget).unwrap_err()
+            }
+            other => other,
+        })
     }
 }
 

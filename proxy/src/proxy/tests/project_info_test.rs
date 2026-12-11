@@ -21,13 +21,16 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::*;
 use crate::auth::IpPattern;
 use crate::cache::project_info::ProjectInfoCache;
 use crate::config::ProjectInfoCacheOptions;
-use crate::control_plane::messages::{ControlPlaneErrorMessage, EndpointRateLimitConfig};
+use crate::control_plane::client::cplane_proxy_v1::endpoint_access_control_from;
+use crate::control_plane::messages::{
+    AuthGuardPolicy, ControlPlaneErrorMessage, EndpointRateLimitConfig,
+};
 use crate::control_plane::{
-    AccessBlockerFlags, AuthSecret, EndpointAccessControl, RoleAccessControl,
+    AccessBlockerFlags, AdmissionPolicies, AuthInfo, AuthSecret, EndpointAccessControl,
+    RoleAccessControl,
 };
 use crate::intern::{AccountIdInt, EndpointIdInt, ProjectIdInt, RoleNameInt};
 use crate::scram::ServerSecret;
@@ -42,6 +45,19 @@ fn cache_options(size: u64, max_roles: u64) -> ProjectInfoCacheOptions {
     }
 }
 
+/// 夹具用的准入策略段（与契约 fixture 的 `four_keys_with_auth_guard` 同形状）。
+fn test_auth_guard_policy() -> AuthGuardPolicy {
+    AuthGuardPolicy {
+        per_ip_failures_per_min: 10,
+        per_db_user_failures_per_min: 20,
+        per_db_failures_per_min: 500,
+        backoff_base_ms: 100,
+        backoff_max_ms: 2000,
+        backoff_threshold: 3,
+        fail_delay_base_ms: 100,
+    }
+}
+
 fn access_control_with_ips(ips: &[&str]) -> EndpointAccessControl {
     EndpointAccessControl {
         allowed_ips: Arc::new(
@@ -52,6 +68,9 @@ fn access_control_with_ips(ips: &[&str]) -> EndpointAccessControl {
         allowed_vpce: Arc::new(vec![]),
         flags: AccessBlockerFlags::default(),
         rate_limits: EndpointRateLimitConfig::default(),
+        // 缓存下来的访问控制带真实策略段与租户标识（控制面下发时的形状）。
+        policies: Arc::new(AdmissionPolicies::from_wire(Some(test_auth_guard_policy()))),
+        project_id: Some(ProjectIdInt::from(&ProjectId::from("project-a"))),
     }
 }
 
@@ -203,7 +222,7 @@ fn endpoint_access_entries_scale_with_max_roles() {
     for role in &roles {
         assert!(
             endpoint_access_cached(&cache, &endpoint, role),
-            "同一 endpoint 上的多个租户必须同时驻留在缓存里: {role}"
+            "multiple tenants on the same endpoint must stay in the cache together: {role}"
         );
     }
 }
@@ -225,19 +244,69 @@ fn invalidation_also_drops_cached_endpoint_errors() {
     // 非 RoleProtected 的错误会同时缓存到 endpoint 级
     assert!(
         cache.get_endpoint_access(&endpoint, &user).is_some(),
-        "endpoint 级错误必须被缓存"
+        "an endpoint-level error must be cached"
     );
     assert!(
         cache.get_role_secret(&endpoint, &user).is_some(),
-        "role 级错误必须被缓存"
+        "a role-level error must be cached"
     );
 
     cache.invalidate_endpoint_access(EndpointIdInt::from(&endpoint));
 
     assert!(
         cache.get_endpoint_access(&endpoint, &user).is_none(),
-        "失效必须同时清掉缓存的错误结果"
+        "invalidation must also drop the cached error results"
     );
     // endpoint 级失效只动 ep_controls，role secret 由 (project, role) 通知清理
     assert!(cache.get_role_secret(&endpoint, &user).is_some());
+}
+
+/// 契约 C-1：控制面响应里的 `auth_guard` 段与 `project_id` 必须真正落到运行期的
+/// `EndpointAccessControl` 上（缓存命中路径据此带真实预算与租户水位键）。
+///
+/// 只覆盖反序列化不够：把映射改成 `from_wire(None)` / `project_id: None`（控制面收紧的预算
+/// 静默回退到更宽松的进程配置、水位键退化成 `-` 占位）时，本条必须失败。
+#[test]
+fn wire_auth_guard_and_project_id_reach_runtime_access_control() {
+    let policy = test_auth_guard_policy();
+    let project: ProjectId = "project-a".into();
+    let auth_info = AuthInfo {
+        auth_guard: Some(policy),
+        project_id: Some(ProjectIdInt::from(&project)),
+        ..AuthInfo::default()
+    };
+
+    let control = endpoint_access_control_from(auth_info);
+    assert_eq!(
+        control.policies.auth_guard,
+        Some(policy),
+        "the auth_guard segment from the control plane must reach the runtime policy"
+    );
+    assert_eq!(
+        control.project_id,
+        Some(ProjectIdInt::from(&project)),
+        "project_id must reach the runtime together with the access control"
+    );
+
+    // 缓存命中路径同样带真实策略与租户标识。
+    let cache = ProjectInfoCache::new(cache_options(10, 10));
+    let endpoint: EndpointId = "db-a1".into();
+    let user: RoleName = "tenant1_user".into();
+    cache.insert_endpoint_access(
+        None,
+        control.project_id,
+        EndpointIdInt::from(&endpoint),
+        RoleNameInt::from(&user),
+        control,
+        role_control(1),
+    );
+    let cached = cache
+        .get_endpoint_access(&endpoint, &user)
+        .expect("cached access control must be readable");
+    let cached = match cached {
+        Ok(control) => control,
+        Err(_) => panic!("the cached entry must not be an error"),
+    };
+    assert_eq!(cached.policies.auth_guard, Some(policy));
+    assert_eq!(cached.project_id, Some(ProjectIdInt::from(&project)));
 }

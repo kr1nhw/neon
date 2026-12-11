@@ -114,7 +114,9 @@ pub(crate) async fn connect_to_compute_inner<M: ConnectMechanism, B: WakeCompute
     pre_fetched_node_info: Option<CachedNodeInfo>,
 ) -> Result<M::Connection, compute::ConnectionError> {
     let mut num_retries = 0;
-    // 方案L：如果已有预取的 node_info（与 SCRAM 认证并行获取），跳过 wake_compute 调用
+    // 方案L：如果已有预取的 node_info（与 SCRAM 认证并行获取），跳过 wake_compute 调用。
+    // 那次预取调用自身的结果在发起处（认证前并行段）记账，这里不重复记：同一次 wake 调用
+    // 只落一个结果，后续建连失败触发重新 wake 时由 `wake_compute` 记它自己的结果。
     let node_info = if let Some(info) = pre_fetched_node_info {
         info
     } else {

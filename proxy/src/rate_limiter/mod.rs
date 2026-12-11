@@ -1,6 +1,8 @@
 mod leaky_bucket;
 mod limit_algorithm;
 mod limiter;
+pub(crate) mod unauth_limiter;
+pub(crate) mod unauth_renewal;
 
 pub use leaky_bucket::{EndpointRateLimiter, LeakyBucketConfig, LeakyBucketRateLimiter};
 #[cfg(test)]
