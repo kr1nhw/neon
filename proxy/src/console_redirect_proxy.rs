@@ -6,18 +6,20 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, error, info};
 
+use crate::admission::AdmissionEntry;
 use crate::auth::backend::ConsoleRedirectBackend;
 use crate::cancellation::{CancelClosure, CancellationHandler};
 use crate::config::{ProxyConfig, ProxyProtocolV2};
 use crate::context::RequestContext;
 use crate::error::ReportableError;
 use crate::metrics::{Metrics, NumClientConnectionsGuard};
-use crate::pglb::ClientRequestError;
-use crate::pglb::handshake::{HandshakeData, handshake};
 use crate::pglb::passthrough::ProxyPassthrough;
+use crate::pglb::{AdmittedConnection, ClientRequestError, LinkStateGuard, admit_and_handshake};
 use crate::protocol2::{ConnectHeader, ConnectionInfo, read_proxy_protocol};
+use crate::proxy::credential_failure::report_console_auth_failure;
 use crate::proxy::{
-    ErrorSource, connect_compute, forward_compute_params_to_client, send_client_greeting,
+    ErrorSource, auth_budget_gate, connect_compute, forward_compute_params_to_client,
+    send_client_greeting,
 };
 use crate::util::run_until_cancelled;
 
@@ -173,13 +175,27 @@ pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
 
     let record_handshake_error = !ctx.has_private_peer_addr();
     let pause = ctx.latency_timer_pause(crate::metrics::Waiting::Client);
-    let do_handshake = handshake(ctx, stream, tls, record_handshake_error);
 
-    let (mut stream, params) = match tokio::time::timeout(config.handshake_timeout, do_handshake)
-        .await??
+    // 未认证并发上限 → 握手的生产编排：与 `pglb::handle_connection` 共用同一份实现，
+    // console-redirect 是默认认证后端，公网端口同样必须受限；拒绝时不写任何 PG 报文。
+    // guard 由本函数持有，认证一结束（成功或失败）立即归还。
+    let (mut stream, params, unauth_guard) = match admit_and_handshake(
+        &config.admission,
+        AdmissionEntry::Console,
+        ctx,
+        stream,
+        tls,
+        record_handshake_error,
+        config.handshake_timeout,
+    )
+    .await?
     {
-        HandshakeData::Startup(stream, params) => (stream, params),
-        HandshakeData::Cancel(cancel_key_data) => {
+        AdmittedConnection::Startup {
+            stream,
+            params,
+            unauth_guard,
+        } => (stream, params, unauth_guard),
+        AdmittedConnection::Cancel(cancel_key_data) => {
             // spawn a task to cancel the session, but don't wait for it
             cancellations.spawn({
                 let cancellation_handler_clone  = Arc::clone(&cancellation_handler);
@@ -205,15 +221,67 @@ pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
     };
     drop(pause);
 
-    ctx.set_db_options(params.clone());
+    // 进入认证阶段（auth_done）；认证结束或任一提前返回都由 Drop 归还。
+    let auth_state = LinkStateGuard::enter(crate::metrics::LinkState::AuthDone);
 
-    let (node_info, mut auth_info, user_info) = match backend
+    // 认证失败预算：认证之前只读进程内水位表，命中即按统一文案 + 退避拒绝。
+    // 本入口没有口令校验，IP 维读 console 独立水位与独立阈值（`AdmissionEntry::Console`），
+    // 不读口令失败计数；角色/库维度与 TCP 入口同口径。端点确定后再按控制面下发的策略补判一次。
+    let user = params.get("user").unwrap_or("-").to_owned();
+    auth_budget_gate(
+        &config.admission,
+        AdmissionEntry::Console,
+        ctx,
+        &mut stream,
+        &user,
+        None,
+    )
+    .await?;
+
+    let auth_result = backend
         .authenticate(ctx, &config.authentication_config, &mut stream)
+        .await;
+    // 未认证并发上限的槽位只在「未认证」期间占用：认证一结束（成功或失败）就归还，否则已认证的
+    // 会话会把同 IP 的未认证并发额度一直占满。
+    drop(unauth_guard);
+
+    let (node_info, mut auth_info, user_info) = match auth_result {
+        Ok(auth_result) => auth_result,
+        Err(e) => {
+            // 认证失败收尾与 TCP 入口同一份实现：确认超时与回执通道断开按认证失败记账并注入
+            // 延迟（记本入口独立的 console 维），授权拒绝只补基线延迟，断连与内部错误不记账
+            // （见 `console_auth_failed`）。
+            return Err(report_console_auth_failure(&config.admission, ctx, &mut stream, e).await);
+        }
+    };
+
+    // 认证失败预算的第二次判定：端点/库确定后按控制面下发的 `auth_guard` 段再判一次（与 TCP 路径
+    // 的第二次判定同源）。控制面未下发该段时口径与第一次判定相同（进程预算），不再重复判定。
+    //
+    // 身份取控制台回执确认的角色（`user_info.user`），不取启动报文里的 `user`：后者是未认证
+    // 客户端可任意填写的字符串，本入口也不校验它与确认角色相等，拿它做 role 维预算键会让
+    // 攻击者换写法绕开同角色水位，事件的 `role` 也会记成客户端自报值（自报值只进
+    // `startup_role` 审计字段）。
+    //
+    // 此刻控制台确认帧（含 `AuthenticationOk`）已经发给客户端：命中只记账、不 sleep、不发错误帧、
+    // 不打断连接（`defer_console_auth_budget`），连接按认证成功收尾，拒绝效果留给下一条连接。
+    if let Some(policy) = backend
+        .auth_guard_policy(ctx, &user_info.endpoint, &user_info.user)
         .await
     {
-        Ok(auth_result) => auth_result,
-        Err(e) => Err(stream.throw_error(e, Some(ctx)).await)?,
-    };
+        crate::admission::console_budget::defer_console_auth_budget(
+            &config.admission,
+            ctx,
+            Some(&policy),
+            &user_info.user,
+            &user,
+        );
+    }
+    // 认证结束，退出 auth_done 状态（随后进入后端建连与转发）。
+    drop(auth_state);
+    // 三层准入限制（未认证并发上限、握手预算、认证失败预算的两次判定）全部通过，一次准入的最终结果记
+    // `granted`；被任一闸门拒绝的连接只记 `rejected`，互斥标签只落一个。
+    config.admission.record_admission_granted();
     auth_info.set_startup_params(&params, true);
 
     let mut node = connect_compute::connect_to_compute(

@@ -3,6 +3,8 @@ mod tests;
 
 pub(crate) mod connect_auth;
 pub(crate) mod connect_compute;
+pub(crate) mod credential_failure;
+pub(crate) mod handshake_guard;
 pub(crate) mod retry;
 pub(crate) mod wake_compute;
 
@@ -24,19 +26,157 @@ use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tracing::Instrument;
 
+use crate::admission::AdmissionEntry;
+use crate::admission::runtime::AdmissionRuntime;
 use crate::cancellation::{CancelClosure, CancellationHandler};
 use crate::compute::{ComputeConnection, PostgresError, RustlsStream};
 use crate::config::ProxyConfig;
 use crate::context::RequestContext;
 use crate::control_plane::client::ControlPlaneClient;
-use crate::proxy::wake_compute::WakeComputeBackend;
+use crate::control_plane::messages::AuthGuardPolicy;
 pub use crate::pglb::copy_bidirectional::{ErrorSource, copy_bidirectional_client_compute};
-use crate::pglb::{ClientMode, ClientRequestError};
+use crate::pglb::{ClientMode, ClientRequestError, LinkStateGuard, record_handshake_rejection};
 use crate::pqproto::{BeMessage, CancelKeyData, StartupMessageParams};
+use crate::proxy::credential_failure::{
+    record_authorization_refusal_delay, record_credential_failure_and_delay,
+};
+use crate::proxy::wake_compute::WakeComputeBackend;
 use crate::rate_limiter::EndpointRateLimiter;
+use crate::rate_limiter::unauth_limiter::UnauthGuard;
 use crate::stream::{PqStream, Stream};
 use crate::types::EndpointCacheKey;
 use crate::{auth, compute};
+
+/// 认证失败预算的一次判定：命中即按统一文案 + 退避拒绝。
+///
+/// 判定与准入结果计数/拒绝计数/认证退避次数/认证节流次数记账由 [`AdmissionRuntime`] 收口，本函数只补结构化事件、退避
+/// 等待与对客错误帧。生产链路（`handle_client`）与建连链路用例走同一份实现。
+///
+/// `entry` 决定 IP 维读哪一份失败计数：TCP 入口只读口令失败计数（`lb:authfail:ip:<ip>`），
+/// console-redirect 入口只读 console 确认失败计数（`lb:authfail:console:ip:<ip>`，独立阈值）。
+/// 两个维度互不读取：否则控制台变慢产生的确认超时会把同 NAT 出口上口令正确的 TCP 连接
+/// 拒在认证之前。`entry` 同时进结构化事件的 `entry` 字段（`tcp`/`console`）。
+///
+/// 只用于「认证之前」的判定。console-redirect 入口在控制台回执（`AuthenticationOk` 已发出）
+/// 之后的第二次判定不走本函数，改由 [`crate::admission::console_budget::defer_console_auth_budget`]
+/// 只记账、不终止连接。
+///
+/// `policy` 为端点/库确定后控制面下发的 `auth_guard` 段：认证前拿不到（传 `None`，按进程
+/// 预算判定），console-redirect 入口在控制台返回端点后补一次带策略的判定。生效参数随请求
+/// 上下文带出，供失败响应的退避共用。
+///
+/// `scope` 取控制面的库实例标识（`project_id`），认证前拿不到时用 `-` 占位；`role` 取本次
+/// 准入解析出的角色——console-redirect 入口在控制台回执后必须传确认角色
+/// （`user_info.user`），不能传客户端自报的启动用户名。**不使用 StartupMessage 里的库名**
+/// 做预算键：同一库有多种等价写法，按客户端字符串分桶会让同一库的预算被拆成多份
+/// （见 `RequestContext::budget_scope`）。
+pub(crate) async fn auth_budget_gate<S: AsyncRead + AsyncWrite + Unpin>(
+    admission: &AdmissionRuntime,
+    entry: AdmissionEntry,
+    ctx: &RequestContext,
+    client: &mut PqStream<Stream<S>>,
+    role: &str,
+    policy: Option<&AuthGuardPolicy>,
+) -> Result<(), ClientRequestError> {
+    let src_ip = ctx.peer_addr().to_string();
+    let scope = ctx.budget_scope();
+    let verdict = match entry {
+        AdmissionEntry::Tcp => {
+            admission.check_auth_budget_with_policy(ctx, policy, &src_ip, &scope, role)
+        }
+        AdmissionEntry::Console => {
+            admission.check_console_auth_budget_with_policy(ctx, policy, &src_ip, &scope, role)
+        }
+    };
+    let Err(hit) = verdict else {
+        return Ok(());
+    };
+    crate::logging::log_admission_event(
+        crate::admission::Gate::AuthFailBudget,
+        crate::admission::AdmissionEvent::from_context_with(
+            ctx,
+            crate::admission::RejectReason::AuthFailed,
+            hit.active(),
+            hit.limit(),
+            &scope,
+            role,
+            entry,
+        ),
+    );
+    tokio::time::sleep(hit.backoff()).await;
+    Err(client
+        .throw_error(auth::AuthError::password_failed(role), Some(ctx))
+        .await)?
+}
+
+/// 是否属于真实凭证校验失败——只有它才回写认证失败水位。
+///
+/// 预算命中的拒绝走 [`auth::AuthError::AuthBudgetRejected`]：客户端持续重试不得把 ip /
+/// `{<db_id>}:role:<role>` / `{<db_id>}` 三个水位顶到上限（口径上「拒绝」不等于「又错了一次」）。
+/// 控制面故障（`GetAuthInfo`）、`TooManyConnections`、`VpcEndpointIdNotAllowed`、`Io` 等
+/// 是控制面/内部故障，一次抖动即可把 global 预算（默认 100/分钟）打满，恢复后端点仍被拒绝。
+pub(crate) fn counts_as_credential_failure(error: &auth::AuthError) -> bool {
+    matches!(error, auth::AuthError::PasswordFailed(_))
+}
+
+/// 是否属于「授权拒绝」：控制面明确拒绝该角色（HTTP 401/403，单角色白名单）。
+///
+/// 这条路径按独立文案立即返回，既不记账也不注入延迟，会和「口令错」形成稳定的时延差；
+/// 处理上只补基线延迟，不改文案。
+pub(crate) fn is_authorization_refusal(error: &auth::AuthError) -> bool {
+    matches!(
+        error,
+        auth::AuthError::GetAuthInfo(
+            crate::control_plane::errors::GetAuthInfoError::RoleNotAllowed(_)
+        )
+    )
+}
+
+/// 认证前的第一段生产链路：解析启动报文确定角色，再做认证失败预算的第一次判定。
+///
+/// 生产调用点是 [`handle_client`]（TCP 入口，在认证之前），建连链路用例
+/// （`proxy::tests::admission_gates_test`）驱动同一份实现：删掉本函数里的
+/// [`auth_budget_gate`] 调用，认证失败预算的用例会因为没有拒绝而变红。
+///
+/// 解析失败按认证错误写对客错误帧。认证失败预算此刻拿不到端点访问控制与策略段，按进程预算判定；
+/// 库实例标识也未知，水位键用 `-` 占位（库确定后的第二次判定会带真实库实例与策略段再判一次）。
+/// 返回的用户信息供认证与 early-wake 预取共用。
+pub(crate) async fn pre_auth_budget_gate<'a, S: AsyncRead + AsyncWrite + Unpin>(
+    admission: &AdmissionRuntime,
+    auth_backend: &'a auth::Backend<'a, ()>,
+    ctx: &RequestContext,
+    client: &mut PqStream<Stream<S>>,
+    mode: &ClientMode,
+    params: &StartupMessageParams,
+    common_names: Option<&HashSet<String>>,
+) -> Result<auth::Backend<'a, auth::ComputeUserInfoMaybeEndpoint>, ClientRequestError> {
+    let user_info = auth_backend
+        .as_ref()
+        .map(|()| {
+            auth::ComputeUserInfoMaybeEndpoint::parse(
+                ctx,
+                params,
+                mode.hostname(client.get_ref()),
+                common_names,
+            )
+        })
+        .transpose();
+
+    let user_info = match user_info {
+        Ok(user_info) => user_info,
+        Err(e) => Err(client.throw_error(e, Some(ctx)).await)?,
+    };
+
+    let user = user_info.get_user().to_owned();
+
+    // 认证失败预算：认证之前只读进程内水位表，命中即按统一文案 + 退避拒绝。
+    // 此时端点访问控制尚未拉取、策略段不可用，按进程预算判定；库实例标识也未知，水位键用
+    // `-` 占位（库确定后的第二次判定会带真实库实例与策略段再判一次）。TCP 入口的 IP 维只读
+    // 口令失败计数，console 入口的确认失败单独成维、互不读取。
+    auth_budget_gate(admission, AdmissionEntry::Tcp, ctx, client, &user, None).await?;
+
+    Ok(user_info)
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
@@ -49,18 +189,24 @@ pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
     endpoint_rate_limiter: Arc<EndpointRateLimiter>,
     common_names: Option<&HashSet<String>>,
     params: &StartupMessageParams,
+    unauth_guard: UnauthGuard,
 ) -> Result<(ComputeConnection, oneshot::Sender<Infallible>), ClientRequestError> {
-    let hostname = mode.hostname(client.get_ref());
-    // Extract credentials which we're going to use for auth.
-    let result = auth_backend
-        .as_ref()
-        .map(|()| auth::ComputeUserInfoMaybeEndpoint::parse(ctx, params, hostname, common_names))
-        .transpose();
+    // 握手完成、进入认证阶段（auth_done）；认证结束或任一提前返回（认证失败预算拒绝、
+    // 认证失败、建连出错）都由 Drop 归还，不再在成功分支手工 -1。
+    let auth_state = LinkStateGuard::enter(crate::metrics::LinkState::AuthDone);
 
-    let user_info = match result {
-        Ok(user_info) => user_info,
-        Err(e) => Err(client.throw_error(e, Some(ctx)).await)?,
-    };
+    // 认证前第一段：解析启动报文确定角色 → 认证失败预算的第一次判定。与建连链路用例驱动的是
+    // 同一份生产实现（`pre_auth_budget_gate`），本函数不再单独调用认证失败预算。
+    let user_info = pre_auth_budget_gate(
+        &config.admission,
+        auth_backend,
+        ctx,
+        client,
+        mode,
+        params,
+        common_names,
+    )
+    .await?;
 
     let user = user_info.get_user().to_owned();
 
@@ -83,9 +229,19 @@ pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
         match early_wake_info {
             Some((api, ci)) => {
                 let backend = auth::Backend::ControlPlane(api, ci);
-                <auth::Backend<'_, auth::backend::ComputeUserInfo> as WakeComputeBackend>::wake_compute(&backend, ctx)
-                    .await
-                    .ok()
+                let result = <auth::Backend<'_, auth::backend::ComputeUserInfo> as WakeComputeBackend>::wake_compute(&backend, ctx).await;
+                // 预取就是一次真实的 wake_compute 调用，结果在这里收口：成功与失败各记一次，
+                // 同一调用不会在消费处（`connect_to_compute_inner`）再记一次。认证被拒、建连
+                // 前就断开的连接同样计入，wake_compute 结果的分子分母才覆盖全部真实调用。
+                match &result {
+                    Ok(_) => crate::metrics::record_wake_compute(
+                        crate::metrics::WakeComputeResult::Success,
+                    ),
+                    Err(_) => {
+                        crate::metrics::record_wake_compute(crate::metrics::WakeComputeResult::Fail)
+                    }
+                }
+                result.ok()
             }
             None => None,
         }
@@ -99,9 +255,15 @@ pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
             mode.allow_cleartext(),
             &config.authentication_config,
             endpoint_rate_limiter,
+            // 认证失败预算在端点/库确定后还要用控制面下发的策略再判一次预算。
+            &config.admission,
         ),
         early_wake_fut,
     );
+
+    // 未认证并发上限的槽位只在「未认证」期间占用：认证一结束（成功或失败）就归还，否则已认证的
+    // 会话会把同 IP 的未认证并发额度一直占满，未认证并发上限退化成「同 IP 并发连接总数」。
+    drop(unauth_guard);
 
     let user_info = match auth_result {
         Ok(auth_result) => auth_result,
@@ -109,6 +271,32 @@ pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
             let db = params.get("database");
             let app = params.get("application_name");
             let params_span = tracing::info_span!("", ?user, ?db, ?app);
+            // 握手预算的 Auth 段预算命中（超时/超长/阶段失败）：记账口径与 pglb 的握手段共用
+            // `record_handshake_rejection`（只有「预算真的耗尽」才计拒绝计数），不当作认证失败记账。
+            if let Some(budget_err) = e.handshake_budget() {
+                // 阶段超时与阶段失败对客都归 handshake_budget，但日志保留真实原因与阶段。
+                let scope = ctx.budget_scope();
+                record_handshake_rejection(
+                    &config.admission,
+                    AdmissionEntry::Tcp,
+                    ctx,
+                    budget_err,
+                    Some(&scope),
+                    Some(&user),
+                );
+                return Err(client
+                    .throw_error(e, Some(ctx))
+                    .instrument(params_span)
+                    .await)?;
+            }
+            // 认证失败：只有真实凭证校验失败才回写失败水位与注入响应延迟；预算命中后的
+            // 重试、控制面/内部故障都不代表「凭证错了」。
+            if counts_as_credential_failure(&e) {
+                record_credential_failure_and_delay(&config.admission, ctx, &user).await;
+            } else if is_authorization_refusal(&e) {
+                // 授权拒绝也补基线延迟，避免用响应时延区分「被授权但口令错」与「未被授权」。
+                record_authorization_refusal_delay(&config.admission, ctx).await;
+            }
 
             return Err(client
                 .throw_error(e, Some(ctx))
@@ -116,6 +304,10 @@ pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 .await)?;
         }
     };
+
+    // 三层准入限制（未认证并发上限在 pglb、握手预算的 Auth 段与认证失败预算都在认证内）全部通过，
+    // 一次准入的最终结果记 `granted`；被任一闸门拒绝的连接只记 `rejected`，互斥标签只落一个。
+    config.admission.record_admission_granted();
 
     let (cplane, creds) = match user_info {
         auth::Backend::ControlPlane(cplane, creds) => (cplane, creds),
@@ -125,7 +317,11 @@ pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
     let mut auth_info = compute::AuthInfo::with_auth_keys(creds.keys);
     auth_info.set_startup_params(params, params_compat);
 
+    // 认证通过后直接进入转发：建连链路不申请实例级连接租约。
     let backend = auth::Backend::ControlPlane(cplane, creds.info);
+
+    // 认证成功，退出 auth_done 状态（连接随后进入后端建连与转发）。
+    drop(auth_state);
 
     // TODO: callback to pglb
     let res = connect_auth::connect_to_compute_and_auth(
@@ -430,9 +626,7 @@ pub(crate) fn neon_option(bytes: &str) -> Option<(&str, &str)> {
 /// 由调用方决定是拒绝还是当作普通参数透传——当前选择在鉴权阶段显式拒绝，
 /// 避免非法值被静默忽略后按"非只读"路由到主库。
 pub(crate) fn read_only_option(bytes: &str) -> Option<(&'static str, &str)> {
-    let value = bytes
-        .strip_prefix("read_only=")
-        .map(str::trim)?;
+    let value = bytes.strip_prefix("read_only=").map(str::trim)?;
     Some((NeonOptions::READ_ONLY, value))
 }
 

@@ -307,7 +307,7 @@ mod tests {
 
     use super::*;
     use crate::control_plane::messages::{Details, EndpointRateLimitConfig, ErrorInfo, Status};
-    use crate::control_plane::{AccessBlockerFlags, AuthSecret};
+    use crate::control_plane::{AccessBlockerFlags, AdmissionPolicies, AuthSecret};
     use crate::scram::ServerSecret;
 
     #[tokio::test]
@@ -341,6 +341,8 @@ mod tests {
                 allowed_vpce: Arc::new(vec![]),
                 flags: AccessBlockerFlags::default(),
                 rate_limits: EndpointRateLimitConfig::default(),
+                policies: Arc::new(AdmissionPolicies::from_wire(None)),
+                project_id: None,
             },
             RoleAccessControl {
                 secret: secret1.clone(),
@@ -357,6 +359,8 @@ mod tests {
                 allowed_vpce: Arc::new(vec![]),
                 flags: AccessBlockerFlags::default(),
                 rate_limits: EndpointRateLimitConfig::default(),
+                policies: Arc::new(AdmissionPolicies::from_wire(None)),
+                project_id: None,
             },
             RoleAccessControl {
                 secret: secret2.clone(),
@@ -384,6 +388,8 @@ mod tests {
                 allowed_vpce: Arc::new(vec![]),
                 flags: AccessBlockerFlags::default(),
                 rate_limits: EndpointRateLimitConfig::default(),
+                policies: Arc::new(AdmissionPolicies::from_wire(None)),
+                project_id: None,
             },
             RoleAccessControl {
                 secret: secret3.clone(),
@@ -465,7 +471,11 @@ mod tests {
             generic_msg.error
         );
         assert_eq!(
-            cache.get_endpoint_access(&endpoint_id, &user1).unwrap().unwrap_err().error,
+            cache
+                .get_endpoint_access(&endpoint_id, &user1)
+                .unwrap()
+                .unwrap_err()
+                .error,
             generic_msg.error
         );
 
@@ -485,6 +495,8 @@ mod tests {
                 allowed_vpce: Arc::new(vec![]),
                 flags: AccessBlockerFlags::default(),
                 rate_limits: EndpointRateLimitConfig::default(),
+                policies: Arc::new(AdmissionPolicies::from_wire(None)),
+                project_id: None,
             },
             RoleAccessControl {
                 secret: secret.clone(),
@@ -493,8 +505,18 @@ mod tests {
         assert!(get_role_secret(&endpoint_id, &user1).is_err());
         assert!(get_role_secret(&endpoint_id, &user2).is_ok());
         // ...but does clear the access control error for that role only
-        assert!(cache.get_endpoint_access(&endpoint_id, &user2).unwrap().is_ok());
-        assert!(cache.get_endpoint_access(&endpoint_id, &user1).unwrap().is_err());
+        assert!(
+            cache
+                .get_endpoint_access(&endpoint_id, &user2)
+                .unwrap()
+                .is_ok()
+        );
+        assert!(
+            cache
+                .get_endpoint_access(&endpoint_id, &user1)
+                .unwrap()
+                .is_err()
+        );
 
         // storing an error does not overwrite successful access control response
         cache.insert_endpoint_access_err(
@@ -503,7 +525,12 @@ mod tests {
             generic_msg.clone(),
         );
         assert!(get_role_secret(&endpoint_id, &user2).is_err());
-        assert!(cache.get_endpoint_access(&endpoint_id, &user2).unwrap().is_ok());
+        assert!(
+            cache
+                .get_endpoint_access(&endpoint_id, &user2)
+                .unwrap()
+                .is_ok()
+        );
     }
 
     fn cache_options() -> ProjectInfoCacheOptions {
@@ -521,6 +548,8 @@ mod tests {
             allowed_vpce: Arc::new(vec![]),
             flags: AccessBlockerFlags::default(),
             rate_limits: EndpointRateLimitConfig::default(),
+            policies: Arc::new(AdmissionPolicies::from_wire(None)),
+            project_id: None,
         }
     }
 

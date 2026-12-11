@@ -13,7 +13,7 @@ use x509_cert::der::{Reader, SliceReader};
 use super::{PG_ALPN_PROTOCOL, TlsServerEndPoint};
 
 /// Number of TLS sessions remembered per replica for stateful resumption
-/// (TLS 1.2 session IDs). FE2026110200188 asks for 10000 entries.
+/// (TLS 1.2 session IDs). The requirement asks for 10000 entries.
 pub const TLS_SESSION_CACHE_ENTRIES: usize = 10_000;
 
 /// Build the TLS session ticket producer (stateless resumption, the only
@@ -77,7 +77,7 @@ pub fn configure_tls(
 
     config.alpn_protocols = vec![PG_ALPN_PROTOCOL.to_vec()];
 
-    // TLS session resumption (US3 item 6 in FE2026110200188): keeps the handshake
+    // TLS session resumption: keeps the handshake
     // cost off reconnects (Serverless wake-ups, pooler restarts, JDBC pools). The
     // rustls defaults are "256 session IDs, no tickets", which makes TLS 1.3
     // clients re-handshake every time, so both mechanisms are configured here.

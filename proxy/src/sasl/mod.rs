@@ -40,6 +40,10 @@ pub(crate) enum Error {
     #[error("could not decode salt: {0}")]
     Base64(#[from] base64::DecodeError),
 
+    /// 认证报文读取命中握手预算的 Auth 段预算（超时/超长/阶段失败）。
+    #[error(transparent)]
+    HandshakeBudget(#[from] crate::proxy::handshake_guard::HandshakeBudgetError),
+
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -49,6 +53,7 @@ impl UserFacingError for Error {
         match self {
             Self::ChannelBindingFailed(m) => (*m).to_string(),
             Self::ChannelBindingBadMethod(m) => format!("unsupported channel binding method {m}"),
+            Self::HandshakeBudget(_) => "handshake timed out".to_string(),
             _ => "authentication protocol violation".to_string(),
         }
     }
@@ -63,6 +68,9 @@ impl ReportableError for Error {
             Error::BadClientMessage(_) => crate::error::ErrorKind::User,
             Error::MissingBinding => crate::error::ErrorKind::Service,
             Error::Base64(_) => crate::error::ErrorKind::ControlPlane,
+            // 与握手段、认证收口共用同一份 `HandshakeBudgetError` → `ErrorKind` 映射：
+            // 预算耗尽（含 Auth 段报文超长）是 ratelimit，`StageFailed` 才是 clientdisconnect。
+            Error::HandshakeBudget(err) => crate::error::ErrorKind::from(err),
             Error::Io(_) => crate::error::ErrorKind::ClientDisconnect,
         }
     }

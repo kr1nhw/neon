@@ -163,6 +163,42 @@ where
     Some(file_layer)
 }
 
+/// 准入结构化事件：15 字段白名单，字段名与计划逐字一致。
+///
+/// 拒绝/降级/对账三类事件共用同一组字段；末尾的 `entry`（准入入口）与 `startup_role`
+/// （启动报文自报用户名，仅审计）为逐入口区分与排查追加的字段。`event` 取值见
+/// [`crate::admission::AdmissionEventKind`]。字段里不含口令、SQL 与连接串，
+/// `src_ip`/`role`/`startup_role` 只进日志、不进任何指标标签。
+pub(crate) fn log_admission_event(
+    gate: crate::admission::Gate,
+    event: crate::admission::AdmissionEvent,
+) {
+    let ts = humantime::format_rfc3339_millis(std::time::SystemTime::now()).to_string();
+    // `render` 按值消费事件，`fields()` 取到的是补齐前的原事件（ts/gate 两列仍是空串），
+    // 所以这两列直接用本函数的取值落 trace，保证与 `rendered` 单串同源（的必填字段）。
+    let rendered = event.clone().render(gate, &ts);
+    let f = event.fields();
+    tracing::info!(
+        target: "admission",
+        ts = %ts,
+        request_id = %f[1].1,
+        db_id = %f[2].1,
+        endpoint = %f[3].1,
+        role = %f[4].1,
+        src_ip = %f[5].1,
+        gate = %gate.as_str(),
+        reason = %f[7].1,
+        active = %f[8].1,
+        limit = %f[9].1,
+        flavor = %f[10].1,
+        degraded = %f[11].1,
+        event = %f[12].1,
+        entry = %f[13].1,
+        startup_role = %f[14].1,
+        rendered = %rendered,
+        "admission event"
+    );
+}
 pub struct LocalProxyFormatter(Format<Full, SystemTime>);
 
 impl<S, N> FormatEvent<S, N> for LocalProxyFormatter
@@ -981,6 +1017,63 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    /// 15 字段里的 `ts`/`gate` 由 `render` 补齐，落 trace 的取值不得是空串。
+    ///
+    /// 回归点：`log_admission_event` 先 `render`（消费 clone）再取原事件 `fields()` 时，
+    /// `ts` 与 `gate` 两列恒为空，按 `gate` 过滤/聚合的看板与告警失效。
+    #[test]
+    fn admission_event_logs_ts_and_gate() {
+        let clock = Arc::new(TestClock {
+            current_time: Mutex::new(Utc::now()),
+        });
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let log_layer = JsonLoggingLayer::new(clock, buffer.clone(), &[]);
+
+        let registry = tracing_subscriber::Registry::default().with(log_layer);
+        tracing::subscriber::with_default(registry, || {
+            log_admission_event(
+                crate::admission::Gate::Unauth,
+                crate::admission::AdmissionEvent::reject(
+                    "req-1",
+                    "db-42",
+                    "db-42.example",
+                    "app_rw",
+                    "10.0.0.7",
+                    "unauth_limit",
+                    50,
+                    50,
+                    "-",
+                    false,
+                    crate::admission::AdmissionEntry::Tcp,
+                    "-",
+                ),
+            );
+        });
+
+        let buffer = Arc::try_unwrap(buffer)
+            .expect("no other reference")
+            .into_inner()
+            .expect("poisoned");
+        let actual: serde_json::Value = serde_json::from_slice(&buffer).expect("valid JSON");
+        let fields = &actual["fields"];
+
+        assert_eq!(
+            fields["gate"], "unauth",
+            "gate must be the backfilled value: {fields}"
+        );
+        assert_eq!(fields["event"], "reject", "{fields}");
+        let ts = fields["ts"].as_str().expect("ts is a string field");
+        assert!(!ts.is_empty(), "ts must not be empty: {fields}");
+        humantime::parse_rfc3339(ts).expect("ts must be an rfc3339 timestamp");
+        assert!(
+            fields["rendered"]
+                .as_str()
+                .expect("rendered is a string field")
+                .contains("gate=unauth"),
+            "{fields}"
+        );
     }
 
     #[test]

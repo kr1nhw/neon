@@ -46,6 +46,9 @@ pub(crate) async fn wake_compute<B: WakeComputeBackend>(
                     },
                     (*num_retries).into(),
                 );
+                // wake_compute 的最终结果只在这个出口记一次（重试不重复计数），
+                // wake_compute 拒绝比的拒绝比由 1s 任务从这里累计的计数换算。
+                crate::metrics::record_wake_compute(crate::metrics::WakeComputeResult::Fail);
                 return Err(e);
             }
             Err(e) => {
@@ -60,6 +63,9 @@ pub(crate) async fn wake_compute<B: WakeComputeBackend>(
                     },
                     (*num_retries).into(),
                 );
+                // 成功与失败各记一次，每条建连请求只落一次最终结果——early-wake 预取命中
+                // 时由消费处（`connect_to_compute_inner`）记，其余 wake 由本出口记。
+                crate::metrics::record_wake_compute(crate::metrics::WakeComputeResult::Success);
                 // TODO: is this necessary? We have a metric.
                 // TODO: this log line is misleading as "wake_compute" might return cached (and stale) info.
                 info!(?num_retries, "compute node woken up after");

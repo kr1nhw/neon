@@ -11,6 +11,7 @@ pub(crate) mod errors;
 
 use std::sync::Arc;
 
+use messages::AuthGuardPolicy;
 use messages::EndpointRateLimitConfig;
 
 use crate::auth::backend::ComputeUserInfo;
@@ -60,6 +61,8 @@ pub(crate) struct AuthInfo {
     pub(crate) access_blocker_flags: AccessBlockerFlags,
     /// The rate limits for this endpoint.
     pub(crate) rate_limits: EndpointRateLimitConfig,
+    /// 端点/库确定后才知道的准入策略段（`auth_guard`），未下发时为 `None`。
+    pub(crate) auth_guard: Option<AuthGuardPolicy>,
 }
 
 /// Info for establishing a connection to a compute node.
@@ -82,6 +85,23 @@ pub struct RoleAccessControl {
     pub secret: Option<AuthSecret>,
 }
 
+/// 端点/库确定后才知道的准入策略：由访问控制响应里的可选段构造。
+///
+/// 各段缺失即 `None`，判定退回进程配置（进程配置始终是兜底真源）；握手预算的握手
+/// 预算不随访问控制响应下发。
+#[derive(Clone, Debug)]
+pub(crate) struct AdmissionPolicies {
+    /// 认证失败预算与退避；`None` = 控制面未下发该段。
+    pub(crate) auth_guard: Option<AuthGuardPolicy>,
+}
+
+impl AdmissionPolicies {
+    /// 唯一构造入口：`None` = 控制面未下发任何策略段（各段取进程配置）。
+    pub(crate) fn from_wire(auth_guard: Option<AuthGuardPolicy>) -> Self {
+        Self { auth_guard }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct EndpointAccessControl {
     pub allowed_ips: Arc<Vec<IpPattern>>,
@@ -89,6 +109,13 @@ pub struct EndpointAccessControl {
     pub flags: AccessBlockerFlags,
 
     pub rate_limits: EndpointRateLimitConfig,
+
+    /// 端点/库确定后才可用的准入策略（缺段时各字段为 `None`）。
+    pub(crate) policies: Arc<AdmissionPolicies>,
+
+    /// 租户（LakeBase 侧的 project/tenant 标识）；随访问控制结果一起缓存，
+    /// 保证命中缓存时认证失败预算的水位键仍能带上租户维度。
+    pub(crate) project_id: Option<ProjectIdInt>,
 }
 
 impl EndpointAccessControl {

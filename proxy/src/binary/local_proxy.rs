@@ -24,8 +24,8 @@ use crate::cancellation::CancellationHandler;
 #[cfg(feature = "rest_broker")]
 use crate::config::RestConfig;
 use crate::config::{
-    self, AuthenticationConfig, ComputeConfig, HttpConfig, ProxyConfig, RetryConfig,
-    refresh_config_loop,
+    self, AuthenticationConfig, ComputeConfig, HttpConfig, ProxyConfig, PublicAccessConfig,
+    RetryConfig, refresh_config_loop,
 };
 use crate::control_plane::locks::ApiLocks;
 use crate::http::health_server::AppMetrics;
@@ -299,6 +299,15 @@ fn build_config(args: &LocalProxyCliArgs) -> anyhow::Result<&'static ProxyConfig
         },
         proxy_protocol_v2: config::ProxyProtocolV2::Rejected,
         lakebase_key_refresh: false,
+        // 本二进制是本地开发工具，只承接 HTTP 入口（`serverless::task_main`，且
+        // `accept_websockets = false`），没有 Postgres 客户端入口，
+        // `pglb::handle_connection` 不会被触达，因此这里装配的准入运行时**不承载任何闸门判定**
+        // （三道准入限制只在 proxy 二进制生效），也不调用 `start_background()` 起 1s 观测循环。
+        // 该字段仅用于满足 `ProxyConfig` 的构造要求，取值是进程默认配置。
+        admission: std::sync::Arc::new(crate::admission::runtime::AdmissionRuntime::new(
+            crate::admission::AdmissionConfig::from(&PublicAccessConfig::default()),
+            None,
+        )),
         handshake_timeout: Duration::from_secs(10),
         wake_compute_retry_config: RetryConfig::parse(RetryConfig::WAKE_COMPUTE_DEFAULT_VALUES)?,
         connect_compute_locks,

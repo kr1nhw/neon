@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tracing::{debug, info};
 
+use crate::admission::runtime::AdmissionRuntime;
 use crate::auth::{self, ComputeUserInfoMaybeEndpoint, validate_password_and_exchange};
 use crate::cache::Cached;
 use crate::cache::node_info::CachedNodeInfo;
@@ -215,6 +216,7 @@ impl TryFrom<ComputeUserInfoMaybeEndpoint> for ComputeUserInfo {
 /// Here, we choose the appropriate auth flow based on circumstances.
 ///
 /// All authentication flows will emit an AuthenticationOk message if successful.
+#[allow(clippy::too_many_arguments)]
 async fn auth_quirks(
     ctx: &RequestContext,
     api: &impl control_plane::ControlPlaneApi,
@@ -223,6 +225,7 @@ async fn auth_quirks(
     allow_cleartext: bool,
     config: &'static AuthenticationConfig,
     endpoint_rate_limiter: Arc<EndpointRateLimiter>,
+    admission: &AdmissionRuntime,
 ) -> auth::Result<ComputeCredentials> {
     // If there's no project so far, that entails that client doesn't
     // support SNI or other means of passing the endpoint (project) name.
@@ -250,6 +253,37 @@ async fn auth_quirks(
     )?;
 
     access_controls.connection_attempt_rate_limit(ctx, &info.endpoint, &endpoint_rate_limiter)?;
+
+    // 认证失败预算的第二次判定：端点/库此刻才确定，控制面下发的 `auth_guard` 段（认证失败预算
+    // 与退避）只有到这里才可用；缺段时退回进程预算。命中即按该预算的退避拒绝，对客文案
+    // 与既有认证失败一致，且不进入 SCRAM 校验。失败记账仍由 `proxy::handle_client` 的统一
+    // 失败分支完成（同一尝试只记一次），该分支的退避参数取本次判定写进 `ctx` 的同一份配置。
+    // 预算键用控制面的库实例标识（`ctx.budget_scope()`），不用客户端 StartupMessage 的库名。
+    let scope = ctx.budget_scope();
+    if let Err(hit) = admission.check_auth_budget_with_policy(
+        ctx,
+        access_controls.policies.auth_guard.as_ref(),
+        &ctx.peer_addr().to_string(),
+        &scope,
+        &info.user,
+    ) {
+        crate::logging::log_admission_event(
+            crate::admission::Gate::AuthFailBudget,
+            crate::admission::AdmissionEvent::from_context_with(
+                ctx,
+                crate::admission::RejectReason::AuthFailed,
+                hit.active(),
+                hit.limit(),
+                &scope,
+                &info.user,
+                crate::admission::AdmissionEntry::Tcp,
+            ),
+        );
+        tokio::time::sleep(hit.backoff()).await;
+        // 预算命中用独立错误变体：对客文案不变，但失败记账能区分「预算拒绝」与真实
+        // 凭证校验失败（预算命中的重试不得回写失败水位）。
+        return Err(auth::AuthError::auth_budget_rejected(&*info.user));
+    }
 
     let role_access = api
         .get_role_access_control(ctx, &info.endpoint, &info.user)
@@ -334,7 +368,11 @@ impl<'a> Backend<'a, ComputeUserInfoMaybeEndpoint> {
     }
 
     /// Authenticate the client via the requested backend, possibly using credentials.
+    ///
+    /// `admission` 供认证失败预算在端点/库确定后按控制面下发的策略再判一次预算（预算键用
+    /// `ctx.budget_scope()`，不用启动报文里的库名）。
     #[tracing::instrument(fields(allow_cleartext = allow_cleartext), skip_all)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn authenticate(
         self,
         ctx: &RequestContext,
@@ -342,6 +380,7 @@ impl<'a> Backend<'a, ComputeUserInfoMaybeEndpoint> {
         allow_cleartext: bool,
         config: &'static AuthenticationConfig,
         endpoint_rate_limiter: Arc<EndpointRateLimiter>,
+        admission: &AdmissionRuntime,
     ) -> auth::Result<Backend<'a, ComputeCredentials>> {
         let res = match self {
             Self::ControlPlane(api, user_info) => {
@@ -359,6 +398,7 @@ impl<'a> Backend<'a, ComputeUserInfoMaybeEndpoint> {
                     allow_cleartext,
                     config,
                     endpoint_rate_limiter,
+                    admission,
                 )
                 .await;
                 match auth_res {
@@ -379,10 +419,12 @@ impl<'a> Backend<'a, ComputeUserInfoMaybeEndpoint> {
                     }
                 }
             }
-            Self::Local(_) => {
-                return Err(auth::AuthError::bad_auth_method("invalid for local proxy"));
-            }
+            Self::Local(_) => Err(auth::AuthError::bad_auth_method("invalid for local proxy")),
         };
+
+        // 一次认证结束（成功或失败）：`stage="auth"` 的握手阶段耗时在这里按累计耗时只观测一次，
+        // 不随认证报文读取次数（SCRAM 读两次）重复落样本。
+        client.finish_auth_stage();
 
         // TODO: replace with some metric
         info!("user authentication finished.");
@@ -419,6 +461,8 @@ impl Backend<'_, ComputeUserInfo> {
                 allowed_vpce: Arc::new(vec![]),
                 flags: AccessBlockerFlags::default(),
                 rate_limits: EndpointRateLimitConfig::default(),
+                policies: Arc::new(control_plane::AdmissionPolicies::from_wire(None)),
+                project_id: None,
             }),
         }
     }
@@ -455,19 +499,26 @@ mod tests {
     use super::ComputeUserInfo;
     use super::auth_quirks;
     use super::jwt::JwkCache;
+    use crate::admission::AdmissionConfig;
+    use crate::admission::runtime::AdmissionRuntime;
     use crate::auth::{ComputeUserInfoMaybeEndpoint, IpPattern};
     use crate::cache::node_info::CachedNodeInfo;
-    use crate::config::AuthenticationConfig;
+    use crate::config::{AuthenticationConfig, PublicAccessConfig};
     use crate::context::RequestContext;
-    use crate::control_plane::messages::EndpointRateLimitConfig;
+    use crate::control_plane::messages::{AuthGuardPolicy, EndpointRateLimitConfig};
     use crate::control_plane::{
-        self, AccessBlockerFlags, EndpointAccessControl, RoleAccessControl,
+        self, AccessBlockerFlags, AdmissionPolicies, EndpointAccessControl, RoleAccessControl,
     };
     use crate::proxy::NeonOptions;
     use crate::rate_limiter::EndpointRateLimiter;
     use crate::scram::ServerSecret;
     use crate::scram::threadpool::ThreadPool;
     use crate::stream::{PqStream, Stream};
+
+    /// 认证失败预算的运行时：进程配置取默认值（认证失败预算 10/10/100，退避 100–5000ms）。
+    fn admission() -> AdmissionRuntime {
+        AdmissionRuntime::new(AdmissionConfig::from(&PublicAccessConfig::default()), None)
+    }
 
     /// Tenant-name disambiguation: the endpoint cache key must differ whenever the
     /// startup user differs, because database names are only unique per tenant.
@@ -501,6 +552,8 @@ mod tests {
         vpc_endpoint_ids: Vec<String>,
         access_blocker_flags: AccessBlockerFlags,
         secret: AuthSecret,
+        /// 控制面下发的 `auth_guard` 段；`None` = 不下发（Proxy 退回进程配置）。
+        auth_guard: Option<AuthGuardPolicy>,
     }
 
     impl control_plane::ControlPlaneApi for Auth {
@@ -526,6 +579,8 @@ mod tests {
                 allowed_vpce: Arc::new(self.vpc_endpoint_ids.clone()),
                 flags: self.access_blocker_flags,
                 rate_limits: EndpointRateLimitConfig::default(),
+                policies: Arc::new(AdmissionPolicies::from_wire(self.auth_guard)),
+                project_id: None,
             })
         }
 
@@ -578,6 +633,7 @@ mod tests {
             vpc_endpoint_ids: vec![],
             access_blocker_flags: AccessBlockerFlags::default(),
             secret: AuthSecret::Scram(ServerSecret::build("my-secret-password").await.unwrap()),
+            auth_guard: None,
         };
 
         let user_info = ComputeUserInfoMaybeEndpoint {
@@ -631,6 +687,7 @@ mod tests {
             64,
         ));
 
+        let admission = admission();
         let _creds = auth_quirks(
             &ctx,
             &api,
@@ -639,6 +696,7 @@ mod tests {
             false,
             &CONFIG,
             endpoint_rate_limiter,
+            &admission,
         )
         .await
         .unwrap();
@@ -660,6 +718,7 @@ mod tests {
             vpc_endpoint_ids: vec![],
             access_blocker_flags: AccessBlockerFlags::default(),
             secret: AuthSecret::Scram(ServerSecret::build("my-secret-password").await.unwrap()),
+            auth_guard: None,
         };
 
         let user_info = ComputeUserInfoMaybeEndpoint {
@@ -688,6 +747,7 @@ mod tests {
             64,
         ));
 
+        let admission = admission();
         let _creds = auth_quirks(
             &ctx,
             &api,
@@ -696,6 +756,7 @@ mod tests {
             true,
             &CONFIG,
             endpoint_rate_limiter,
+            &admission,
         )
         .await
         .unwrap();
@@ -714,6 +775,7 @@ mod tests {
             vpc_endpoint_ids: vec![],
             access_blocker_flags: AccessBlockerFlags::default(),
             secret: AuthSecret::Scram(ServerSecret::build("my-secret-password").await.unwrap()),
+            auth_guard: None,
         };
 
         let user_info = ComputeUserInfoMaybeEndpoint {
@@ -743,6 +805,7 @@ mod tests {
             64,
         ));
 
+        let admission = admission();
         let creds = auth_quirks(
             &ctx,
             &api,
@@ -751,6 +814,7 @@ mod tests {
             true,
             &CONFIG,
             endpoint_rate_limiter,
+            &admission,
         )
         .await
         .unwrap();
@@ -758,5 +822,80 @@ mod tests {
         assert_eq!(creds.info.endpoint, "my-endpoint");
 
         handle.await.unwrap();
+    }
+
+    /// 端点/库确定后、SCRAM 之前：控制面下发的 `auth_guard` 段比进程配置更严时，
+    /// 闸门在认证报文之前拒绝，对客文案与口令错误一致。
+    #[tokio::test(start_paused = true)]
+    async fn auth_quirks_rejects_before_scram_when_policy_budget_exhausted() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let mut stream = PqStream::new_skip_handshake(Stream::from_raw(server));
+
+        let ctx = RequestContext::test();
+        let api = Auth {
+            ips: vec![],
+            vpc_endpoint_ids: vec![],
+            access_blocker_flags: AccessBlockerFlags::default(),
+            secret: AuthSecret::Scram(ServerSecret::build("my-secret-password").await.unwrap()),
+            // 单 IP 2 次/分钟：比进程默认（10 次/分钟）更严。
+            auth_guard: Some(AuthGuardPolicy {
+                per_ip_failures_per_min: 2,
+                per_db_user_failures_per_min: 5,
+                per_db_failures_per_min: 100,
+                backoff_base_ms: 100,
+                backoff_max_ms: 200,
+                backoff_threshold: 3,
+                fail_delay_base_ms: 100,
+            }),
+        };
+
+        // 同一 IP 先失败 3 次：策略端的单 IP 阈值（2）已被突破，进程阈值（10）还没有。
+        let admission = admission();
+        let src_ip = ctx.peer_addr().to_string();
+        for _ in 0..3 {
+            admission.record_auth_failure(&src_ip, "db-42", "conrad");
+        }
+        assert!(
+            admission
+                .check_auth_budget_with_policy(&ctx, None, &src_ip, "db-42", "conrad")
+                .is_ok(),
+            "the process budget is below its threshold, so the rejection must come from the policy segment"
+        );
+
+        let user_info = ComputeUserInfoMaybeEndpoint {
+            user: "conrad".into(),
+            endpoint_id: Some("endpoint".into()),
+            options: NeonOptions::default(),
+        };
+        let endpoint_rate_limiter = Arc::new(EndpointRateLimiter::new_with_shards(
+            EndpointRateLimiter::DEFAULT,
+            64,
+        ));
+
+        let err = match auth_quirks(
+            &ctx,
+            &api,
+            user_info,
+            &mut stream,
+            false,
+            &CONFIG,
+            endpoint_rate_limiter,
+            &admission,
+        )
+        .await
+        {
+            Ok(_) => panic!("policy budget must reject before SCRAM starts"),
+            Err(err) => err,
+        };
+
+        assert_eq!(
+            err.to_string(),
+            "password authentication failed for user 'conrad'"
+        );
+        // SCRAM 未被启动：服务端没有写出任何 Postgres 认证报文（读超时即为「无字节」）。
+        let mut buf = [0u8; 64];
+        let read =
+            tokio::time::timeout(std::time::Duration::from_millis(50), client.read(&mut buf)).await;
+        assert!(read.is_err(), "no auth bytes expected before SCRAM");
     }
 }

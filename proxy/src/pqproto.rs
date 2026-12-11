@@ -75,6 +75,29 @@ struct StartupHeader {
     version: ProtocolVersion,
 }
 
+/// Startup 报文超过握手预算的 `max_startup_bytes`。
+///
+/// [`read_startup_with_limit`] 的签名是 `io::Result`，这里用 IO 错误承载长度拒绝，握手预算在
+/// `StageFailure::into_budget_error` 里 downcast 还原成 `StartupTooLarge`；否则超长会被结算成
+/// `StageFailed`（`is_exhausted()` 为 false），拒绝计数就漏记这次预算耗尽。
+#[derive(Debug)]
+pub struct StartupTooLarge {
+    pub actual: usize,
+    pub limit: usize,
+}
+
+impl fmt::Display for StartupTooLarge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "startup message too large: {} > {}",
+            self.actual, self.limit
+        )
+    }
+}
+
+impl std::error::Error for StartupTooLarge {}
+
 /// read the type from the stream using zerocopy.
 ///
 /// not cancel safe.
@@ -116,7 +139,25 @@ where
     Ok(res == *b"S")
 }
 
+/// 默认 Startup 报文上限（基线行为）：pqproto.rs 的常量参数化入口。
+pub const DEFAULT_MAX_STARTUP_BYTES: usize = MAX_STARTUP_PACKET_LENGTH;
+
+/// 按默认 Startup 报文上限读取（基线行为的用例入口；生产路径一律带上握手预算的上限）。
+#[cfg(test)]
 pub async fn read_startup<S>(stream: &mut S) -> io::Result<FeStartupPacket>
+where
+    S: AsyncRead + Unpin,
+{
+    read_startup_with_limit(stream, DEFAULT_MAX_STARTUP_BYTES).await
+}
+
+/// 按调用方给定上限读取 Startup 报文（握手预算的 max_startup_bytes，默认 10240）。
+///
+/// 超限在长度校验处直接断开，不读取剩余报文、不分配大缓冲。
+pub async fn read_startup_with_limit<S>(
+    stream: &mut S,
+    max_len: usize,
+) -> io::Result<FeStartupPacket>
 where
     S: AsyncRead + Unpin,
 {
@@ -144,11 +185,12 @@ where
     };
 
     // TODO: add a histogram for startup packet lengths
-    if len > MAX_STARTUP_PACKET_LENGTH {
+    if len > max_len {
         tracing::warn!("large startup message detected: {len} bytes");
-        return Err(io::Error::other(format!(
-            "invalid startup message length {len}"
-        )));
+        return Err(io::Error::other(StartupTooLarge {
+            actual: len,
+            limit: max_len,
+        }));
     }
 
     match header.version {
@@ -205,6 +247,42 @@ where
     }
 }
 
+/// 读取报文失败：区分底层 IO 错误与超过调用方上限的报文长度。
+///
+/// 长度类错误保留实际长度与上限，供握手预算映射成 `handshake_budget` 的
+/// startup/auth 超长拒绝（而不是笼统地按阶段失败处理）。
+#[derive(Debug)]
+pub enum ReadMessageError {
+    Io(io::Error),
+    TooLarge { actual: usize, limit: u32 },
+}
+
+impl fmt::Display for ReadMessageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => err.fmt(f),
+            Self::TooLarge { actual, limit } => {
+                write!(f, "invalid message length {actual} (limit {limit})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ReadMessageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            Self::TooLarge { .. } => None,
+        }
+    }
+}
+
+impl From<io::Error> for ReadMessageError {
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
 /// Read a raw postgres packet, which will respect the max length requested.
 ///
 /// This returns the message tag, as well as the message body. The message
@@ -215,7 +293,7 @@ pub async fn read_message<'a, S>(
     stream: &mut S,
     buf: &'a mut Vec<u8>,
     max: u32,
-) -> io::Result<(u8, &'a mut [u8])>
+) -> Result<(u8, &'a mut [u8]), ReadMessageError>
 where
     S: AsyncRead + Unpin,
 {
@@ -238,7 +316,8 @@ where
         return Err(io::Error::other(format!(
             "invalid startup message length {}, must be at least 4.",
             header.len,
-        )));
+        ))
+        .into());
     };
 
     // TODO: add a histogram for message lengths
@@ -246,7 +325,10 @@ where
     // check if the message exceeds our desired max.
     if len > max {
         tracing::warn!("large postgres message detected: {len} bytes");
-        return Err(io::Error::other(format!("invalid message length {len}")));
+        return Err(ReadMessageError::TooLarge {
+            actual: len as usize,
+            limit: max,
+        });
     }
 
     // read in our entire message.
@@ -619,7 +701,18 @@ mod tests {
             async move { client.write_all(&payload).await.unwrap_err() },
         );
 
-        assert_eq!(server.to_string(), "invalid startup message length 10001");
+        // 超长以 `StartupTooLarge` 承载（握手预算依赖它在 `StageFailure` 里 downcast 回
+        // `HandshakeBudgetError::StartupTooLarge`）。
+        assert_eq!(
+            server.to_string(),
+            "startup message too large: 10001 > 10000"
+        );
+        assert!(
+            server
+                .get_ref()
+                .is_some_and(|err| err.is::<super::StartupTooLarge>()),
+            "an oversize rejection must carry the StartupTooLarge marker: {server:?}"
+        );
         assert_eq!(client.to_string(), "broken pipe");
     }
 
@@ -638,7 +731,7 @@ mod tests {
             async move { client.write_all(&payload).await.unwrap_err() },
         );
 
-        assert_eq!(server.to_string(), "invalid message length 513");
+        assert_eq!(server.to_string(), "invalid message length 513 (limit 512)");
         assert_eq!(client.to_string(), "broken pipe");
     }
 

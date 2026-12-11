@@ -36,6 +36,8 @@ pub struct ProxyConfig {
     pub rest_config: RestConfig,
     pub proxy_protocol_v2: ProxyProtocolV2,
     pub lakebase_key_refresh: bool,
+    /// 抗滥用准入运行时（三层准入限制的组件、埋点与后台任务挂点）。
+    pub admission: Arc<crate::admission::runtime::AdmissionRuntime>,
     pub handshake_timeout: Duration,
     pub wake_compute_retry_config: RetryConfig,
     pub connect_compute_locks: ApiLocks<Host>,
@@ -504,6 +506,56 @@ pub(crate) async fn refresh_config_inner(
     }
 
     std::result::Result::Ok(())
+}
+
+/// 抗滥用准入的进程级参数。
+///
+/// 握手预算与认证失败预算只有这一个来源：阶段超时、报文上限与失败预算全部取自本结构。
+#[derive(Clone, Debug)]
+pub struct PublicAccessConfig {
+    pub per_ip_limit: u32,
+    pub ip_counter_ttl: Duration,
+    pub handshake_tls_timeout: Duration,
+    pub handshake_startup_timeout: Duration,
+    pub handshake_auth_timeout: Duration,
+    pub handshake_max_startup_bytes: usize,
+    pub handshake_max_auth_bytes: usize,
+    pub auth_per_ip_failures_per_min: u32,
+    /// console-redirect 入口的来源 IP 认证失败预算（独立维度，只作用于该入口）。
+    ///
+    /// console 入口没有口令校验，确认超时会被控制台变慢、用户放弃与连接池整点超时批量触发，
+    /// 因此单独计数、单独给阈值，不进口令失败的 `auth_per_ip_failures_per_min`。
+    pub auth_console_per_ip_failures_per_min: u32,
+    pub auth_per_db_user_failures_per_min: u32,
+    pub auth_per_db_failures_per_min: u32,
+    pub auth_backoff_base_ms: u64,
+    pub auth_backoff_max_ms: u64,
+    pub auth_fail_delay_base_ms: u64,
+    pub auth_backoff_threshold: u32,
+    pub redis_command_timeout: Duration,
+}
+
+impl Default for PublicAccessConfig {
+    fn default() -> Self {
+        Self {
+            per_ip_limit: 50,
+            ip_counter_ttl: Duration::from_secs(30),
+            handshake_tls_timeout: Duration::from_secs(10),
+            handshake_startup_timeout: Duration::from_secs(5),
+            handshake_auth_timeout: Duration::from_secs(10),
+            handshake_max_startup_bytes: 10 * 1024,
+            handshake_max_auth_bytes: 10 * 1024,
+            auth_per_ip_failures_per_min: 10,
+            auth_console_per_ip_failures_per_min: 30,
+            auth_per_db_user_failures_per_min: 10,
+            auth_per_db_failures_per_min: 100,
+            auth_backoff_base_ms: 100,
+            auth_backoff_max_ms: 5000,
+            auth_fail_delay_base_ms: 100,
+            auth_backoff_threshold: 3,
+            redis_command_timeout: Duration::from_millis(200),
+        }
+    }
 }
 
 #[cfg(test)]

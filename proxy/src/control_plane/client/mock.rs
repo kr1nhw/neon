@@ -23,7 +23,8 @@ use crate::control_plane::errors::{
 };
 use crate::control_plane::messages::{EndpointRateLimitConfig, MetricsAuxInfo};
 use crate::control_plane::{
-    AccessBlockerFlags, AuthInfo, AuthSecret, EndpointAccessControl, NodeInfo, RoleAccessControl,
+    AccessBlockerFlags, AdmissionPolicies, AuthInfo, AuthSecret, EndpointAccessControl, NodeInfo,
+    RoleAccessControl,
 };
 use crate::intern::RoleNameInt;
 use crate::scram;
@@ -131,6 +132,7 @@ impl MockControlPlane {
             account_id: None,
             access_blocker_flags: AccessBlockerFlags::default(),
             rate_limits: EndpointRateLimitConfig::default(),
+            auth_guard: None,
         })
     }
 
@@ -195,7 +197,7 @@ impl MockControlPlane {
                 branch_id: (&BranchId::from("branch")).into(),
                 compute_id: "compute".into(),
                 cold_start_info: crate::control_plane::messages::ColdStartInfo::Warm,
-                    read_only: false,
+                read_only: false,
             },
         };
 
@@ -236,6 +238,8 @@ impl super::ControlPlaneApi for MockControlPlane {
             allowed_vpce: Arc::new(info.allowed_vpc_endpoint_ids),
             flags: info.access_blocker_flags,
             rate_limits: info.rate_limits,
+            policies: Arc::new(AdmissionPolicies::from_wire(info.auth_guard)),
+            project_id: info.project_id,
         })
     }
 

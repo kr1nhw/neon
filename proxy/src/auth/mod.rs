@@ -4,6 +4,7 @@ pub mod backend;
 pub use backend::Backend;
 
 mod credentials;
+pub(crate) mod failure_guard;
 pub(crate) use credentials::{
     ComputeUserInfoMaybeEndpoint, ComputeUserInfoParseError, IpPattern, check_peer_addr_is_in_list,
     endpoint_sni,
@@ -64,6 +65,14 @@ pub(crate) enum AuthError {
     #[error("password authentication failed for user '{0}'")]
     PasswordFailed(Box<str>),
 
+    /// 认证失败预算命中（认证失败水位达限后的拒绝）。
+    ///
+    /// 对客文案与 [`AuthError::PasswordFailed`] 逐字一致（不暴露账号存在性），单独成变体
+    /// 只为让 `proxy::handle_client` 的失败记账区分「预算拒绝」与真实凭证校验失败：
+    /// 预算命中的重试不得回写失败水位，否则客户端持续重试会把三维水位顶到上限。
+    #[error("password authentication failed for user '{0}'")]
+    AuthBudgetRejected(Box<str>),
+
     /// Errors produced by e.g. [`crate::stream::PqStream`].
     #[error(transparent)]
     Io(#[from] io::Error),
@@ -87,6 +96,10 @@ pub(crate) enum AuthError {
     #[error("Too many connections to this endpoint. Please try again later.")]
     TooManyConnections,
 
+    /// 握手预算：握手阶段超时或阶段失败（阶段名与真实原因只进日志，不进对客文案）。
+    #[error(transparent)]
+    HandshakeBudget(#[from] crate::proxy::handshake_guard::HandshakeBudgetError),
+
     #[error("Authentication timed out")]
     UserTimeout(Elapsed),
 
@@ -106,6 +119,11 @@ impl AuthError {
         AuthError::PasswordFailed(user.into())
     }
 
+    /// 认证失败预算命中（对客文案与 [`AuthError::PasswordFailed`] 一致）。
+    pub(crate) fn auth_budget_rejected(user: impl Into<Box<str>>) -> Self {
+        AuthError::AuthBudgetRejected(user.into())
+    }
+
     pub(crate) fn ip_address_not_allowed(ip: IpAddr) -> Self {
         AuthError::IpAddressNotAllowed(ip)
     }
@@ -120,6 +138,17 @@ impl AuthError {
 
     pub(crate) fn is_password_failed(&self) -> bool {
         matches!(self, AuthError::PasswordFailed(_))
+    }
+
+    /// 握手预算命中（Auth 阶段超时/超长/阶段失败）；对客统一按 `handshake_budget` 拒绝。
+    pub(crate) fn handshake_budget(
+        &self,
+    ) -> Option<&crate::proxy::handshake_guard::HandshakeBudgetError> {
+        match self {
+            Self::HandshakeBudget(err) => Some(err),
+            Self::Sasl(crate::sasl::Error::HandshakeBudget(err)) => Some(err),
+            _ => None,
+        }
     }
 
     pub(crate) fn user_timeout(elapsed: Elapsed) -> Self {
@@ -138,6 +167,7 @@ impl UserFacingError for AuthError {
             Self::GetAuthInfo(e) => e.to_string_client(),
             Self::Sasl(e) => e.to_string_client(),
             Self::PasswordFailed(_) => self.to_string(),
+            Self::AuthBudgetRejected(_) => self.to_string(),
             Self::BadAuthMethod(_) => self.to_string(),
             Self::MalformedPassword(_) => self.to_string(),
             Self::MissingEndpointName => self.to_string(),
@@ -147,6 +177,7 @@ impl UserFacingError for AuthError {
             Self::NetworkNotAllowed => self.to_string(),
             Self::VpcEndpointIdNotAllowed(_) => self.to_string(),
             Self::TooManyConnections => self.to_string(),
+            Self::HandshakeBudget(_) => "handshake timed out".to_string(),
             Self::UserTimeout(_) => self.to_string(),
             Self::ConfirmationTimeout(_) => self.to_string(),
             Self::Jwt(_) => self.to_string(),
@@ -161,6 +192,8 @@ impl ReportableError for AuthError {
             Self::GetAuthInfo(e) => e.get_error_kind(),
             Self::Sasl(e) => e.get_error_kind(),
             Self::PasswordFailed(_) => crate::error::ErrorKind::User,
+            // 预算命中属于节流拒绝（不是用户侧凭证错误），与既有认证失败共用对客文案。
+            Self::AuthBudgetRejected(_) => crate::error::ErrorKind::RateLimit,
             Self::BadAuthMethod(_) => crate::error::ErrorKind::User,
             Self::MalformedPassword(_) => crate::error::ErrorKind::User,
             Self::MissingEndpointName => crate::error::ErrorKind::User,
@@ -170,6 +203,9 @@ impl ReportableError for AuthError {
             Self::NetworkNotAllowed => crate::error::ErrorKind::User,
             Self::VpcEndpointIdNotAllowed(_) => crate::error::ErrorKind::User,
             Self::TooManyConnections => crate::error::ErrorKind::RateLimit,
+            // 与握手段、SASL 段共用同一份映射：只有预算耗尽才是 ratelimit，
+            // `StageFailed`（断连/TLS/协议错误）保留真实分类，不结算成限流。
+            Self::HandshakeBudget(err) => crate::error::ErrorKind::from(err),
             Self::UserTimeout(_) => crate::error::ErrorKind::User,
             Self::ConfirmationTimeout(_) => crate::error::ErrorKind::User,
             Self::Jwt(_) => crate::error::ErrorKind::User,
