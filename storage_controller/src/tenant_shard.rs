@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::future::{self, Either};
 use itertools::Itertools;
@@ -141,6 +141,14 @@ pub(crate) struct TenantShard {
     /// Incremented in [`crate::service::Service::process_result`], and reset to 0 when
     /// [`crate::service::Service::reconcile_all`] determines no reconciliation is needed for this shard.
     pub(crate) consecutive_reconciles_count: usize,
+
+    /// Instant when a reconciler was last launched for this shard.
+    ///
+    /// Used by [`crate::service::Service::reconcile_all`] to apply exponential backoff to
+    /// shards whose reconciles keep failing, so that stuck shards don't retry at the full
+    /// background period cadence and keep the storage controller overloaded.
+    #[serde(skip)]
+    pub(crate) last_reconcile_launch_at: Option<Instant>,
 
     /// If we have a pending compute notification that for some reason we weren't able to send,
     /// set this to true. If this is set, calls to [`Self::get_reconcile_needed`] will return Yes
@@ -610,6 +618,7 @@ impl TenantShard {
             error_waiter: Arc::new(SeqWait::new(Sequence(0))),
             last_error: Arc::default(),
             consecutive_reconciles_count: 0,
+            last_reconcile_launch_at: None,
             pending_compute_notification: false,
             scheduling_policy: ShardSchedulingPolicy::default(),
             preferred_node: None,
@@ -1923,6 +1932,7 @@ impl TenantShard {
             error_waiter: Arc::new(SeqWait::new(Sequence::initial())),
             last_error: Arc::default(),
             consecutive_reconciles_count: 0,
+            last_reconcile_launch_at: None,
             pending_compute_notification: false,
             delayed_reconcile: false,
             scheduling_policy: serde_json::from_str(&tsp.scheduling_policy).unwrap(),
