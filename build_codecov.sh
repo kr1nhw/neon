@@ -454,10 +454,10 @@ if [ -n "${CB_TRIGGER_MR_IID:-}" ]; then
       fi
     done <<< "$CHANGED_FILES"
     # 去重 crate 列表
-    CHANGED_CRATES=$(echo "$CHANGED_CRATES" | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' ')
+    CHANGED_CRATES=$(echo "$CHANGED_CRATES" | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' ' || true)
     echo "[codecov] changed crates: ${CHANGED_CRATES}"
     for crate in $CHANGED_CRATES; do
-      modules=$(echo "${CRATE_MODULES[$crate]:-}" | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' ')
+      modules=$(echo "${CRATE_MODULES[$crate]:-}" | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' ' || true)
       echo "[codecov]   $crate: modules=[$modules]"
     done
   fi
@@ -500,7 +500,7 @@ elif [ -n "$CHANGED_CRATES" ]; then
   echo "[codecov] file-level incremental mode"
   CARGO_TEST_CMDS=""
   for crate in $CHANGED_CRATES; do
-    modules=$(echo "${CRATE_MODULES[$crate]:-}" | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' ')
+    modules=$(echo "${CRATE_MODULES[$crate]:-}" | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' ' || true)
     if [ -n "$modules" ]; then
       cmd="cargo test --no-fail-fast --tests -p $crate -- $modules --test-threads=1"
     else
