@@ -910,4 +910,372 @@ mod tests {
             "value-b"
         );
     }
+
+    /// Seed the in-process cache directly, so tests do not need network access
+    /// to Pod Identity / DEW CSMS.
+    async fn seed_cached_secret(secret_name: &str, value: &str) {
+        secret_cache().lock().await.insert(
+            secret_name.to_string(),
+            CachedSecret {
+                value: value.to_string(),
+                fetched_at: Instant::now(),
+            },
+        );
+    }
+
+    /// Unset (or empty) `LAKEBASE_PROXY_TLS_KEY_SECRET_NAME` keeps the legacy
+    /// `--tls-key` file path: no CSMS lookup is attempted.
+    #[tokio::test]
+    async fn resolve_proxy_tls_private_key_returns_none_when_unset() {
+        // SAFETY: CI runs lakebase_csms tests with --test-threads=1; no other
+        // test reads this env var concurrently.
+        unsafe {
+            std::env::remove_var(PROXY_TLS_KEY_SECRET_NAME_ENV);
+            std::env::remove_var(PROXY_TLS_KEY_SECRET_KEY_ENV);
+        }
+        assert!(resolve_proxy_tls_private_key().await.unwrap().is_none());
+
+        // SAFETY: as above.
+        unsafe { std::env::set_var(PROXY_TLS_KEY_SECRET_NAME_ENV, "   ") };
+        assert!(resolve_proxy_tls_private_key().await.unwrap().is_none());
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(PROXY_TLS_KEY_SECRET_NAME_ENV) };
+    }
+
+    /// The DEW generic credential holds a JSON key/value object; the default
+    /// entry name is `key` and escapes in the PEM are resolved.
+    #[tokio::test]
+    async fn resolve_proxy_tls_private_key_extracts_default_key_entry() {
+        let secret_name = "lakebase-test-tls-json";
+        let json = serde_json::json!({ "key": TEST_PEM }).to_string();
+        seed_cached_secret(secret_name, &json).await;
+
+        // SAFETY: CI runs lakebase_csms tests with --test-threads=1.
+        unsafe {
+            std::env::set_var(PROXY_TLS_KEY_SECRET_NAME_ENV, secret_name);
+            std::env::remove_var(PROXY_TLS_KEY_SECRET_KEY_ENV);
+        }
+        let pem = resolve_proxy_tls_private_key()
+            .await
+            .unwrap()
+            .expect("a PEM must be resolved");
+        assert_eq!(pem, TEST_PEM);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(PROXY_TLS_KEY_SECRET_NAME_ENV) };
+    }
+
+    /// A secret whose value is a bare PEM (not JSON) is accepted as-is.
+    #[tokio::test]
+    async fn resolve_proxy_tls_private_key_accepts_bare_pem_value() {
+        let secret_name = "lakebase-test-tls-bare";
+        seed_cached_secret(secret_name, TEST_PEM).await;
+
+        // SAFETY: CI runs lakebase_csms tests with --test-threads=1.
+        unsafe {
+            std::env::set_var(PROXY_TLS_KEY_SECRET_NAME_ENV, secret_name);
+            std::env::remove_var(PROXY_TLS_KEY_SECRET_KEY_ENV);
+        }
+        assert_eq!(
+            resolve_proxy_tls_private_key().await.unwrap().as_deref(),
+            Some(TEST_PEM)
+        );
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(PROXY_TLS_KEY_SECRET_NAME_ENV) };
+    }
+
+    /// `LAKEBASE_PROXY_TLS_KEY_SECRET_KEY` selects another JSON entry name.
+    #[tokio::test]
+    async fn resolve_proxy_tls_private_key_honours_custom_entry_name() {
+        let secret_name = "lakebase-test-tls-custom-key";
+        let json = serde_json::json!({ "pem": TEST_PEM }).to_string();
+        seed_cached_secret(secret_name, &json).await;
+
+        // SAFETY: CI runs lakebase_csms tests with --test-threads=1.
+        unsafe {
+            std::env::set_var(PROXY_TLS_KEY_SECRET_NAME_ENV, secret_name);
+            std::env::set_var(PROXY_TLS_KEY_SECRET_KEY_ENV, "pem");
+        }
+        assert_eq!(
+            resolve_proxy_tls_private_key().await.unwrap().as_deref(),
+            Some(TEST_PEM)
+        );
+        // SAFETY: as above.
+        unsafe {
+            std::env::remove_var(PROXY_TLS_KEY_SECRET_NAME_ENV);
+            std::env::remove_var(PROXY_TLS_KEY_SECRET_KEY_ENV);
+        }
+    }
+
+    /// Missing JSON entry, non-PEM JSON value and non-PEM bare value are all
+    /// errors rather than silent fallbacks.
+    #[tokio::test]
+    async fn resolve_proxy_tls_private_key_rejects_invalid_secret_values() {
+        let secret_name = "lakebase-test-tls-missing-entry";
+        seed_cached_secret(secret_name, r#"{"other":"x"}"#).await;
+
+        // SAFETY: CI runs lakebase_csms tests with --test-threads=1.
+        unsafe {
+            std::env::set_var(PROXY_TLS_KEY_SECRET_NAME_ENV, secret_name);
+            std::env::remove_var(PROXY_TLS_KEY_SECRET_KEY_ENV);
+        }
+        assert!(resolve_proxy_tls_private_key().await.is_err());
+
+        // JSON entry exists but is not a PEM.
+        seed_cached_secret(secret_name, r#"{"key":"hunter2"}"#).await;
+        assert!(resolve_proxy_tls_private_key().await.is_err());
+
+        // Bare value is not a PEM either.
+        let bare = "lakebase-test-tls-not-pem";
+        seed_cached_secret(bare, "hunter2").await;
+        // SAFETY: as above.
+        unsafe { std::env::set_var(PROXY_TLS_KEY_SECRET_NAME_ENV, bare) };
+        assert!(resolve_proxy_tls_private_key().await.is_err());
+
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(PROXY_TLS_KEY_SECRET_NAME_ENV) };
+    }
+
+    /// `invalidate_cache` drops every cached secret so the next fetch goes back
+    /// to CSMS (used after a failed connection with a stale password).
+    #[tokio::test]
+    async fn invalidate_cache_drops_every_cached_secret() {
+        seed_cached_secret("lakebase-test-invalidate", "value").await;
+        invalidate_cache();
+        let cache = secret_cache();
+        assert!(!cache.lock().await.contains_key("lakebase-test-invalidate"));
+    }
+
+    /// `LAKEBASE_CSMS_SECRET_KEY` picks an entry from a JSON key/value secret.
+    #[tokio::test]
+    async fn fetch_credentials_cached_reads_keyed_json_secret() {
+        let secret_name = "lakebase-test-redis-json";
+        seed_cached_secret(secret_name, r#"{"lakebase-redis-pwd":"s3cret-test-value"}"#).await;
+
+        // SAFETY: CI runs lakebase_csms tests with --test-threads=1.
+        unsafe {
+            std::env::set_var(CSMS_SECRET_NAME_ENV, secret_name);
+            std::env::set_var(CSMS_SECRET_KEY_ENV, "lakebase-redis-pwd");
+        }
+        let creds = fetch_credentials_cached().await.unwrap();
+        assert_eq!(creds.password, "s3cret-test-value");
+        assert!(creds.username.is_none());
+        // SAFETY: as above.
+        unsafe {
+            std::env::remove_var(CSMS_SECRET_NAME_ENV);
+            std::env::remove_var(CSMS_SECRET_KEY_ENV);
+        }
+    }
+
+    /// Missing `LAKEBASE_CSMS_SECRET_NAME` is an error naming the env var.
+    #[tokio::test]
+    async fn fetch_credentials_cached_requires_secret_name_env() {
+        // SAFETY: CI runs lakebase_csms tests with --test-threads=1.
+        unsafe { std::env::remove_var(CSMS_SECRET_NAME_ENV) };
+        let err = fetch_credentials_cached()
+            .await
+            .err()
+            .expect("missing env must fail");
+        assert!(format!("{err:#}").contains(CSMS_SECRET_NAME_ENV));
+    }
+
+    /// `resolve_url` rejects templates without `__PASSWORD__` and templates
+    /// with `__USERNAME__` when the secret carries no username.
+    #[tokio::test]
+    async fn resolve_url_rejects_bad_templates() {
+        let secret_name = "lakebase-test-url-plain";
+        seed_cached_secret(secret_name, "s3cret-test-value").await;
+
+        // SAFETY: CI runs lakebase_csms tests with --test-threads=1.
+        unsafe {
+            std::env::set_var(CSMS_SECRET_NAME_ENV, secret_name);
+            std::env::remove_var(CSMS_SECRET_KEY_ENV);
+        }
+        let err = resolve_url("redis://host:6379").await.unwrap_err();
+        assert!(format!("{err:#}").contains("__PASSWORD__"));
+
+        let err = resolve_url("postgresql://__USERNAME__:__PASSWORD__@db/x")
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("__USERNAME__"));
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(CSMS_SECRET_NAME_ENV) };
+    }
+
+    /// Rotation-style JSON (username + password) substitutes both placeholders.
+    #[tokio::test]
+    async fn resolve_url_substitutes_username_from_rotation_secret() {
+        let secret_name = "lakebase-test-url-rotation";
+        seed_cached_secret(
+            secret_name,
+            r#"{"username":"root","password":"s3cret-test-value"}"#,
+        )
+        .await;
+
+        // SAFETY: CI runs lakebase_csms tests with --test-threads=1.
+        unsafe {
+            std::env::set_var(CSMS_SECRET_NAME_ENV, secret_name);
+            std::env::remove_var(CSMS_SECRET_KEY_ENV);
+        }
+        let url = resolve_url("postgresql://__USERNAME__:__PASSWORD__@db/x")
+            .await
+            .unwrap();
+        assert_eq!(url, "postgresql://root:s3cret-test-value@db/x");
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(CSMS_SECRET_NAME_ENV) };
+    }
+
+    /// Malformed JSON and non-string entries are reported as errors.
+    #[test]
+    fn select_json_key_rejects_malformed_and_non_string_values() {
+        assert!(select_json_key("{not json", "key").is_err());
+        assert!(select_json_key(r#"{"key":123}"#, "key").is_err());
+        assert!(select_json_key("{}", "key").is_err());
+        // Leading whitespace is still recognised as a JSON object.
+        assert_eq!(
+            select_json_key(r#"  {"key":"v"}"#, "key")
+                .unwrap()
+                .as_deref(),
+            Some("v")
+        );
+    }
+
+    #[test]
+    fn validate_private_key_pem_accepts_rsa_and_rejects_certificates() {
+        assert!(
+            validate_private_key_pem(
+                "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n",
+                "s",
+            )
+            .is_ok()
+        );
+        assert!(validate_private_key_pem("", "s").is_err());
+        assert!(
+            validate_private_key_pem(
+                "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+                "s",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn base64_decode_roundtrips_and_rejects_garbage() {
+        assert_eq!(base64_decode("aGVsbG8=").unwrap(), b"hello");
+        assert!(base64_decode("not base64!!").is_err());
+    }
+
+    /// Minimal local HTTP server: responds to `responses.len()` requests with
+    /// the given bodies (used to exercise the Pod Identity → CSMS flow offline).
+    fn spawn_mock_http_server(responses: Vec<String>) -> (u16, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let port = listener.local_addr().expect("local addr").port();
+        let handle = std::thread::spawn(move || {
+            for body in responses {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .expect("write response");
+            }
+        });
+        (port, handle)
+    }
+
+    /// Exercises the whole Pod Identity → CSMS fetch path against a local
+    /// mock server (no real DEW / CCE access in unit tests).
+    #[tokio::test]
+    async fn fetch_secret_value_pod_identity_and_csms_flow() {
+        let pod_identity = r#"{"credentials":{"accessKeyId":"lakebase-test-ak","secretAccessKey":"lakebase-test-sk","securityToken":"token","expiration":"2099-01-01T00:00:00Z"}}"#.to_string();
+        let csms = r#"{"version":{"secret_string":"s3cret-test-value"}}"#.to_string();
+        let (port, handle) = spawn_mock_http_server(vec![pod_identity, csms]);
+
+        let token_file =
+            std::env::temp_dir().join(format!("lakebase-test-token-{}", std::process::id()));
+        std::fs::write(&token_file, "dummy-token").expect("write token file");
+
+        // SAFETY: CI runs lakebase_csms tests with --test-threads=1.
+        unsafe {
+            std::env::set_var(
+                "HC_CONTAINER_CREDENTIALS_FULL_URI",
+                format!("http://127.0.0.1:{port}/pod-identity"),
+            );
+            std::env::set_var("HC_CONTAINER_AUTHORIZATION_TOKEN_FILE", &token_file);
+            std::env::set_var(CSMS_ENDPOINT_ENV, format!("http://127.0.0.1:{port}"));
+            std::env::set_var(CSMS_PROJECT_ID_ENV, "0123456789abcdef0123456789abcdef");
+            std::env::set_var(CSMS_REGION_ENV, "cn-north-7");
+            std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+            std::env::set_var("no_proxy", "127.0.0.1,localhost");
+        }
+
+        let value = fetch_secret_value("lakebase-test-mock-secret")
+            .await
+            .unwrap();
+        assert_eq!(value, "s3cret-test-value");
+        handle.join().expect("mock server thread");
+
+        // SAFETY: as above; clean up test environment.
+        unsafe {
+            std::env::remove_var("HC_CONTAINER_CREDENTIALS_FULL_URI");
+            std::env::remove_var("HC_CONTAINER_AUTHORIZATION_TOKEN_FILE");
+            std::env::remove_var(CSMS_ENDPOINT_ENV);
+            std::env::remove_var(CSMS_PROJECT_ID_ENV);
+            std::env::remove_var(CSMS_REGION_ENV);
+            std::env::remove_var("NO_PROXY");
+            std::env::remove_var("no_proxy");
+        }
+        let _ = std::fs::remove_file(&token_file);
+    }
+
+    /// `secret_binary` (base64) is decoded when `secret_string` is absent.
+    #[tokio::test]
+    async fn fetch_secret_value_decodes_binary_secret() {
+        let pod_identity = r#"{"credentials":{"accessKeyId":"lakebase-test-ak","secretAccessKey":"lakebase-test-sk","securityToken":"token","expiration":"2099-01-01T00:00:00Z"}}"#.to_string();
+        // base64("mock-secret") == "bW9jay1zZWNyZXQ="
+        let csms = r#"{"version":{"secret_binary":"bW9jay1zZWNyZXQ="}}"#.to_string();
+        let (port, handle) = spawn_mock_http_server(vec![pod_identity, csms]);
+
+        let token_file =
+            std::env::temp_dir().join(format!("lakebase-test-token-binary-{}", std::process::id()));
+        std::fs::write(&token_file, "dummy-token").expect("write token file");
+
+        // SAFETY: CI runs lakebase_csms tests with --test-threads=1.
+        unsafe {
+            std::env::set_var(
+                "HC_CONTAINER_CREDENTIALS_FULL_URI",
+                format!("http://127.0.0.1:{port}/pod-identity"),
+            );
+            std::env::set_var("HC_CONTAINER_AUTHORIZATION_TOKEN_FILE", &token_file);
+            std::env::set_var(CSMS_ENDPOINT_ENV, format!("http://127.0.0.1:{port}"));
+            std::env::set_var(CSMS_PROJECT_ID_ENV, "0123456789abcdef0123456789abcdef");
+            std::env::set_var(CSMS_REGION_ENV, "cn-north-7");
+            std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+            std::env::set_var("no_proxy", "127.0.0.1,localhost");
+        }
+
+        let value = fetch_secret_value("lakebase-test-mock-binary")
+            .await
+            .unwrap();
+        assert_eq!(value, "mock-secret");
+        handle.join().expect("mock server thread");
+
+        // SAFETY: as above; clean up test environment.
+        unsafe {
+            std::env::remove_var("HC_CONTAINER_CREDENTIALS_FULL_URI");
+            std::env::remove_var("HC_CONTAINER_AUTHORIZATION_TOKEN_FILE");
+            std::env::remove_var(CSMS_ENDPOINT_ENV);
+            std::env::remove_var(CSMS_PROJECT_ID_ENV);
+            std::env::remove_var(CSMS_REGION_ENV);
+            std::env::remove_var("NO_PROXY");
+            std::env::remove_var("no_proxy");
+        }
+        let _ = std::fs::remove_file(&token_file);
+    }
 }
