@@ -1,5 +1,6 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
@@ -9,6 +10,7 @@ use rustls::server::ProducesTickets;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
 use x509_cert::der::{Reader, SliceReader};
+use zeroize::Zeroizing;
 
 use super::{PG_ALPN_PROTOCOL, TlsServerEndPoint};
 
@@ -37,6 +39,46 @@ pub struct TlsConfig {
     pub cert_resolver: Arc<CertResolver>,
 }
 
+/// Where the server certificate's private key comes from.
+///
+/// In the LakeBase deployment the key is not mounted from a Kubernetes Secret:
+/// at startup the proxy fetches it from DEW CSMS and hands it over as
+/// [`TlsKeySource::Inline`], so no plaintext copy of the key exists in the
+/// cluster. `File` keeps the legacy `--tls-key` path for local development and
+/// for the local test config reload.
+pub enum TlsKeySource {
+    /// Read the PEM from a file on disk.
+    File(PathBuf),
+    /// PEM text already in memory (e.g. resolved from DEW CSMS).
+    Inline(Zeroizing<String>),
+}
+
+impl TlsKeySource {
+    /// Construct a file-backed source from anything path-like.
+    pub fn from_file(path: impl AsRef<Path>) -> Self {
+        Self::File(path.as_ref().to_path_buf())
+    }
+
+    /// Description used in error messages. Never includes key material.
+    fn describe(&self) -> String {
+        match self {
+            Self::File(path) => format!("file '{}'", path.display()),
+            Self::Inline(_) => "in-memory key".to_string(),
+        }
+    }
+
+    fn pem_bytes(&self) -> anyhow::Result<Cow<'_, [u8]>> {
+        match self {
+            Self::File(path) => {
+                let bytes = std::fs::read(path)
+                    .with_context(|| format!("Failed to read TLS keys from {}", self.describe()))?;
+                Ok(Cow::Owned(bytes))
+            }
+            Self::Inline(pem) => Ok(Cow::Borrowed(pem.as_bytes())),
+        }
+    }
+}
+
 /// Configure TLS for the main endpoint.
 pub fn configure_tls(
     key_path: &Path,
@@ -44,8 +86,24 @@ pub fn configure_tls(
     certs_dir: Option<&Path>,
     allow_tls_keylogfile: bool,
 ) -> anyhow::Result<TlsConfig> {
+    configure_tls_with_key(
+        &TlsKeySource::from_file(key_path),
+        cert_path,
+        certs_dir,
+        allow_tls_keylogfile,
+    )
+}
+
+/// Configure TLS for the main endpoint, with the private key either read from a
+/// file (`--tls-key`) or supplied in memory (fetched from DEW CSMS at startup).
+pub fn configure_tls_with_key(
+    key: &TlsKeySource,
+    cert_path: &Path,
+    certs_dir: Option<&Path>,
+    allow_tls_keylogfile: bool,
+) -> anyhow::Result<TlsConfig> {
     // add default certificate
-    let mut cert_resolver = CertResolver::parse_new(key_path, cert_path)?;
+    let mut cert_resolver = CertResolver::parse_new(key, cert_path)?;
 
     // add extra certificates
     if let Some(certs_dir) = certs_dir {
@@ -110,8 +168,8 @@ pub struct CertResolver {
 }
 
 impl CertResolver {
-    fn parse_new(key_path: &Path, cert_path: &Path) -> anyhow::Result<Self> {
-        let (priv_key, cert_chain) = parse_key_cert(key_path, cert_path)?;
+    fn parse_new(key: &TlsKeySource, cert_path: &Path) -> anyhow::Result<Self> {
+        let (priv_key, cert_chain) = parse_key_cert(key, cert_path)?;
         Self::new(priv_key, cert_chain)
     }
 
@@ -128,7 +186,8 @@ impl CertResolver {
     }
 
     fn add_cert_path(&mut self, key_path: &Path, cert_path: &Path) -> anyhow::Result<()> {
-        let (priv_key, cert_chain) = parse_key_cert(key_path, cert_path)?;
+        let (priv_key, cert_chain) =
+            parse_key_cert(&TlsKeySource::from_file(key_path), cert_path)?;
         self.add_cert(priv_key, cert_chain)
     }
 
@@ -148,15 +207,14 @@ impl CertResolver {
 }
 
 fn parse_key_cert(
-    key_path: &Path,
+    key: &TlsKeySource,
     cert_path: &Path,
 ) -> anyhow::Result<(PrivateKeyDer<'static>, Vec<CertificateDer<'static>>)> {
     let priv_key = {
-        let key_bytes = std::fs::read(key_path)
-            .with_context(|| format!("Failed to read TLS keys at '{}'", key_path.display()))?;
+        let key_bytes = key.pem_bytes()?;
         rustls_pemfile::private_key(&mut &key_bytes[..])
-            .with_context(|| format!("Failed to parse TLS keys at '{}'", key_path.display()))?
-            .with_context(|| format!("Failed to parse TLS keys at '{}'", key_path.display()))?
+            .with_context(|| format!("Failed to parse TLS keys from {}", key.describe()))?
+            .with_context(|| format!("Failed to parse TLS keys from {}", key.describe()))?
     };
 
     let cert_chain_bytes = std::fs::read(cert_path).context(format!(
@@ -274,6 +332,8 @@ impl CertResolver {
 
 #[cfg(test)]
 mod tests {
+    use zeroize::Zeroizing;
+
     use super::*;
 
     #[test]
@@ -284,5 +344,150 @@ mod tests {
             ticketer.lifetime() > 0,
             "tickets must have a non-zero lifetime"
         );
+    }
+
+    /// Generate a self-signed cert + PKCS#8 key PEM for the TLS tests below.
+    fn self_signed_pem(common_name: &str) -> (String, String) {
+        let key_pair = rcgen::KeyPair::generate().expect("generate key");
+        let mut params =
+            rcgen::CertificateParams::new(vec![common_name.to_owned()]).expect("cert params");
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, common_name);
+        let cert = params.self_signed(&key_pair).expect("self-signed cert");
+        (key_pair.serialize_pem(), cert.pem())
+    }
+
+    fn write_cert(dir: &camino_tempfile::Utf8TempDir, name: &str, pem: &str) -> PathBuf {
+        let path = dir.path().join(name);
+        std::fs::write(path.as_std_path(), pem).expect("write cert");
+        path.into_std_path_buf()
+    }
+
+    /// `TlsKeySource::Inline` (the DEW CSMS path) must build a working TLS
+    /// config with no private key file on disk.
+    #[test]
+    fn configure_tls_with_inline_private_key() {
+        let (key_pem, cert_pem) = self_signed_pem("localhost");
+        let dir = camino_tempfile::tempdir().unwrap();
+        let cert_path = write_cert(&dir, "tls.crt", &cert_pem);
+
+        let tls = configure_tls_with_key(
+            &TlsKeySource::Inline(Zeroizing::new(key_pem)),
+            &cert_path,
+            None,
+            false,
+        )
+        .expect("TLS config from in-memory key");
+        assert!(tls.common_names.contains("localhost"));
+        assert_eq!(
+            tls.pg_config.alpn_protocols,
+            vec![PG_ALPN_PROTOCOL.to_vec()]
+        );
+        assert_eq!(
+            tls.http_config.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+    }
+
+    /// The legacy file-backed path (`--tls-key`) keeps working through both
+    /// `configure_tls` and `configure_tls_with_key`.
+    #[test]
+    fn configure_tls_with_file_private_key() {
+        let (key_pem, cert_pem) = self_signed_pem("localhost");
+        let dir = camino_tempfile::tempdir().unwrap();
+        let key_path = write_cert(&dir, "tls.key", &key_pem);
+        let cert_path = write_cert(&dir, "tls.crt", &cert_pem);
+
+        let tls =
+            configure_tls_with_key(&TlsKeySource::from_file(&key_path), &cert_path, None, false)
+                .expect("TLS config from file key");
+        assert!(tls.common_names.contains("localhost"));
+
+        let tls = configure_tls(&key_path, &cert_path, None, false)
+            .expect("legacy configure_tls must still work");
+        assert!(tls.common_names.contains("localhost"));
+    }
+
+    /// A non-PEM in-memory key must fail without echoing key material.
+    #[test]
+    fn configure_tls_rejects_invalid_inline_key() {
+        let (_key_pem, cert_pem) = self_signed_pem("localhost");
+        let dir = camino_tempfile::tempdir().unwrap();
+        let cert_path = write_cert(&dir, "tls.crt", &cert_pem);
+
+        let err = configure_tls_with_key(
+            &TlsKeySource::Inline(Zeroizing::new("SUPER-SECRET-GARBAGE".to_string())),
+            &cert_path,
+            None,
+            false,
+        )
+        .err()
+        .expect("a non-PEM key must be rejected");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("in-memory key"), "unexpected error: {msg}");
+        assert!(!msg.contains("SUPER-SECRET-GARBAGE"));
+    }
+
+    /// Missing key file is reported with the path, never the key contents.
+    #[test]
+    fn configure_tls_reports_missing_key_file() {
+        let (_key_pem, cert_pem) = self_signed_pem("localhost");
+        let dir = camino_tempfile::tempdir().unwrap();
+        let cert_path = write_cert(&dir, "tls.crt", &cert_pem);
+        let missing_key = dir.path().join("missing.key").into_std_path_buf();
+
+        let err = configure_tls_with_key(
+            &TlsKeySource::from_file(&missing_key),
+            &cert_path,
+            None,
+            false,
+        )
+        .err()
+        .expect("a missing key file must be rejected");
+        assert!(format!("{err:#}").contains("Failed to read TLS keys from file"));
+    }
+
+    /// `describe()` identifies the source without leaking key material.
+    #[test]
+    fn tls_key_source_describe_never_leaks_key_material() {
+        let file = TlsKeySource::from_file("/etc/lakebase-proxy/tls/tls.key");
+        assert_eq!(file.describe(), "file '/etc/lakebase-proxy/tls/tls.key'");
+        match file {
+            TlsKeySource::File(path) => {
+                assert_eq!(path, PathBuf::from("/etc/lakebase-proxy/tls/tls.key"));
+            }
+            TlsKeySource::Inline(_) => panic!("from_file must produce a File source"),
+        }
+
+        let inline = TlsKeySource::Inline(Zeroizing::new("SUPER-SECRET-MATERIAL".to_string()));
+        let described = inline.describe();
+        assert_eq!(described, "in-memory key");
+        assert!(!described.contains("SUPER-SECRET"));
+    }
+
+    /// `certs_dir` extra certificates still load (and go through the file
+    /// source).
+    #[test]
+    fn configure_tls_loads_extra_certs_from_certs_dir() {
+        let (key_pem, cert_pem) = self_signed_pem("localhost");
+        let (extra_key, extra_cert) = self_signed_pem("extra.example");
+        let dir = camino_tempfile::tempdir().unwrap();
+        let cert_path = write_cert(&dir, "tls.crt", &cert_pem);
+
+        let extra_dir = dir.path().join("extra");
+        std::fs::create_dir_all(extra_dir.as_std_path()).unwrap();
+        std::fs::write(extra_dir.join("tls.key").as_std_path(), extra_key).unwrap();
+        std::fs::write(extra_dir.join("tls.crt").as_std_path(), extra_cert).unwrap();
+
+        let tls = configure_tls_with_key(
+            &TlsKeySource::Inline(Zeroizing::new(key_pem)),
+            &cert_path,
+            Some(dir.path().as_std_path()),
+            false,
+        )
+        .expect("TLS config with extra certs");
+        assert!(tls.common_names.contains("localhost"));
+        assert!(tls.common_names.contains("extra.example"));
     }
 }

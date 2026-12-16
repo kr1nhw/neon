@@ -5,9 +5,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(any(test, feature = "testing"))]
-use anyhow::Context;
-use anyhow::{bail, ensure};
+use anyhow::{Context, bail, ensure};
 use arc_swap::ArcSwapOption;
 #[cfg(any(test, feature = "testing"))]
 use camino::Utf8PathBuf;
@@ -23,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use utils::sentry_init::init_sentry;
 use utils::{project_build_tag, project_git_version};
+use zeroize::Zeroizing;
 
 use crate::admission::AdmissionConfig;
 use crate::admission::runtime::AdmissionRuntime;
@@ -775,6 +774,59 @@ pub async fn run() -> anyhow::Result<()> {
     match maintenance {}
 }
 
+/// Resolve the server TLS private key: `--tls-key` when given, otherwise (and
+/// only when a server certificate is configured) the PEM fetched from DEW
+/// CSMS (`LAKEBASE_PROXY_TLS_KEY_SECRET_NAME`, entry `LAKEBASE_PROXY_TLS_KEY_SECRET_KEY`,
+/// default `key`), so the private key never needs to be mounted from a
+/// Kubernetes Secret.
+async fn resolve_tls_key_source(
+    args: &ProxyCliArgs,
+) -> anyhow::Result<Option<config::TlsKeySource>> {
+    if let Some(path) = &args.tls_key {
+        return Ok(Some(config::TlsKeySource::File(path.clone())));
+    }
+    if args.tls_cert.is_none() {
+        // No server TLS configured at all.
+        return Ok(None);
+    }
+
+    let pem = lakebase_csms::resolve_proxy_tls_private_key()
+        .await
+        .context("failed to resolve the TLS private key from DEW CSMS")?;
+    Ok(Some(tls_key_source_from_resolved(pem)?))
+}
+
+/// Turn the CSMS-resolved PEM into a [`TlsKeySource`]. A missing secret is an
+/// error when `--tls-cert` is set: the proxy never starts with an incomplete
+/// TLS configuration.
+fn tls_key_source_from_resolved(pem: Option<String>) -> anyhow::Result<config::TlsKeySource> {
+    let pem = pem.context(
+        "--tls-cert is set but no TLS private key is available: pass --tls-key, or set \
+         LAKEBASE_PROXY_TLS_KEY_SECRET_NAME (and LAKEBASE_PROXY_TLS_KEY_SECRET_KEY) to fetch \
+         it from DEW CSMS",
+    )?;
+    info!(
+        "resolved TLS private key from DEW CSMS (length={})",
+        pem.len()
+    );
+    Ok(config::TlsKeySource::Inline(Zeroizing::new(pem)))
+}
+
+/// Build the main endpoint TLS configuration, if TLS is configured at all.
+async fn build_tls_config(args: &ProxyCliArgs) -> anyhow::Result<Option<config::TlsConfig>> {
+    let tls_key = resolve_tls_key_source(args).await?;
+    match (&tls_key, &args.tls_cert) {
+        (Some(key), Some(cert_path)) => Ok(Some(config::configure_tls_with_key(
+            key,
+            cert_path,
+            args.certs_dir.as_deref(),
+            args.allow_tls_keylogfile,
+        )?)),
+        (None, None) => Ok(None),
+        _ => bail!("either both or neither tls-key and tls-cert must be specified"),
+    }
+}
+
 /// ProxyConfig is created at proxy startup, and lives forever.
 async fn build_config(
     args: &ProxyCliArgs,
@@ -788,16 +840,7 @@ async fn build_config(
         .set(thread_pool.metrics.clone())
         .ok();
 
-    let tls_config = match (&args.tls_key, &args.tls_cert) {
-        (Some(key_path), Some(cert_path)) => Some(config::configure_tls(
-            key_path,
-            cert_path,
-            args.certs_dir.as_deref(),
-            args.allow_tls_keylogfile,
-        )?),
-        (None, None) => None,
-        _ => bail!("either both or neither tls-key and tls-cert must be specified"),
-    };
+    let tls_config = build_tls_config(args).await?;
     let tls_config = ArcSwapOption::from(tls_config.map(Arc::new));
 
     let backup_metric_collection_config = config::MetricBackupCollectionConfig {
@@ -1435,6 +1478,120 @@ mod tests {
         )
         .unwrap();
         assert_eq!(url.as_str(), "https://other-jobserver:8080/");
+    }
+
+    /// `--tls-key` must win: the file source is returned without touching CSMS.
+    #[tokio::test]
+    async fn resolve_tls_key_source_prefers_tls_key_flag() {
+        let args = super::ProxyCliArgs::parse_from([
+            "proxy",
+            "--tls-key",
+            "/tmp/example.key",
+            "--tls-cert",
+            "/tmp/example.crt",
+        ]);
+        let src = super::resolve_tls_key_source(&args)
+            .await
+            .unwrap()
+            .expect("file key source");
+        match src {
+            crate::config::TlsKeySource::File(path) => {
+                assert_eq!(path, std::path::PathBuf::from("/tmp/example.key"));
+            }
+            _ => panic!("--tls-key must produce a file source"),
+        }
+    }
+
+    /// No TLS flags at all: TLS stays disabled.
+    #[tokio::test]
+    async fn resolve_tls_key_source_is_none_without_tls_cert() {
+        let args = super::ProxyCliArgs::parse_from(["proxy"]);
+        assert!(
+            super::resolve_tls_key_source(&args)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// `--tls-cert` without `--tls-key` requires the CSMS secret name; without
+    /// it the proxy fails fast instead of starting with a broken TLS setup.
+    #[tokio::test]
+    async fn resolve_tls_key_source_errors_when_cert_without_key_and_no_csms_env() {
+        // SAFETY: CI runs proxy tests with --test-threads=1.
+        unsafe { std::env::remove_var(lakebase_csms::PROXY_TLS_KEY_SECRET_NAME_ENV) };
+        let args = super::ProxyCliArgs::parse_from(["proxy", "--tls-cert", "/tmp/example.crt"]);
+        let err = super::resolve_tls_key_source(&args)
+            .await
+            .err()
+            .expect("missing TLS key must fail");
+        assert!(format!("{err:#}").contains("no TLS private key is available"));
+    }
+
+    #[test]
+    fn tls_key_source_from_resolved_builds_inline_source() {
+        let pem = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
+        let src = super::tls_key_source_from_resolved(Some(pem.to_string())).unwrap();
+        match src {
+            crate::config::TlsKeySource::Inline(value) => assert_eq!(value.as_str(), pem),
+            _ => panic!("expected an in-memory key source"),
+        }
+    }
+
+    #[test]
+    fn tls_key_source_from_resolved_errors_on_missing_pem() {
+        let err = super::tls_key_source_from_resolved(None)
+            .err()
+            .expect("missing pem must fail");
+        assert!(format!("{err:#}").contains("no TLS private key is available"));
+    }
+
+    /// A complete TLS configuration (`--tls-key` + `--tls-cert`) builds and
+    /// exposes the certificate CN for SNI resolution.
+    #[tokio::test]
+    async fn build_tls_config_accepts_file_key_and_cert() {
+        let dir = camino_tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("tls.key");
+        let cert_path = dir.path().join("tls.crt");
+        let key_pair = rcgen::KeyPair::generate().expect("generate key");
+        let mut params =
+            rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("params");
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "localhost");
+        let cert = params.self_signed(&key_pair).expect("self-signed cert");
+        std::fs::write(key_path.as_std_path(), key_pair.serialize_pem()).unwrap();
+        std::fs::write(cert_path.as_std_path(), cert.pem()).unwrap();
+
+        let args = super::ProxyCliArgs::parse_from([
+            "proxy",
+            "--tls-key",
+            key_path.as_str(),
+            "--tls-cert",
+            cert_path.as_str(),
+        ]);
+        let tls = super::build_tls_config(&args)
+            .await
+            .unwrap()
+            .expect("TLS config");
+        assert!(tls.common_names.contains("localhost"));
+    }
+
+    #[tokio::test]
+    async fn build_tls_config_none_without_tls_args() {
+        let args = super::ProxyCliArgs::parse_from(["proxy"]);
+        assert!(super::build_tls_config(&args).await.unwrap().is_none());
+    }
+
+    /// `--tls-key` alone (no `--tls-cert`) keeps the original mutual-exclusion
+    /// error intact.
+    #[tokio::test]
+    async fn build_tls_config_errors_when_only_tls_key_given() {
+        let args = super::ProxyCliArgs::parse_from(["proxy", "--tls-key", "/tmp/example.key"]);
+        let res = super::build_tls_config(&args).await;
+        assert!(res.is_err());
+        let err = res.err().expect("must fail");
+        assert!(format!("{err:#}").contains("either both or neither tls-key and tls-cert"));
     }
 }
 
