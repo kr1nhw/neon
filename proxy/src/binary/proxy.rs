@@ -5,9 +5,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(any(test, feature = "testing"))]
-use anyhow::Context;
-use anyhow::{bail, ensure};
+use anyhow::{Context, bail, ensure};
 use arc_swap::ArcSwapOption;
 #[cfg(any(test, feature = "testing"))]
 use camino::Utf8PathBuf;
@@ -23,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use utils::sentry_init::init_sentry;
 use utils::{project_build_tag, project_git_version};
+use zeroize::Zeroizing;
 
 use crate::admission::AdmissionConfig;
 use crate::admission::runtime::AdmissionRuntime;
@@ -775,6 +774,37 @@ pub async fn run() -> anyhow::Result<()> {
     match maintenance {}
 }
 
+/// Resolve the server TLS private key: `--tls-key` when given, otherwise (and
+/// only when a server certificate is configured) the PEM fetched from DEW
+/// CSMS (`LAKEBASE_PROXY_TLS_KEY_SECRET_NAME`, entry `LAKEBASE_PROXY_TLS_KEY_SECRET_KEY`,
+/// default `key`), so the private key never needs to be mounted from a
+/// Kubernetes Secret.
+async fn resolve_tls_key_source(
+    args: &ProxyCliArgs,
+) -> anyhow::Result<Option<config::TlsKeySource>> {
+    if let Some(path) = &args.tls_key {
+        return Ok(Some(config::TlsKeySource::File(path.clone())));
+    }
+    if args.tls_cert.is_none() {
+        // No server TLS configured at all.
+        return Ok(None);
+    }
+
+    let pem = lakebase_csms::resolve_proxy_tls_private_key()
+        .await
+        .context("failed to resolve the TLS private key from DEW CSMS")?
+        .context(
+            "--tls-cert is set but no TLS private key is available: pass --tls-key, or set \
+             LAKEBASE_PROXY_TLS_KEY_SECRET_NAME (and LAKEBASE_PROXY_TLS_KEY_SECRET_KEY) to fetch \
+             it from DEW CSMS",
+        )?;
+    info!(
+        "resolved TLS private key from DEW CSMS (length={})",
+        pem.len()
+    );
+    Ok(Some(config::TlsKeySource::Inline(Zeroizing::new(pem))))
+}
+
 /// ProxyConfig is created at proxy startup, and lives forever.
 async fn build_config(
     args: &ProxyCliArgs,
@@ -788,9 +818,10 @@ async fn build_config(
         .set(thread_pool.metrics.clone())
         .ok();
 
-    let tls_config = match (&args.tls_key, &args.tls_cert) {
-        (Some(key_path), Some(cert_path)) => Some(config::configure_tls(
-            key_path,
+    let tls_key = resolve_tls_key_source(args).await?;
+    let tls_config = match (&tls_key, &args.tls_cert) {
+        (Some(key), Some(cert_path)) => Some(config::configure_tls_with_key(
+            key,
             cert_path,
             args.certs_dir.as_deref(),
             args.allow_tls_keylogfile,

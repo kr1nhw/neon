@@ -24,7 +24,9 @@ use crate::serverless::GlobalConnPoolOptions;
 use crate::serverless::cancel_set::CancelSet;
 #[cfg(feature = "rest_broker")]
 use crate::serverless::rest::DbSchemaCache;
-pub use crate::tls::server_config::{TlsConfig, configure_tls};
+pub use crate::tls::server_config::{
+    TlsConfig, TlsKeySource, configure_tls, configure_tls_with_key,
+};
 use crate::types::{Host, RoleName};
 
 pub struct ProxyConfig {

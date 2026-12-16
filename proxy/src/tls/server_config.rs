@@ -1,5 +1,6 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
@@ -9,6 +10,7 @@ use rustls::server::ProducesTickets;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
 use x509_cert::der::{Reader, SliceReader};
+use zeroize::Zeroizing;
 
 use super::{PG_ALPN_PROTOCOL, TlsServerEndPoint};
 
@@ -37,6 +39,46 @@ pub struct TlsConfig {
     pub cert_resolver: Arc<CertResolver>,
 }
 
+/// Where the server certificate's private key comes from.
+///
+/// In the LakeBase deployment the key is not mounted from a Kubernetes Secret:
+/// at startup the proxy fetches it from DEW CSMS and hands it over as
+/// [`TlsKeySource::Inline`], so no plaintext copy of the key exists in the
+/// cluster. `File` keeps the legacy `--tls-key` path for local development and
+/// for the local test config reload.
+pub enum TlsKeySource {
+    /// Read the PEM from a file on disk.
+    File(PathBuf),
+    /// PEM text already in memory (e.g. resolved from DEW CSMS).
+    Inline(Zeroizing<String>),
+}
+
+impl TlsKeySource {
+    /// Construct a file-backed source from anything path-like.
+    pub fn from_file(path: impl AsRef<Path>) -> Self {
+        Self::File(path.as_ref().to_path_buf())
+    }
+
+    /// Description used in error messages. Never includes key material.
+    fn describe(&self) -> String {
+        match self {
+            Self::File(path) => format!("file '{}'", path.display()),
+            Self::Inline(_) => "in-memory key".to_string(),
+        }
+    }
+
+    fn pem_bytes(&self) -> anyhow::Result<Cow<'_, [u8]>> {
+        match self {
+            Self::File(path) => {
+                let bytes = std::fs::read(path)
+                    .with_context(|| format!("Failed to read TLS keys from {}", self.describe()))?;
+                Ok(Cow::Owned(bytes))
+            }
+            Self::Inline(pem) => Ok(Cow::Borrowed(pem.as_bytes())),
+        }
+    }
+}
+
 /// Configure TLS for the main endpoint.
 pub fn configure_tls(
     key_path: &Path,
@@ -44,8 +86,24 @@ pub fn configure_tls(
     certs_dir: Option<&Path>,
     allow_tls_keylogfile: bool,
 ) -> anyhow::Result<TlsConfig> {
+    configure_tls_with_key(
+        &TlsKeySource::from_file(key_path),
+        cert_path,
+        certs_dir,
+        allow_tls_keylogfile,
+    )
+}
+
+/// Configure TLS for the main endpoint, with the private key either read from a
+/// file (`--tls-key`) or supplied in memory (fetched from DEW CSMS at startup).
+pub fn configure_tls_with_key(
+    key: &TlsKeySource,
+    cert_path: &Path,
+    certs_dir: Option<&Path>,
+    allow_tls_keylogfile: bool,
+) -> anyhow::Result<TlsConfig> {
     // add default certificate
-    let mut cert_resolver = CertResolver::parse_new(key_path, cert_path)?;
+    let mut cert_resolver = CertResolver::parse_new(key, cert_path)?;
 
     // add extra certificates
     if let Some(certs_dir) = certs_dir {
@@ -110,8 +168,8 @@ pub struct CertResolver {
 }
 
 impl CertResolver {
-    fn parse_new(key_path: &Path, cert_path: &Path) -> anyhow::Result<Self> {
-        let (priv_key, cert_chain) = parse_key_cert(key_path, cert_path)?;
+    fn parse_new(key: &TlsKeySource, cert_path: &Path) -> anyhow::Result<Self> {
+        let (priv_key, cert_chain) = parse_key_cert(key, cert_path)?;
         Self::new(priv_key, cert_chain)
     }
 
@@ -128,7 +186,8 @@ impl CertResolver {
     }
 
     fn add_cert_path(&mut self, key_path: &Path, cert_path: &Path) -> anyhow::Result<()> {
-        let (priv_key, cert_chain) = parse_key_cert(key_path, cert_path)?;
+        let (priv_key, cert_chain) =
+            parse_key_cert(&TlsKeySource::from_file(key_path), cert_path)?;
         self.add_cert(priv_key, cert_chain)
     }
 
@@ -148,15 +207,14 @@ impl CertResolver {
 }
 
 fn parse_key_cert(
-    key_path: &Path,
+    key: &TlsKeySource,
     cert_path: &Path,
 ) -> anyhow::Result<(PrivateKeyDer<'static>, Vec<CertificateDer<'static>>)> {
     let priv_key = {
-        let key_bytes = std::fs::read(key_path)
-            .with_context(|| format!("Failed to read TLS keys at '{}'", key_path.display()))?;
+        let key_bytes = key.pem_bytes()?;
         rustls_pemfile::private_key(&mut &key_bytes[..])
-            .with_context(|| format!("Failed to parse TLS keys at '{}'", key_path.display()))?
-            .with_context(|| format!("Failed to parse TLS keys at '{}'", key_path.display()))?
+            .with_context(|| format!("Failed to parse TLS keys from {}", key.describe()))?
+            .with_context(|| format!("Failed to parse TLS keys from {}", key.describe()))?
     };
 
     let cert_chain_bytes = std::fs::read(cert_path).context(format!(

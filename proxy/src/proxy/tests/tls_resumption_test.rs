@@ -21,7 +21,10 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::tls::PG_ALPN_PROTOCOL;
-use crate::tls::server_config::{TLS_SESSION_CACHE_ENTRIES, configure_tls, new_session_ticketer};
+use crate::tls::server_config::{
+    TLS_SESSION_CACHE_ENTRIES, TlsKeySource, configure_tls, configure_tls_with_key,
+    new_session_ticketer,
+};
 
 /// 一个临时自签证书目录，析构时清理。
 struct TempCerts {
@@ -65,6 +68,18 @@ impl TempCerts {
     fn tls_config(&self) -> crate::tls::server_config::TlsConfig {
         configure_tls(&self.key, &self.cert, None, false)
             .expect("failed to configure TLS with a valid cert/key pair")
+    }
+
+    /// 私钥以内存 PEM 给出（DEW CSMS 路径）也必须能装配 TLS。
+    fn tls_config_inline(&self) -> crate::tls::server_config::TlsConfig {
+        let pem = std::fs::read_to_string(&self.key).expect("failed to read key");
+        configure_tls_with_key(
+            &TlsKeySource::Inline(zeroize::Zeroizing::new(pem)),
+            &self.cert,
+            None,
+            false,
+        )
+        .expect("failed to configure TLS with an in-memory key")
     }
 }
 
@@ -200,4 +215,36 @@ fn configure_tls_keeps_alpn_split_and_common_names() {
         "unexpected common names: {:?}",
         tls.common_names
     );
+}
+
+// ------------------------------------------------------ 私钥来源：内存 PEM（CSMS）
+
+#[test]
+fn configure_tls_accepts_in_memory_private_key() {
+    // DEW CSMS 取回的 PEM 直接以内存形式交给 rustls，不落盘；
+    // 与文件来源走同一条装配路径，CN / ALPN 必须一致。
+    let certs = TempCerts::new();
+    let tls = certs.tls_config_inline();
+
+    assert_eq!(
+        tls.pg_config.alpn_protocols,
+        vec![PG_ALPN_PROTOCOL.to_vec()]
+    );
+    assert!(
+        tls.common_names.contains("localhost"),
+        "unexpected common names: {:?}",
+        tls.common_names
+    );
+}
+
+#[test]
+fn configure_tls_rejects_garbage_in_memory_key() {
+    let certs = TempCerts::new();
+    let res = configure_tls_with_key(
+        &TlsKeySource::Inline(zeroize::Zeroizing::new("not-a-pem".to_string())),
+        &certs.cert,
+        None,
+        false,
+    );
+    assert!(res.is_err(), "a non-PEM in-memory key must be rejected");
 }

@@ -1,9 +1,15 @@
-//! LakeBase CSMS integration: fetch the RDS password from Huawei Cloud DEW
-//! CSMS using CCE Pod Identity temporary credentials, so the password never
-//! appears in plaintext in the deployment YAML.
+//! LakeBase CSMS integration: fetch secrets (the RDS/Redis password and the
+//! proxy's TLS private key) from Huawei Cloud DEW CSMS using CCE Pod Identity
+//! temporary credentials, so they never appear in plaintext in the deployment
+//! YAML.
 //!
-//! Flow: Pod Identity → temporary AK/SK → CSMS REST API → password (in memory
-//! only) → substitute into `LAKEBASE_DB_URL_TEMPLATE`.
+//! Flow: Pod Identity → temporary AK/SK → CSMS REST API → secret value (in
+//! memory only) → substitute into a URL template (`LAKEBASE_DB_URL_TEMPLATE`,
+//! `LAKEBASE_REDIS_URL_TEMPLATE`) or hand to the TLS stack.
+//!
+//! DEW stores the secret encrypted with a KMS key on its own side and returns
+//! the plaintext to an authorised caller, so there is no client-side
+//! decryption here — the caller only selects the wanted entry of the secret.
 
 use anyhow::{Context, anyhow};
 use hmac::{Hmac, Mac};
@@ -11,6 +17,7 @@ use once_cell::sync::OnceCell;
 use reqwest::header::AUTHORIZATION;
 use serde::Deserialize;
 use sha2::Sha256;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -33,6 +40,20 @@ pub const CSMS_ENDPOINT_ENV: &str = "LAKEBASE_CSMS_ENDPOINT";
 /// value is parsed as a JSON object and this key is used as the password.
 /// Needed for CSMS "key/value" secrets such as `{"lakebase-redis-pwd":"..."}`.
 pub const CSMS_SECRET_KEY_ENV: &str = "LAKEBASE_CSMS_SECRET_KEY";
+/// Environment variable naming the CSMS secret that holds the proxy's TLS
+/// private key. The DEW credential is a generic (key/value) one whose
+/// `secret_string` is a JSON object, e.g. the `lakebase_proxy_tls_pwd`
+/// credential: `{"key":"-----BEGIN PRIVATE KEY-----\n..."}`.
+///
+/// When unset (or empty) the proxy keeps using `--tls-key` from disk, so
+/// existing deployments are unaffected.
+pub const PROXY_TLS_KEY_SECRET_NAME_ENV: &str = "LAKEBASE_PROXY_TLS_KEY_SECRET_NAME";
+/// Optional entry name inside the JSON `secret_string` of the proxy TLS
+/// secret. Defaults to `key`, the entry name DEW shows for its key/value
+/// credentials.
+pub const PROXY_TLS_KEY_SECRET_KEY_ENV: &str = "LAKEBASE_PROXY_TLS_KEY_SECRET_KEY";
+/// Default entry name inside the proxy TLS secret.
+const PROXY_TLS_KEY_DEFAULT_SECRET_KEY: &str = "key";
 
 /// How long a cached password is considered fresh before re-fetching from CSMS.
 /// RDS passwords rotate on the order of hours to days; 5 minutes balances CSMS
@@ -137,20 +158,11 @@ fn extract_credentials_with_key(
     key: Option<&str>,
 ) -> anyhow::Result<ExtractedCredentials> {
     if let Some(key) = key {
-        let parsed: serde_json::Value = serde_json::from_str(secret_value)
-            .with_context(|| format!("CSMS secret is not a JSON object (expected key '{key}')"))?;
-        let selected = parsed
-            .get(key)
-            .ok_or_else(|| anyhow!("CSMS secret does not contain key '{key}'"))?;
-        let password = selected
-            .as_str()
-            .ok_or_else(|| anyhow!("CSMS secret key '{key}' is not a string"))?;
-        if password.is_empty() {
-            return Err(anyhow!("CSMS secret key '{key}' is empty"));
-        }
+        let password = select_json_key(secret_value, key)?
+            .ok_or_else(|| anyhow!("CSMS secret is not a JSON object (expected key '{key}')"))?;
         return Ok(ExtractedCredentials {
             username: None,
-            password: password.to_string(),
+            password,
         });
     }
 
@@ -173,6 +185,30 @@ fn extract_credentials_with_key(
         username: None,
         password: secret_value.to_string(),
     })
+}
+
+/// Select `key` from a CSMS key/value secret value.
+///
+/// DEW generic credentials store their entries as a JSON object, e.g.
+/// `{"key":"-----BEGIN PRIVATE KEY-----\n..."}`. Returns `Ok(None)` when the
+/// value is not a JSON object at all (a bare secret string pasted into the
+/// console); errors when the value *is* an object but has no usable `key`.
+fn select_json_key(secret_value: &str, key: &str) -> anyhow::Result<Option<String>> {
+    if !secret_value.trim_start().starts_with('{') {
+        return Ok(None);
+    }
+    let parsed: serde_json::Value = serde_json::from_str(secret_value)
+        .with_context(|| format!("CSMS secret is not a JSON object (expected key '{key}')"))?;
+    let selected = parsed
+        .get(key)
+        .ok_or_else(|| anyhow!("CSMS secret does not contain key '{key}'"))?;
+    let value = selected
+        .as_str()
+        .ok_or_else(|| anyhow!("CSMS secret key '{key}' is not a string"))?;
+    if value.is_empty() {
+        return Err(anyhow!("CSMS secret key '{key}' is empty"));
+    }
+    Ok(Some(value.to_string()))
 }
 
 /// Exchange the ServiceAccount token for temporary IAM credentials via CCE
@@ -488,20 +524,20 @@ fn base64_decode(input: &str) -> anyhow::Result<Vec<u8>> {
         .with_context(|| "base64 decode failed")
 }
 
-/// A cached credentials entry: the username (optional) + password plus the
-/// instant they were fetched.
-struct CachedCredentials {
-    username: Option<String>,
-    password: String,
+/// A cached raw CSMS secret value (the `secret_string` returned by DEW) plus
+/// the instant it was fetched.
+struct CachedSecret {
+    value: String,
     fetched_at: Instant,
 }
 
-/// Global credentials cache. Initialized lazily on first use; subsequent calls
-/// within [`CSMS_CACHE_TTL`] return the cached credentials without hitting CSMS.
-static CREDENTIALS_CACHE: OnceCell<Arc<Mutex<Option<CachedCredentials>>>> = OnceCell::new();
+/// Process-wide cache of raw CSMS secret values, keyed by secret name.
+/// Initialized lazily on first use; entries younger than [`CSMS_CACHE_TTL`]
+/// are served without hitting CSMS.
+static SECRET_CACHE: OnceCell<Arc<Mutex<HashMap<String, CachedSecret>>>> = OnceCell::new();
 
-fn credentials_cache() -> &'static Arc<Mutex<Option<CachedCredentials>>> {
-    CREDENTIALS_CACHE.get_or_init(|| Arc::new(Mutex::new(None)))
+fn secret_cache() -> &'static Arc<Mutex<HashMap<String, CachedSecret>>> {
+    SECRET_CACHE.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
 }
 
 /// Whether CSMS-based password resolution is enabled. Returns `true` only
@@ -512,39 +548,36 @@ pub fn csms_enabled() -> bool {
     std::env::var(CSMS_SECRET_NAME_ENV).is_ok() && std::env::var(DB_URL_TEMPLATE_ENV).is_ok()
 }
 
-/// Fetch the RDS credentials from CSMS, with a short cache to avoid hitting
-/// the CSMS API on every connection-pool reconnect (the pool reuses
-/// connections aggressively and only reconnects every ~60s, but we still
-/// avoid burst traffic during pool warm-up or mass reconnects).
+/// Fetch the raw value (`secret_string`) of the CSMS secret `secret_name`,
+/// with a short cache to avoid hitting the CSMS API on every connection-pool
+/// reconnect (the pool reuses connections aggressively and only reconnects
+/// every ~60s, but we still avoid burst traffic during pool warm-up or mass
+/// reconnects).
 ///
-/// The cache TTL is [`CSMS_CACHE_TTL`] (5 minutes). This means that after an
-/// RDS password rotation, the storage-controller will pick up the new password
-/// within at most 5 minutes — without a restart. A failed connection attempt
+/// The cache is keyed by secret name and its TTL is [`CSMS_CACHE_TTL`] (5
+/// minutes). Every consumer (RDS/Redis password, proxy TLS private key) goes
+/// through this single entry point, so adding another secret is just another
+/// call — the cache is per secret rather than a single global slot. After an
+/// RDS password rotation the storage-controller picks up the new password
+/// within at most 5 minutes, without a restart; a failed connection attempt
 /// also invalidates the cache immediately (see [`invalidate_cache`]).
 ///
 /// Uses double-checked locking: the lock is released before the (slow) network
-/// calls so concurrent callers are not blocked on each other; the second lock
-/// re-checks the cache before writing so a concurrent refresh that finished
-/// first is not overwritten with stale data.
-pub async fn fetch_credentials_cached() -> anyhow::Result<ExtractedCredentials> {
-    let cache = credentials_cache();
+/// calls so concurrent callers are not blocked on each other.
+pub async fn fetch_secret_value(secret_name: &str) -> anyhow::Result<String> {
+    let cache = secret_cache();
 
     // First check: return immediately if a fresh entry is cached (lock held
     // only for the fast path).
     {
         let guard = cache.lock().await;
-        if let Some(cached) = guard.as_ref() {
+        if let Some(cached) = guard.get(secret_name) {
             let age = cached.fetched_at.elapsed();
             if age < CSMS_CACHE_TTL {
-                return Ok(ExtractedCredentials {
-                    username: cached.username.clone(),
-                    password: cached.password.clone(),
-                });
+                return Ok(cached.value.clone());
             }
             tracing::debug!(
-                "CSMS credentials cache expired (age={:?}, ttl={:?}), refreshing",
-                age,
-                CSMS_CACHE_TTL
+                "CSMS secret cache expired (secret={secret_name}, age={age:?}, ttl={CSMS_CACHE_TTL:?}), refreshing"
             );
         }
     } // lock released here
@@ -552,56 +585,112 @@ pub async fn fetch_credentials_cached() -> anyhow::Result<ExtractedCredentials> 
     // Network calls run without holding the lock, so concurrent callers do
     // not block on each other (worst case: a few parallel CSMS fetches, which
     // is fine at the 5-minute refresh cadence).
-    let secret_name = std::env::var(CSMS_SECRET_NAME_ENV).with_context(|| {
-        format!("{CSMS_SECRET_NAME_ENV} env var is required for CSMS credentials")
-    })?;
-
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
         .context("failed to build HTTP client")?;
 
     let creds = fetch_pod_identity_credentials(&client).await?;
-    let secret_text = fetch_csms_secret(&client, &creds, &secret_name).await?;
-    let secret_key = std::env::var(CSMS_SECRET_KEY_ENV).ok();
-    let extracted = match secret_key.as_deref() {
-        Some(key) => extract_credentials_with_key(&secret_text, Some(key))?,
-        None => extract_credentials(&secret_text)?,
-    };
+    let secret_text = fetch_csms_secret(&client, &creds, secret_name).await?;
 
     // Second check + write under the lock.
     let mut guard = cache.lock().await;
-    *guard = Some(CachedCredentials {
-        username: extracted.username.clone(),
-        password: extracted.password.clone(),
-        fetched_at: Instant::now(),
-    });
-
-    tracing::info!(
-        "Refreshed RDS credentials from CSMS (secret={}, has_username={}, password_len={})",
-        secret_name,
-        extracted.username.is_some(),
-        extracted.password.len()
+    guard.insert(
+        secret_name.to_string(),
+        CachedSecret {
+            value: secret_text.clone(),
+            fetched_at: Instant::now(),
+        },
     );
 
-    Ok(extracted)
+    tracing::info!(
+        "Refreshed CSMS secret (secret={secret_name}, value_len={})",
+        secret_text.len()
+    );
+
+    Ok(secret_text)
 }
 
-/// Drop the cached credentials so the next [`fetch_credentials_cached`] call
+/// Fetch the RDS/Redis credentials from CSMS, extracting the password (and the
+/// username, for rotation-style JSON secrets) from the cached raw secret value
+/// of `LAKEBASE_CSMS_SECRET_NAME` / `LAKEBASE_CSMS_SECRET_KEY`.
+pub async fn fetch_credentials_cached() -> anyhow::Result<ExtractedCredentials> {
+    let secret_name = std::env::var(CSMS_SECRET_NAME_ENV).with_context(|| {
+        format!("{CSMS_SECRET_NAME_ENV} env var is required for CSMS credentials")
+    })?;
+    let secret_text = fetch_secret_value(&secret_name).await?;
+    let secret_key = std::env::var(CSMS_SECRET_KEY_ENV).ok();
+    match secret_key.as_deref() {
+        Some(key) => extract_credentials_with_key(&secret_text, Some(key)),
+        None => extract_credentials(&secret_text),
+    }
+}
+
+/// Drop every cached secret value so the next [`fetch_secret_value`] call
 /// hits the CSMS API again. Used when a connection attempt fails with the
 /// cached password (e.g. RDS password was rotated out from under us):
 /// invalidating forces an immediate re-fetch of the freshest credentials,
 /// mirroring the OBS "fail fast, re-fetch" behaviour.
 pub fn invalidate_cache() {
-    let cache = credentials_cache();
+    let cache = secret_cache();
     if let Ok(mut guard) = cache.try_lock() {
-        *guard = None;
-        tracing::debug!("CSMS credentials cache invalidated");
+        guard.clear();
+        tracing::debug!("CSMS secret cache invalidated");
     } else {
         // The cache is currently being refreshed by another task; clearing is
         // best-effort and will be picked up on the next refresh anyway.
         tracing::debug!("CSMS credentials cache busy, skipping immediate invalidation");
     }
+}
+
+/// Resolve the proxy's TLS private key PEM from DEW CSMS.
+///
+/// Reads the secret named by [`PROXY_TLS_KEY_SECRET_NAME_ENV`] and selects the
+/// entry named by [`PROXY_TLS_KEY_SECRET_KEY_ENV`] (default `key`) from its
+/// JSON key/value `secret_string`; a bare PEM secret value is accepted too.
+/// DEW keeps the secret encrypted at rest with the customer KMS key and hands
+/// the plaintext to an authorised caller, so no client-side decryption is
+/// involved — the PEM is passed to rustls as-is.
+///
+/// Returns `Ok(None)` when no secret name is configured, leaving the proxy on
+/// the legacy `--tls-key` file path.
+pub async fn resolve_proxy_tls_private_key() -> anyhow::Result<Option<String>> {
+    let secret_name = match std::env::var(PROXY_TLS_KEY_SECRET_NAME_ENV) {
+        Ok(v) if !v.trim().is_empty() => v,
+        _ => return Ok(None),
+    };
+    let secret_key = std::env::var(PROXY_TLS_KEY_SECRET_KEY_ENV)
+        .ok()
+        .filter(|k| !k.trim().is_empty())
+        .unwrap_or_else(|| PROXY_TLS_KEY_DEFAULT_SECRET_KEY.to_string());
+
+    let raw = fetch_secret_value(&secret_name).await?;
+    let pem = match select_json_key(&raw, &secret_key)? {
+        Some(value) => value,
+        // Not a JSON object: treat the whole secret value as the PEM itself.
+        None => raw,
+    };
+    validate_private_key_pem(&pem, &secret_name)?;
+    Ok(Some(pem))
+}
+
+/// Sanity-check that a CSMS value looks like an unencrypted PEM private key
+/// before handing it to the TLS stack. Never includes key material in errors.
+fn validate_private_key_pem(pem: &str, secret_name: &str) -> anyhow::Result<()> {
+    let trimmed = pem.trim_start();
+    if !(trimmed.starts_with("-----BEGIN ") && trimmed.contains("PRIVATE KEY")) {
+        return Err(anyhow!(
+            "CSMS secret '{secret_name}' does not hold a PEM private key (length={})",
+            pem.len()
+        ));
+    }
+    if trimmed.contains("ENCRYPTED PRIVATE KEY") {
+        return Err(anyhow!(
+            "CSMS secret '{secret_name}' holds an encrypted private key, which is not supported; \
+             store the unencrypted PKCS#8 PEM (-----BEGIN PRIVATE KEY-----)"
+        ));
+    }
+    Ok(())
 }
 
 /// Resolve the database URL by substituting the latest credentials from CSMS
@@ -724,15 +813,19 @@ mod tests {
     #[tokio::test]
     async fn resolve_database_url_encodes_password() {
         // Bypass the cache/network by seeding it directly.
-        let cache = credentials_cache();
-        *cache.lock().await = Some(CachedCredentials {
-            username: None,
-            password: "s3cret-test-value".to_string(),
-            fetched_at: Instant::now(),
-        });
+        let cache = secret_cache();
+        cache.lock().await.insert(
+            "lakebase-test-secret".to_string(),
+            CachedSecret {
+                value: "s3cret-test-value".to_string(),
+                fetched_at: Instant::now(),
+            },
+        );
 
         // SAFETY: tests are single-threaded; no other thread reads this env var.
         unsafe {
+            std::env::set_var(CSMS_SECRET_NAME_ENV, "lakebase-test-secret");
+            std::env::remove_var(CSMS_SECRET_KEY_ENV);
             std::env::set_var(
                 DB_URL_TEMPLATE_ENV,
                 "postgresql://root:__PASSWORD__@db.lakebase.internal:5432/storage_controller",
@@ -744,6 +837,77 @@ mod tests {
             "postgresql://root:s3cret-test-value@db.lakebase.internal:5432/storage_controller"
         );
         // SAFETY: as above.
-        unsafe { std::env::remove_var(DB_URL_TEMPLATE_ENV) };
+        unsafe {
+            std::env::remove_var(DB_URL_TEMPLATE_ENV);
+            std::env::remove_var(CSMS_SECRET_NAME_ENV);
+        }
+    }
+
+    /// A dummy unencrypted PKCS#8 PEM, as stored in the DEW generic credential
+    /// `lakebase_proxy_tls_pwd` under the entry name `key`.
+    const TEST_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7AgEAAkEA\n-----END PRIVATE KEY-----\n";
+
+    /// The DEW generic credential is a JSON key/value secret: the PEM must come
+    /// out of `{"key": "..."}` with the escapes resolved.
+    #[test]
+    fn select_json_key_picks_the_private_key_entry() {
+        let value = format!(r#"{{"key":{}}}"#, serde_json::to_string(TEST_PEM).unwrap());
+        let selected = select_json_key(&value, "key").unwrap();
+        assert_eq!(selected.as_deref(), Some(TEST_PEM));
+
+        // A bare PEM (not a JSON object) is reported as "not a JSON key".
+        assert_eq!(select_json_key(TEST_PEM, "key").unwrap(), None);
+
+        // A JSON object without the requested entry, or with an empty value,
+        // is an error rather than a silent fallback.
+        assert!(select_json_key(r#"{"other":"x"}"#, "key").is_err());
+        assert!(select_json_key(r#"{"key":""}"#, "key").is_err());
+    }
+
+    #[test]
+    fn validate_private_key_pem_checks_shape_only() {
+        assert!(validate_private_key_pem(TEST_PEM, "lakebase_proxy_tls_pwd").is_ok());
+        // Not a PEM at all.
+        assert!(validate_private_key_pem("hunter2", "lakebase_proxy_tls_pwd").is_err());
+        // Encrypted private keys are rejected: the proxy expects plain PKCS#8.
+        assert!(
+            validate_private_key_pem(
+                "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n",
+                "lakebase_proxy_tls_pwd",
+            )
+            .is_err()
+        );
+    }
+
+    /// The cache is per secret name: a cached secret for one name must not be
+    /// returned for another.
+    #[tokio::test]
+    async fn secret_cache_is_keyed_by_secret_name() {
+        let cache = secret_cache();
+        let mut guard = cache.lock().await;
+        guard.insert(
+            "lakebase-test-secret-a".to_string(),
+            CachedSecret {
+                value: "value-a".to_string(),
+                fetched_at: Instant::now(),
+            },
+        );
+        guard.insert(
+            "lakebase-test-secret-b".to_string(),
+            CachedSecret {
+                value: "value-b".to_string(),
+                fetched_at: Instant::now(),
+            },
+        );
+        drop(guard);
+
+        assert_eq!(
+            fetch_secret_value("lakebase-test-secret-a").await.unwrap(),
+            "value-a"
+        );
+        assert_eq!(
+            fetch_secret_value("lakebase-test-secret-b").await.unwrap(),
+            "value-b"
+        );
     }
 }
