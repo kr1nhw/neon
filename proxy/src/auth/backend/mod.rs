@@ -296,7 +296,7 @@ async fn auth_quirks(
         // prevent malicious probing (possible due to missing protocol steps).
         // This mocked secret will never lead to successful authentication.
         info!("authentication info not found, mocking it");
-        AuthSecret::Scram(scram::ServerSecret::mock(rand::random()))
+        AuthSecret::Scram(jdbc_compatible_mock_scram_secret())
     };
 
     match authenticate_with_secret(
@@ -481,6 +481,14 @@ impl WakeComputeBackend for Backend<'_, ComputeUserInfo> {
     }
 }
 
+fn jdbc_compatible_mock_scram_secret() -> scram::ServerSecret {
+    let mut secret = scram::ServerSecret::mock(rand::random());
+    // PostgreSQL JDBC's SCRAM implementation rejects server-first messages with
+    // iterations < 4096; keep the mocked secret compatible with it (BUG2026121509181).
+    secret.iterations = 4096;
+    secret
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unimplemented, clippy::unwrap_used)]
@@ -514,6 +522,13 @@ mod tests {
     use crate::scram::ServerSecret;
     use crate::scram::threadpool::ThreadPool;
     use crate::stream::{PqStream, Stream};
+
+    #[test]
+    fn mock_scram_secret_uses_jdbc_compatible_iterations() {
+        let secret = super::jdbc_compatible_mock_scram_secret();
+        assert_eq!(secret.iterations, 4096);
+        assert!(secret.doomed);
+    }
 
     /// 认证失败预算的运行时：进程配置取默认值（认证失败预算 10/10/100，退避 100–5000ms）。
     fn admission() -> AdmissionRuntime {
