@@ -212,8 +212,15 @@ fn parse_key_cert(
 ) -> anyhow::Result<(PrivateKeyDer<'static>, Vec<CertificateDer<'static>>)> {
     let priv_key = {
         let key_bytes = key.pem_bytes()?;
+        // The underlying PEM error embeds the (flattened) section label, which
+        // can be key material: drop it and keep only a sanitized message.
         rustls_pemfile::private_key(&mut &key_bytes[..])
-            .with_context(|| format!("Failed to parse TLS keys from {}", key.describe()))?
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Failed to parse TLS keys from {} (invalid PEM encoding)",
+                    key.describe()
+                )
+            })?
             .with_context(|| format!("Failed to parse TLS keys from {}", key.describe()))?
     };
 
@@ -225,9 +232,9 @@ fn parse_key_cert(
     let cert_chain = {
         rustls_pemfile::certs(&mut &cert_chain_bytes[..])
             .try_collect()
-            .with_context(|| {
-                format!(
-                    "Failed to read TLS certificate chain from bytes from file at '{}'.",
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Failed to read TLS certificate chain from bytes from file at '{}' (invalid PEM encoding).",
                     cert_path.display()
                 )
             })?
@@ -388,6 +395,42 @@ mod tests {
             tls.http_config.alpn_protocols,
             vec![b"h2".to_vec(), b"http/1.1".to_vec()]
         );
+    }
+
+    /// A malformed PEM must not echo key material in the error: the online
+    /// incident printed the whole flattened base64 through
+    /// `section end "-----END PRIVATE KEY----- ..." missing`.
+    #[test]
+    fn configure_tls_parse_error_does_not_echo_key_material() {
+        let (key_pem, cert_pem) = self_signed_pem("localhost");
+        let dir = camino_tempfile::tempdir().unwrap();
+        let cert_path = write_cert(&dir, "tls.crt", &cert_pem);
+
+        // Flatten the PEM and drop the END marker: parsing fails and the raw
+        // pem error would otherwise embed the flattened key body as a label.
+        let broken = key_pem
+            .replace('\n', " ")
+            .replace("-----END PRIVATE KEY-----", "");
+        let sample: String = key_pem
+            .lines()
+            .find(|line| !line.starts_with("-----"))
+            .expect("key body line")
+            .chars()
+            .take(16)
+            .collect();
+        assert!(broken.contains(&sample));
+
+        let err = configure_tls_with_key(
+            &TlsKeySource::Inline(Zeroizing::new(broken)),
+            &cert_path,
+            None,
+            false,
+        )
+        .err()
+        .expect("a PEM without an END marker must be rejected");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("in-memory key"), "unexpected error: {msg}");
+        assert!(!msg.contains(&sample), "key material leaked into error: {msg}");
     }
 
     /// The legacy file-backed path (`--tls-key`) keeps working through both
