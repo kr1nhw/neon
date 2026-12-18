@@ -165,22 +165,17 @@ pub(super) fn parse_tls(
     let key = {
         let key_bytes = std::fs::read(key_path).context("TLS key file")?;
 
-        // The underlying PEM error can embed the section label, which is key
-        // material when the PEM was flattened into a single line: drop the
-        // cause so it never reaches the logs.
-        let keys: Vec<_> = rustls_pemfile::pkcs8_private_keys(&mut &key_bytes[..])
-            .map(|parsed| {
-                parsed.map_err(|_| {
-                    anyhow!(
-                        "Failed to read TLS keys at '{}' (invalid PEM encoding)",
-                        key_path.display()
-                    )
-                })
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut keys = rustls_pemfile::pkcs8_private_keys(&mut &key_bytes[..]).collect_vec();
 
         ensure!(keys.len() == 1, "keys.len() = {} (should be 1)", keys.len());
-        PrivateKeyDer::Pkcs8(keys.pop().expect("keys should not be empty"))
+        PrivateKeyDer::Pkcs8(
+            keys.pop()
+                .expect("keys should not be empty")
+                .context(format!(
+                    "Failed to read TLS keys at '{}'",
+                    key_path.display()
+                ))?,
+        )
     };
 
     let cert_chain_bytes = std::fs::read(cert_path).context(format!(
@@ -191,9 +186,9 @@ pub(super) fn parse_tls(
     let cert_chain: Vec<_> = {
         rustls_pemfile::certs(&mut &cert_chain_bytes[..])
             .try_collect()
-            .map_err(|_| {
-                anyhow!(
-                    "Failed to read TLS certificate chain from bytes from file at '{}' (invalid PEM encoding).",
+            .with_context(|| {
+                format!(
+                    "Failed to read TLS certificate chain from bytes from file at '{}'.",
                     cert_path.display()
                 )
             })?
