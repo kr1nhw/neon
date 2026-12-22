@@ -1146,4 +1146,42 @@ mod tests {
 
         assert_json_eq!(actual, expected);
     }
+
+    /// `NEON_LOG_DIRECTORY` drives the optional rolling-file layer: unset means
+    /// no file layer, an uncreatable path is tolerated (stderr only), and a real
+    /// directory gets a daily appender named after the service.
+    #[test]
+    fn maybe_file_layer_follows_the_log_directory_env() {
+        // 1. Nothing configured: no file layer at all.
+        // SAFETY: the variables below are only read by `maybe_file_layer`, and
+        // the test is the only writer; no other thread depends on them.
+        unsafe { std::env::remove_var("NEON_LOG_DIRECTORY") };
+        assert!(maybe_file_layer::<tracing_subscriber::Registry>().is_none());
+
+        let tmp = camino_tempfile::tempdir().expect("temp dir");
+
+        // 2. A configured but uncreatable directory must not break logging: the
+        //    proxy falls back to stderr and keeps serving.
+        let blocker = tmp.path().join("blocker");
+        std::fs::write(&blocker, b"not a directory").expect("write blocker file");
+        let bad_dir = blocker.join("nested");
+        unsafe { std::env::set_var("NEON_LOG_DIRECTORY", bad_dir.as_str()) };
+        assert!(maybe_file_layer::<tracing_subscriber::Registry>().is_none());
+        assert!(!bad_dir.exists(), "the log directory must not be created");
+
+        // 3. A real directory yields a file layer, with the service name taken
+        //    from the environment.
+        let log_dir = tmp.path().join("logs");
+        unsafe { std::env::set_var("NEON_LOG_DIRECTORY", log_dir.as_str()) };
+        unsafe { std::env::set_var("NEON_LOG_SERVICE_NAME", "proxy-test") };
+        assert!(maybe_file_layer::<tracing_subscriber::Registry>().is_some());
+        assert!(log_dir.is_dir(), "the log directory must be created");
+
+        // 4. The service name falls back to `neon` when it is not configured.
+        unsafe { std::env::remove_var("NEON_LOG_SERVICE_NAME") };
+        assert!(maybe_file_layer::<tracing_subscriber::Registry>().is_some());
+
+        // Leave the environment as we found it for the other tests.
+        unsafe { std::env::remove_var("NEON_LOG_DIRECTORY") };
+    }
 }

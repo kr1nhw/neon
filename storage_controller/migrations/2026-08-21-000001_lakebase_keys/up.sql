@@ -15,7 +15,11 @@ CREATE TABLE lakebase_keys (
 
 -- Neon 层 tenant -> LakeBase 层租户映射（数据面解析入口）
 CREATE TABLE tenant_key_mapping (
-    neon_tenant_id     BYTEA       NOT NULL,
+    -- UUID 而非 BYTEA：GaussDB 分布式形态下 BYTEA 不是可 hash 分布类型，
+    -- 以 BYTEA 作主键会导致 CREATE TABLE 直接失败（42809 Column ... is not
+    -- a hash distributable data type）；UUID 是原生可 hash 类型，主键即分布键。
+    -- 集中式（原生 PG / GaussDB 集中式）同样支持 UUID，两侧共用同一份 DDL。
+    neon_tenant_id     UUID        NOT NULL,
     lakebase_tenant_id TEXT        NOT NULL,
     created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (neon_tenant_id)
@@ -26,7 +30,7 @@ CREATE INDEX idx_tenant_key_mapping_lakebase ON tenant_key_mapping (lakebase_ten
 CREATE TABLE key_access_audit (
     id                 BIGSERIAL   PRIMARY KEY,
     lakebase_tenant_id TEXT        NOT NULL,
-    neon_tenant_id     BYTEA,
+    neon_tenant_id     UUID,
     requester          TEXT        NOT NULL,
     action             TEXT        NOT NULL,
     key_version        INTEGER,

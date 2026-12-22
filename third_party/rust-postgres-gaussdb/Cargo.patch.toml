@@ -1,0 +1,17 @@
+# Build-time only fragment of the workspace manifest.
+#
+# Appended to the root Cargo.toml by the build scripts (the Dockerfiles and
+# build_codecov.sh) *after* `.deps/rust-postgres` has been materialized from the approved
+# fork and patched with 0001-gaussdb-sha256-auth.patch:
+#
+#   cat third_party/rust-postgres-gaussdb/Cargo.patch.toml >> Cargo.toml
+#   sed -i '/^\[patch.crates-io\]$/,/^\[/ s|^tokio-postgres = { git = [^}]*}$|tokio-postgres = { path = ".deps/rust-postgres/tokio-postgres" }|' Cargo.toml
+#
+# It must never be merged into the committed Cargo.toml: a clean checkout has no `.deps`
+# directory, and both `cargo` and the lint/CodeCheck jobs run against the bare repository.
+
+[patch."https://codehub-g.huawei.com/opensourcecenter/neondatabase/rust-postgres.git"]
+postgres = { path = ".deps/rust-postgres/postgres" }
+postgres-protocol = { path = ".deps/rust-postgres/postgres-protocol" }
+postgres-types = { path = ".deps/rust-postgres/postgres-types" }
+tokio-postgres = { path = ".deps/rust-postgres/tokio-postgres" }

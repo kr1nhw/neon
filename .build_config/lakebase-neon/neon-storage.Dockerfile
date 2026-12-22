@@ -85,12 +85,27 @@ RUN mkdir -p /home/nonroot/.cargo && \
 # connected box. Redirect their git URLs to local file:// paths so cargo never
 # hits github. crates.io deps still flow through the internal crates mirror
 # configured in the build-tools base image.
+# NOTE: `rust-postgres` stays on the approved fork branch `neon`, but its GaussDB
+# sha256 authentication patch is applied with `patch` to a local copy in
+# `.deps/rust-postgres` and wired into the manifest at build time (see
+# third_party/rust-postgres-gaussdb/README.md), so that copy must exist before
+# `cargo chef prepare`.
 COPY --chown=nonroot /code /opt/neon-git-deps/
 RUN git config --global url."file:///opt/neon-git-deps/rust-postgres".insteadOf "https://codehub-g.huawei.com/opensourcecenter/neondatabase/rust-postgres.git" && \
     git config --global url."file:///opt/neon-git-deps/azure-sdk-for-rust".insteadOf "https://codehub-g.huawei.com/opensourcecenter/neondatabase/azure-sdk-for-rust.git" && \
     git config --global url."file:///opt/neon-git-deps/tokio-epoll-uring".insteadOf "https://codehub-g.huawei.com/opensourcecenter/neondatabase/tokio-epoll-uring.git" && \
     git config --global url."file:///opt/neon-git-deps/framed-websockets".insteadOf "https://codehub-g.huawei.com/opensourcecenter/neondatabase/framed-websockets.git"
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
+
+# Materialize the patched rust-postgres sources and wire them into the manifest. The
+# committed Cargo.toml stays resolvable without `.deps` (lint and CodeCheck run on a clean
+# checkout), so the build appends the path overrides itself. The layer is cached until the
+# patch, the pinned base commit or this Dockerfile changes.
+RUN mkdir -p .deps && rm -rf .deps/rust-postgres \
+    && cp -R /opt/neon-git-deps/rust-postgres .deps/rust-postgres \
+    && patch -p1 -d .deps/rust-postgres < third_party/rust-postgres-gaussdb/0001-gaussdb-sha256-auth.patch \
+    && cat third_party/rust-postgres-gaussdb/Cargo.patch.toml >> Cargo.toml \
+    && sed -i '/^\[patch.crates-io\]$/,/^\[/ s|^tokio-postgres = { git = [^}]*}$|tokio-postgres = { path = ".deps/rust-postgres/tokio-postgres" }|' Cargo.toml
 
 #RUN --mount=type=secret,uid=1000,id=SUBZERO_ACCESS_TOKEN \
 #    set -e \
@@ -120,6 +135,8 @@ RUN mkdir -p /home/nonroot/.cargo && \
 # Offline neon git deps (same redirect as the plan stage). crates.io deps come
 # from the internal crates mirror baked into the build-tools base image, so no
 # cargo vendor / CARGO_NET_OFFLINE here -- only the 4 github forks are local.
+# (rust-postgres keeps the approved branch; its GaussDB patch is applied with
+# `patch` below, same as the plan stage.)
 COPY --chown=nonroot /code /opt/neon-git-deps/
 RUN git config --global url."file:///opt/neon-git-deps/rust-postgres".insteadOf "https://codehub-g.huawei.com/opensourcecenter/neondatabase/rust-postgres.git" && \
     git config --global url."file:///opt/neon-git-deps/azure-sdk-for-rust".insteadOf "https://codehub-g.huawei.com/opensourcecenter/neondatabase/azure-sdk-for-rust.git" && \
@@ -127,8 +144,21 @@ RUN git config --global url."file:///opt/neon-git-deps/rust-postgres".insteadOf 
     git config --global url."file:///opt/neon-git-deps/framed-websockets".insteadOf "https://codehub-g.huawei.com/opensourcecenter/neondatabase/framed-websockets.git"
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 
-# 3. Build cargo dependencies. Note that this step doesn't depend on anything else than
-# `recipe.json`, so the layer can be reused as long as none of the dependencies change.
+# `cargo chef cook` resolves the workspace, and the GaussDB patch is wired in through
+# `[patch]` path entries that this stage adds to the manifest, so the patched tree has to
+# exist before it runs -- and the sources only arrive with `COPY . .` further down. Copy
+# just the patch here (a few tens of KiB, so the layer stays cached independently of the
+# source tree) and apply it.
+COPY --chown=nonroot third_party/rust-postgres-gaussdb/ third_party/rust-postgres-gaussdb/
+RUN mkdir -p .deps && rm -rf .deps/rust-postgres \
+    && cp -R /opt/neon-git-deps/rust-postgres .deps/rust-postgres \
+    && patch -p1 -d .deps/rust-postgres < third_party/rust-postgres-gaussdb/0001-gaussdb-sha256-auth.patch \
+    && cat third_party/rust-postgres-gaussdb/Cargo.patch.toml >> Cargo.toml \
+    && sed -i '/^\[patch.crates-io\]$/,/^\[/ s|^tokio-postgres = { git = [^}]*}$|tokio-postgres = { path = ".deps/rust-postgres/tokio-postgres" }|' Cargo.toml
+
+# 3. Build cargo dependencies. Note that this step only needs `recipe.json`, the offline
+# git deps and the patched tree staged above -- not the rest of the source tree, so the
+# layer can be reused as long as none of the dependencies change.
 COPY --from=plan     /home/nonroot/recipe.json                              recipe.json
 RUN \
     RUSTFLAGS="-Clinker=clang -Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,--no-rosegment -Cforce-frame-pointers=yes ${ADDITIONAL_RUSTFLAGS}" cargo chef cook --release --recipe-path recipe.json
@@ -143,6 +173,16 @@ COPY --chown=nonroot --from=plan     /home/nonroot/Cargo.lock               Carg
 RUN mkdir -p /home/nonroot/.cargo && \
     echo -e "[source.crates-io]\nreplace-with = 'mirror'\n\n[source.mirror]\nregistry = \"sparse+http://mirrors.tools.huawei.com/cargo/\"\n\n[net]\ngit-fetch-with-cli = true\n\n[http]\nssl-check = false" > /home/nonroot/.cargo/config.toml
 
+
+# `cargo chef cook` replaces the sources of local packages with dummies (that is how it
+# caches dependency builds), and the patched path dependencies are local packages too.
+# Drop that tree and materialize the real one again from the offline mirror. `COPY . .`
+# above restored the committed Cargo.toml, so the path overrides are appended again.
+RUN mkdir -p .deps && rm -rf .deps/rust-postgres \
+    && cp -R /opt/neon-git-deps/rust-postgres .deps/rust-postgres \
+    && patch -p1 -d .deps/rust-postgres < third_party/rust-postgres-gaussdb/0001-gaussdb-sha256-auth.patch \
+    && cat third_party/rust-postgres-gaussdb/Cargo.patch.toml >> Cargo.toml \
+    && sed -i '/^\[patch.crates-io\]$/,/^\[/ s|^tokio-postgres = { git = [^}]*}$|tokio-postgres = { path = ".deps/rust-postgres/tokio-postgres" }|' Cargo.toml
 
 RUN \
     RUSTFLAGS="-Clinker=clang -Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,--no-rosegment -Cforce-frame-pointers=yes ${ADDITIONAL_RUSTFLAGS}" cargo auditable build \

@@ -3059,9 +3059,272 @@ impl<T: 'static> JoinSetExt<T> for tokio::task::JoinSet<T> {
     }
 }
 
+/// A tiny stand-in for Postgres that speaks just enough of the frontend/backend
+/// protocol for the `ddl_hash` bookkeeping helpers. It lets their tests run
+/// without a Postgres cluster, exactly like a loopback HTTP fixture would.
 #[cfg(test)]
-mod tests {
+pub(crate) mod fake_pg {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::os::unix::net::UnixListener;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    /// The body of an `SSLRequest` packet, i.e. the request magic without its
+    /// length prefix.
+    const SSL_REQUEST: [u8; 4] = [0x04, 0xd2, 0x16, 0x2f];
+
+    /// How the stand-in answers a simple query.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum QueryReply {
+        /// One row, like a `SELECT` that matched.
+        OneRow,
+        /// No rows, like a `SELECT` that matched nothing, or any DDL.
+        NoRows,
+        /// An `ErrorResponse`, like a query against a missing table.
+        Error,
+        /// A successful answer for the first query of a connection and an error
+        /// for every query after it.
+        ErrorOnLaterQueries,
+        /// A successful answer for the first query of a connection, after which
+        /// the connection is hung up, like a server that goes away mid-session.
+        CloseAfterFirstQuery,
+    }
+
+    /// A loopback Postgres stand-in, stopped and cleaned up on drop.
+    pub(crate) struct FakePostgres {
+        port: u16,
+        stop: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+        socket_path: Option<PathBuf>,
+    }
+
+    impl FakePostgres {
+        /// Start listening on an ephemeral loopback TCP port.
+        pub(crate) fn start(reply: QueryReply) -> Self {
+            Self::start_on_port(0, reply).expect("failed to bind the fake postgres listener")
+        }
+
+        /// Start listening on the loopback TCP `port` (`0` picks an ephemeral one).
+        ///
+        /// A fixed port is needed for clients whose port is not configurable, e.g.
+        /// the PgBouncer admin console on 6432.
+        pub(crate) fn start_on_port(port: u16, reply: QueryReply) -> std::io::Result<Self> {
+            let listener = TcpListener::bind(("127.0.0.1", port))?;
+            listener.set_nonblocking(true)?;
+            let port = listener.local_addr()?.port();
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_for_thread = Arc::clone(&stop);
+            let thread = thread::spawn(move || {
+                while !stop_for_thread.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            // One connection at a time is enough for the tests
+                            // below; the handler exits on EOF or on the first
+                            // protocol error.
+                            let _ = handle_connection(stream, reply);
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            Ok(Self {
+                port,
+                stop,
+                thread: Some(thread),
+                socket_path: None,
+            })
+        }
+
+        /// Start listening on the unix socket `<dir>/.s.PGSQL.6432`, which is
+        /// where a client connecting to `host=<dir> port=6432` looks for it.
+        pub(crate) fn start_on_unix_socket(dir: &Path, reply: QueryReply) -> std::io::Result<Self> {
+            let socket_path = dir.join(".s.PGSQL.6432");
+            let listener = UnixListener::bind(&socket_path)?;
+            listener.set_nonblocking(true)?;
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_for_thread = Arc::clone(&stop);
+            let thread = thread::spawn(move || {
+                while !stop_for_thread.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = handle_connection(stream, reply);
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            Ok(Self {
+                port: 6432,
+                stop,
+                thread: Some(thread),
+                socket_path: Some(socket_path),
+            })
+        }
+
+        /// The TCP port the stand-in listens on (`6432` for the unix socket one).
+        pub(crate) fn port(&self) -> u16 {
+            self.port
+        }
+    }
+
+    impl Drop for FakePostgres {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+            if let Some(socket_path) = self.socket_path.take() {
+                let _ = std::fs::remove_file(socket_path);
+            }
+        }
+    }
+
+    /// Answer the startup handshake and then one response per simple query.
+    fn handle_connection<S: Read + Write>(mut stream: S, reply: QueryReply) -> std::io::Result<()> {
+        let mut startup = read_packet(&mut stream)?;
+        if startup == SSL_REQUEST {
+            // Refuse TLS, so that the client continues in plaintext.
+            stream.write_all(b"N")?;
+            stream.flush()?;
+            startup = read_packet(&mut stream)?;
+        }
+        if startup.is_empty() {
+            return Ok(());
+        }
+
+        // AuthenticationOk, server_version, BackendKeyData, ReadyForQuery.
+        let mut greeting = message(b'R', &0i32.to_be_bytes());
+        let mut params = Vec::new();
+        params.extend_from_slice(b"server_version\0");
+        params.extend_from_slice(b"17.0\0");
+        greeting.extend_from_slice(&message(b'S', &params));
+        greeting.extend_from_slice(&message(b'K', &[0, 0, 0, 1, 0, 0, 0, 2]));
+        greeting.extend_from_slice(&message(b'Z', b"I"));
+        stream.write_all(&greeting)?;
+        stream.flush()?;
+
+        let mut queries = 0u32;
+        loop {
+            let mut tag = [0u8; 1];
+            match stream.read_exact(&mut tag) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+                Err(err) => return Err(err),
+            }
+            // The request body (the SQL text for a simple query) is not needed.
+            let _ = read_packet(&mut stream)?;
+            queries += 1;
+
+            let response = match reply {
+                QueryReply::OneRow => row_reply(),
+                QueryReply::NoRows => empty_reply(),
+                QueryReply::Error => error_reply(),
+                QueryReply::ErrorOnLaterQueries => {
+                    if queries == 1 {
+                        empty_reply()
+                    } else {
+                        error_reply()
+                    }
+                }
+                // Answered like a DDL, then the connection is hung up below.
+                QueryReply::CloseAfterFirstQuery => empty_reply(),
+            };
+            stream.write_all(&response)?;
+            stream.flush()?;
+
+            if reply == QueryReply::CloseAfterFirstQuery {
+                // Dropping the stream half-closes the socket, which the client
+                // reports as a connection error on its connection future.
+                return Ok(());
+            }
+        }
+    }
+
+    /// Read one length-prefixed packet and return its body.
+    fn read_packet(stream: &mut impl Read) -> std::io::Result<Vec<u8>> {
+        let mut len_bytes = [0u8; 4];
+        stream.read_exact(&mut len_bytes)?;
+        let len = i32::from_be_bytes(len_bytes);
+        let body_len = if len > 4 { (len - 4) as usize } else { 0 };
+        if body_len > 64 * 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the fake postgres cannot handle huge packets",
+            ));
+        }
+        let mut body = vec![0u8; body_len];
+        stream.read_exact(&mut body)?;
+        Ok(body)
+    }
+
+    /// Frame a message body with its type byte and length prefix.
+    fn message(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(tag);
+        out.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// A `CommandComplete` followed by `ReadyForQuery`.
+    fn empty_reply() -> Vec<u8> {
+        let mut out = message(b'C', b"SELECT 1\0");
+        out.extend_from_slice(&message(b'Z', b"I"));
+        out
+    }
+
+    /// A `RowDescription` with a single `int4` column, one `DataRow` holding
+    /// `1`, a `CommandComplete`, and `ReadyForQuery`.
+    fn row_reply() -> Vec<u8> {
+        let mut description = Vec::new();
+        description.extend_from_slice(&1i16.to_be_bytes()); // one column
+        description.extend_from_slice(b"spec_hash\0");
+        description.extend_from_slice(&0i32.to_be_bytes()); // table oid
+        description.extend_from_slice(&0i16.to_be_bytes()); // column number
+        description.extend_from_slice(&23i32.to_be_bytes()); // int4
+        description.extend_from_slice(&4i16.to_be_bytes()); // type size
+        description.extend_from_slice(&(-1i32).to_be_bytes()); // type modifier
+        description.extend_from_slice(&0i16.to_be_bytes()); // text format
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&1i16.to_be_bytes()); // one column
+        data.extend_from_slice(&1i32.to_be_bytes()); // one byte of value
+        data.extend_from_slice(b"1");
+
+        let mut out = message(b'T', &description);
+        out.extend_from_slice(&message(b'D', &data));
+        out.extend_from_slice(&message(b'C', b"SELECT 1\0"));
+        out.extend_from_slice(&message(b'Z', b"I"));
+        out
+    }
+
+    /// An `ErrorResponse` for a missing table, followed by `ReadyForQuery`.
+    fn error_reply() -> Vec<u8> {
+        let mut out = message(b'E', b"SERROR\0C42P01\0Mrelation does not exist\0\0");
+        out.extend_from_slice(&message(b'Z', b"I"));
+        out
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
     use std::fs::File;
+
+    use compute_api::spec::{DatabricksSettings, PgComputeTlsSettings};
 
     use super::*;
 
@@ -3077,5 +3340,574 @@ mod tests {
                     .starts_with("duplicate entry in safekeeper_connstrings:")
             ),
         };
+    }
+
+    const TEST_TENANT_ID: &str = "b0000000000000000000000000000001";
+    const TEST_TIMELINE_ID: &str = "c0000000000000000000000000000001";
+
+    fn test_params() -> ComputeNodeParams {
+        test_params_with_port(55432)
+    }
+
+    /// Same as [`test_params`], but pointed at the given Postgres port, so that a
+    /// test can talk to a local stand-in server instead of a real cluster.
+    fn test_params_with_port(port: u16) -> ComputeNodeParams {
+        ComputeNodeParams {
+            compute_id: "ep-test-1/0".to_string(),
+            connstr: Url::parse(&format!(
+                "postgresql://cloud_admin@localhost:{port}/postgres"
+            ))
+            .expect("failed to parse test connstr"),
+            privileged_role_name: "cloud_admin".to_string(),
+            resize_swap_on_bind: false,
+            set_disk_quota_for_fs: None,
+            #[cfg(target_os = "linux")]
+            filecache_connstr: String::new(),
+            #[cfg(target_os = "linux")]
+            cgroup: String::new(),
+            #[cfg(target_os = "linux")]
+            vm_monitor_addr: String::new(),
+            pgdata: "/tmp/test-pgdata".to_string(),
+            pgbin: "/usr/local/bin".to_string(),
+            pgversion: "17".to_string(),
+            external_http_port: 3080,
+            internal_http_port: 3081,
+            remote_ext_base_url: None,
+            installed_extensions_collection_interval: Arc::new(AtomicU64::new(3600)),
+            instance_id: None,
+            pg_init_timeout: None,
+            pg_isready_bin: "/usr/local/bin/pg_isready".to_string(),
+            lakebase_mode: false,
+            build_tag: "test".to_string(),
+            control_plane_uri: None,
+            config_path_test_only: None,
+        }
+    }
+
+    fn guc(name: &str, value: &str) -> GenericOption {
+        GenericOption {
+            name: name.to_string(),
+            value: Some(value.to_string()),
+            vartype: "string".to_string(),
+        }
+    }
+
+    fn databricks_spec(workspace_host: Option<&str>) -> ComputeSpec {
+        let mut spec = ComputeSpec::default();
+        spec.databricks_settings = workspace_host.map(|host| DatabricksSettings {
+            pg_compute_tls_settings: PgComputeTlsSettings {
+                cert_file: "/certs/server.crt".to_string(),
+                key_file: "/certs/server.key".to_string(),
+                ca_file: "/certs/ca.crt".to_string(),
+            },
+            databricks_pg_hba: "/databricks/pg_hba.conf".to_string(),
+            databricks_pg_ident: "/databricks/pg_ident.conf".to_string(),
+            databricks_workspace_host: host.to_string(),
+        });
+        spec
+    }
+
+    #[test]
+    fn compute_state_new_sets_empty_status() {
+        let state = ComputeState::new();
+        assert!(matches!(state.status, ComputeStatus::Empty));
+        assert!(state.pg_start_time.is_none());
+        assert!(state.last_active.is_none());
+        assert!(state.error.is_none());
+        assert!(state.pspec.is_none());
+        assert!(state.startup_span.is_none());
+        assert!(state.terminate_flush_lsn.is_none());
+        assert!(state.promote_state.is_none());
+
+        let default_state = ComputeState::default();
+        assert!(matches!(default_state.status, ComputeStatus::Empty));
+        assert!(default_state.pspec.is_none());
+    }
+
+    #[test]
+    fn databricks_env_vars_prefer_instance_id() {
+        let spec = databricks_spec(Some("workspace.example.com"));
+        let compute_id = "ep-uuid/0".to_string();
+        let env = DatabricksEnvVars::new(
+            &spec,
+            Some(&compute_id),
+            Some("instance-1".to_string()),
+            true,
+        );
+
+        assert_eq!(env.endpoint_id, "instance-1");
+        assert_eq!(env.workspace_host, "workspace.example.com");
+        assert!(env.lakebase_mode);
+
+        let vars = env.to_env_var_list();
+        assert_eq!(vars.len(), 2);
+        assert_eq!(
+            vars[0],
+            (
+                "DATABRICKS_ENDPOINT_ID".to_string(),
+                "instance-1".to_string()
+            )
+        );
+        assert_eq!(
+            vars[1],
+            (
+                "DATABRICKS_WORKSPACE_HOST".to_string(),
+                "workspace.example.com".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn databricks_env_vars_fall_back_to_compute_id() {
+        let spec = databricks_spec(None);
+        let compute_id = "ep-uuid/0".to_string();
+        let env = DatabricksEnvVars::new(&spec, Some(&compute_id), None, true);
+
+        // `compute_id` is "{endpoint_id}/{compute_idx}", only the first part survives.
+        assert_eq!(env.endpoint_id, "ep-uuid");
+        // No `databricks_settings` means an empty workspace host.
+        assert_eq!(env.workspace_host, "");
+        assert!(env.lakebase_mode);
+        assert_eq!(env.to_env_var_list().len(), 2);
+    }
+
+    #[test]
+    fn databricks_env_vars_skipped_outside_lakebase_mode() {
+        let spec = databricks_spec(Some("workspace.example.com"));
+        let env = DatabricksEnvVars::new(&spec, None, Some("instance-1".to_string()), false);
+
+        assert!(!env.lakebase_mode);
+        assert!(env.to_env_var_list().is_empty());
+    }
+
+    #[test]
+    fn create_databricks_roles_renders_idempotent_ddl() {
+        let queries = create_databricks_roles();
+        assert_eq!(queries.len(), 3);
+
+        assert!(queries[0].contains("rolname = 'databricks_monitor'"));
+        assert!(queries[0].contains("CREATE ROLE \"databricks_monitor\" IN ROLE pg_monitor"));
+        assert!(queries[0].contains("PASSWORD NULL"));
+
+        assert!(queries[1].contains("rolname = 'databricks_control_plane'"));
+        assert!(queries[1].contains("CREATE ROLE \"databricks_control_plane\" SUPERUSER"));
+
+        assert!(queries[2].contains("rolname = 'databricks_gateway'"));
+        // The role has no options, so `to_pg_options()` only contributes its
+        // leading space; assert the fragments rather than the exact spacing.
+        assert!(queries[2].contains("CREATE ROLE \"databricks_gateway\""));
+        assert!(queries[2].contains("LOGIN PASSWORD NULL"));
+    }
+
+    #[test]
+    fn parsed_spec_requires_pageserver_connection_info() {
+        let err = ParsedSpec::try_from(ComputeSpec::default()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "pageserver connection information should be provided"
+        );
+    }
+
+    #[test]
+    fn parsed_spec_requires_safekeepers_for_primary() {
+        let mut spec = ComputeSpec::default();
+        spec.pageserver_connstring = Some("postgresql://pageserver@localhost:6400".to_string());
+
+        let err = ParsedSpec::try_from(spec).unwrap_err();
+        assert_eq!(err.to_string(), "safekeeper connstrings should be provided");
+    }
+
+    #[test]
+    fn parsed_spec_requires_tenant_and_timeline_ids() {
+        let mut spec = ComputeSpec::default();
+        spec.pageserver_connstring = Some("postgresql://pageserver@localhost:6400".to_string());
+        spec.safekeeper_connstrings = vec!["postgresql://sk1@localhost:5432".to_string()];
+
+        let err = ParsedSpec::try_from(spec.clone()).unwrap_err();
+        assert_eq!(err.to_string(), "tenant id should be provided");
+
+        spec.tenant_id = Some(TenantId::from_str(TEST_TENANT_ID).unwrap());
+        let err = ParsedSpec::try_from(spec).unwrap_err();
+        assert_eq!(err.to_string(), "timeline id should be provided");
+    }
+
+    #[test]
+    fn parsed_spec_rejects_invalid_tenant_id_guc() {
+        let mut spec = ComputeSpec::default();
+        spec.cluster.settings = Some(vec![
+            guc(
+                "neon.pageserver_connstring",
+                "postgresql://pageserver@localhost:6400",
+            ),
+            guc("neon.safekeepers", "postgresql://sk1@localhost:5432"),
+            guc("neon.tenant_id", "not-a-tenant"),
+            guc("neon.timeline_id", TEST_TIMELINE_ID),
+        ]);
+
+        let err = ParsedSpec::try_from(spec).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("invalid tenant id"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn parsed_spec_reads_gucs_and_endpoint_storage() {
+        let mut spec = ComputeSpec::default();
+        spec.cluster.settings = Some(vec![
+            guc(
+                "neon.pageserver_connstring",
+                "postgresql://pageserver@localhost:6400",
+            ),
+            guc(
+                "neon.safekeepers",
+                "postgresql://sk1@localhost:5432,postgresql://sk2@localhost:5433",
+            ),
+            guc("neon.tenant_id", TEST_TENANT_ID),
+            guc("neon.timeline_id", TEST_TIMELINE_ID),
+            guc("neon.endpoint_storage_addr", "http://endpoint-storage:8080"),
+            guc("neon.endpoint_storage_token", "storage-token"),
+        ]);
+
+        let parsed = ParsedSpec::try_from(spec).expect("spec should parse");
+        assert_eq!(parsed.safekeeper_connstrings.len(), 2);
+        assert_eq!(
+            parsed.safekeeper_connstrings[1],
+            "postgresql://sk2@localhost:5433"
+        );
+        assert_eq!(
+            parsed.tenant_id,
+            TenantId::from_str(TEST_TENANT_ID).unwrap()
+        );
+        assert_eq!(
+            parsed.timeline_id,
+            TimelineId::from_str(TEST_TIMELINE_ID).unwrap()
+        );
+        assert_eq!(
+            parsed.endpoint_storage_addr.as_deref(),
+            Some("http://endpoint-storage:8080")
+        );
+        assert_eq!(
+            parsed.endpoint_storage_token.as_deref(),
+            Some("storage-token")
+        );
+        assert_eq!(parsed.pageserver_conninfo.shards.len(), 1);
+        parsed.validate().expect("parsed spec should be valid");
+    }
+
+    #[test]
+    fn parsed_spec_replica_needs_no_safekeepers() {
+        let mut spec = ComputeSpec::default();
+        spec.mode = ComputeMode::Replica;
+        spec.pageserver_connstring = Some("postgresql://pageserver@localhost:6400".to_string());
+        spec.tenant_id = Some(TenantId::from_str(TEST_TENANT_ID).unwrap());
+        spec.timeline_id = Some(TimelineId::from_str(TEST_TIMELINE_ID).unwrap());
+        spec.storage_auth_token = Some("storage-auth-token".to_string());
+
+        let parsed = ParsedSpec::try_from(spec).expect("replica spec should parse");
+        assert!(parsed.safekeeper_connstrings.is_empty());
+        assert_eq!(
+            parsed.storage_auth_token.as_deref(),
+            Some("storage-auth-token")
+        );
+        assert!(parsed.validate().is_ok());
+    }
+
+    #[test]
+    fn parsed_spec_validate_rejects_empty_safekeepers() {
+        let mut spec = ComputeSpec::default();
+        spec.pageserver_connstring = Some("postgresql://pageserver@localhost:6400".to_string());
+        spec.safekeeper_connstrings = vec!["postgresql://sk1@localhost:5432".to_string()];
+        spec.tenant_id = Some(TenantId::from_str(TEST_TENANT_ID).unwrap());
+        spec.timeline_id = Some(TimelineId::from_str(TEST_TIMELINE_ID).unwrap());
+
+        let mut parsed = ParsedSpec::try_from(spec).expect("spec should parse");
+        assert!(parsed.validate().is_ok());
+
+        parsed.safekeeper_connstrings.clear();
+        assert_eq!(
+            parsed.validate().unwrap_err(),
+            "safekeeper_connstrings is empty"
+        );
+    }
+
+    #[test]
+    fn check_and_skip_apply_spec_sql_without_ddl_hash_returns_false() {
+        let node = ComputeNode::new(
+            test_params(),
+            ComputeConfig {
+                spec: None,
+                compute_ctl_config: ComputeCtlConfig::default(),
+            },
+        )
+        .expect("failed to build compute node");
+
+        let spec = ComputeSpec::default();
+        assert!(spec.ddl_hash.is_none());
+        let skipped = node
+            .check_and_skip_apply_spec_sql(&spec, &node.tokio_conn_conf)
+            .expect("check without ddl hash should succeed");
+        assert!(!skipped);
+    }
+
+    fn test_node(params: ComputeNodeParams) -> ComputeNode {
+        ComputeNode::new(
+            params,
+            ComputeConfig {
+                spec: None,
+                compute_ctl_config: ComputeCtlConfig::default(),
+            },
+        )
+        .expect("failed to build compute node")
+    }
+
+    /// A multi-threaded runtime, entered so that the blocking helpers under test
+    /// can use `Handle::current()`, spawn tasks, and still perform I/O.
+    fn test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("failed to build the test runtime")
+    }
+
+    fn tokio_conn_conf(port: u16) -> tokio_postgres::Config {
+        tokio_postgres::Config::from_str(&format!(
+            "host=127.0.0.1 port={port} user=cloud_admin dbname=postgres"
+        ))
+        .expect("failed to parse the test connstr")
+    }
+
+    fn spec_with_ddl_hash(ddl_hash: &str) -> ComputeSpec {
+        let mut spec = ComputeSpec::default();
+        spec.ddl_hash = Some(ddl_hash.to_string());
+        spec
+    }
+
+    fn parsed_spec(spec: ComputeSpec) -> ParsedSpec {
+        ParsedSpec {
+            spec,
+            tenant_id: TenantId::from_str(TEST_TENANT_ID).expect("test tenant id must parse"),
+            timeline_id: TimelineId::from_str(TEST_TIMELINE_ID)
+                .expect("test timeline id must parse"),
+            pageserver_conninfo: PageserverConnectionInfo::from_connstr(
+                "postgresql://pageserver@localhost:6400",
+                None,
+            )
+            .expect("test pageserver conninfo must parse"),
+            safekeeper_connstrings: Vec::new(),
+            storage_auth_token: None,
+            endpoint_storage_addr: None,
+            endpoint_storage_token: None,
+        }
+    }
+
+    #[test]
+    fn pg_is_managed_here_matches_the_pgbouncer_enablement() {
+        assert_eq!(pg_is_managed_here(), crate::pgbouncer::is_enabled());
+    }
+
+    #[test]
+    fn forward_termination_signal_without_dev_mode_survives_missing_pids() {
+        // No pid was ever recorded in this process, so this must only exercise
+        // the "there is nothing to terminate" path.
+        forward_termination_signal(false);
+    }
+
+    #[test]
+    fn check_and_skip_apply_spec_sql_returns_true_when_the_hash_is_recorded() {
+        let server = fake_pg::FakePostgres::start(fake_pg::QueryReply::OneRow);
+        let node = test_node(test_params_with_port(server.port()));
+        let runtime = test_runtime();
+        let _entered = runtime.enter();
+
+        let skipped = node
+            .check_and_skip_apply_spec_sql(
+                // A quote must be escaped rather than ending the SQL literal.
+                &spec_with_ddl_hash("abc'123"),
+                &tokio_conn_conf(server.port()),
+            )
+            .expect("checking a recorded hash must succeed");
+
+        assert!(skipped, "a matching row must skip apply_spec_sql");
+    }
+
+    #[test]
+    fn check_and_skip_apply_spec_sql_returns_false_when_the_hash_is_absent() {
+        let server = fake_pg::FakePostgres::start(fake_pg::QueryReply::NoRows);
+        let node = test_node(test_params_with_port(server.port()));
+        let runtime = test_runtime();
+        let _entered = runtime.enter();
+
+        let skipped = node
+            .check_and_skip_apply_spec_sql(
+                &spec_with_ddl_hash("abc"),
+                &tokio_conn_conf(server.port()),
+            )
+            .expect("checking an absent hash must succeed");
+
+        assert!(!skipped, "a missing row must not skip apply_spec_sql");
+    }
+
+    #[test]
+    fn check_and_skip_apply_spec_sql_falls_back_when_the_query_fails() {
+        let server = fake_pg::FakePostgres::start(fake_pg::QueryReply::Error);
+        let node = test_node(test_params_with_port(server.port()));
+        let runtime = test_runtime();
+        let _entered = runtime.enter();
+
+        let skipped = node
+            .check_and_skip_apply_spec_sql(
+                &spec_with_ddl_hash("abc"),
+                &tokio_conn_conf(server.port()),
+            )
+            .expect("a failing check must fall back instead of erroring out");
+
+        assert!(!skipped, "a failing query must not skip apply_spec_sql");
+    }
+
+    #[test]
+    fn check_and_skip_apply_spec_sql_falls_back_when_postgres_is_unreachable() {
+        let node = test_node(test_params());
+        let runtime = test_runtime();
+        let _entered = runtime.enter();
+
+        // Nothing listens on port 1 of the loopback interface, so the
+        // connection is refused instead of timing out.
+        let skipped = node
+            .check_and_skip_apply_spec_sql(&spec_with_ddl_hash("abc"), &tokio_conn_conf(1))
+            .expect("an unreachable Postgres must fall back instead of erroring out");
+
+        assert!(
+            !skipped,
+            "an unreachable Postgres must not skip apply_spec_sql"
+        );
+    }
+
+    #[test]
+    fn record_applied_spec_hash_writes_the_hash() {
+        let server = fake_pg::FakePostgres::start(fake_pg::QueryReply::NoRows);
+        let node = test_node(test_params_with_port(server.port()));
+        let runtime = test_runtime();
+        let _entered = runtime.enter();
+
+        node.record_applied_spec_hash(&tokio_conn_conf(server.port()), "abc'123")
+            .expect("recording the hash must succeed");
+    }
+
+    #[test]
+    fn record_applied_spec_hash_fails_when_the_insert_fails() {
+        let server = fake_pg::FakePostgres::start(fake_pg::QueryReply::ErrorOnLaterQueries);
+        let node = test_node(test_params_with_port(server.port()));
+        let runtime = test_runtime();
+        let _entered = runtime.enter();
+
+        let err = node
+            .record_applied_spec_hash(&tokio_conn_conf(server.port()), "abc")
+            .expect_err("a failing insert must be reported");
+
+        assert!(
+            format!("{err:#}").contains("failed to insert ddl_hash"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn record_applied_spec_hash_fails_when_postgres_is_unreachable() {
+        let node = test_node(test_params());
+        let runtime = test_runtime();
+        let _entered = runtime.enter();
+
+        node.record_applied_spec_hash(&tokio_conn_conf(1), "abc")
+            .expect_err("an unreachable Postgres must be reported");
+    }
+
+    /// Lets the runtime poll the connection task that the ddl_hash helpers spawn,
+    /// so that it observes the dropped connection before the runtime is dropped.
+    fn wait_for_spawned_connection_tasks(runtime: &tokio::runtime::Runtime) {
+        runtime.block_on(async {
+            for _ in 0..10 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+    }
+
+    #[test]
+    fn check_and_skip_apply_spec_sql_survives_a_hung_up_connection() {
+        let server = fake_pg::FakePostgres::start(fake_pg::QueryReply::CloseAfterFirstQuery);
+        let node = test_node(test_params_with_port(server.port()));
+        let runtime = test_runtime();
+        let _entered = runtime.enter();
+
+        // The query is answered before the server hangs up, so the check still
+        // reports "not recorded" instead of failing.
+        let skipped = node
+            .check_and_skip_apply_spec_sql(
+                &spec_with_ddl_hash("abc"),
+                &tokio_conn_conf(server.port()),
+            )
+            .expect("a check must not fail when the connection is dropped afterwards");
+
+        assert!(!skipped, "an unanswered check must not skip apply_spec_sql");
+
+        wait_for_spawned_connection_tasks(&runtime);
+    }
+
+    #[test]
+    fn record_applied_spec_hash_reports_a_hung_up_connection() {
+        let server = fake_pg::FakePostgres::start(fake_pg::QueryReply::CloseAfterFirstQuery);
+        let node = test_node(test_params_with_port(server.port()));
+        let runtime = test_runtime();
+        let _entered = runtime.enter();
+
+        // The server answers the first statement and then hangs up, so the second
+        // one fails instead of recording the hash.
+        let err = node
+            .record_applied_spec_hash(&tokio_conn_conf(server.port()), "abc")
+            .expect_err("recording the hash must fail once the connection is gone");
+
+        assert!(
+            format!("{err:#}").contains("failed to insert ddl_hash"),
+            "unexpected error: {err:#}"
+        );
+
+        wait_for_spawned_connection_tasks(&runtime);
+    }
+
+    #[test]
+    fn reconfigure_reports_an_error_when_pgdata_is_missing() {
+        // A non-existent `pgdata` makes writing `postgresql.conf` fail, so
+        // `reconfigure()` returns an error before it would need `pg_ctl` or a
+        // running Postgres. The runtime polls the pooler reconcile task that
+        // `reconfigure()` spawns before it fails, so the whole unit is exercised.
+        let runtime = test_runtime();
+        let _entered = runtime.enter();
+
+        let pgdata = format!(
+            "/tmp/compute-tools-test-{}/missing-pgdata",
+            std::process::id()
+        );
+        let mut params = test_params();
+        params.pgdata = pgdata.clone();
+        let node = test_node(params);
+        node.state.lock().unwrap().pspec = Some(parsed_spec(ComputeSpec::default()));
+
+        let err = node
+            .reconfigure()
+            .expect_err("reconfigure must fail when pgdata does not exist");
+
+        assert!(!Path::new(&pgdata).exists());
+        assert!(
+            format!("{err:#}").contains("No such file or directory"),
+            "unexpected error: {err:#}"
+        );
+
+        // Give the worker thread time to run the spawned reconcile task before
+        // the runtime is dropped (dropping it would cancel the task unpolled).
+        runtime.block_on(async {
+            for _ in 0..10 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
     }
 }

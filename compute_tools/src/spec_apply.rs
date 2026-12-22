@@ -1315,4 +1315,684 @@ async fn get_operations<'a>(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use compute_api::responses::{ComputeConfig, ComputeCtlConfig};
+    use compute_api::spec::{DeltaOp, GenericOption};
 
+    use super::*;
+
+    fn test_params(lakebase_mode: bool) -> ComputeNodeParams {
+        ComputeNodeParams {
+            compute_id: "ep-test-1/0".to_string(),
+            connstr: url::Url::parse("postgresql://cloud_admin@localhost:55432/postgres")
+                .expect("failed to parse test connstr"),
+            privileged_role_name: "cloud_admin".to_string(),
+            resize_swap_on_bind: false,
+            set_disk_quota_for_fs: None,
+            #[cfg(target_os = "linux")]
+            filecache_connstr: String::new(),
+            #[cfg(target_os = "linux")]
+            cgroup: String::new(),
+            #[cfg(target_os = "linux")]
+            vm_monitor_addr: String::new(),
+            pgdata: "/tmp/test-pgdata".to_string(),
+            pgbin: "/usr/local/bin".to_string(),
+            pgversion: "17".to_string(),
+            external_http_port: 3080,
+            internal_http_port: 3081,
+            remote_ext_base_url: None,
+            installed_extensions_collection_interval: Arc::new(std::sync::atomic::AtomicU64::new(
+                3600,
+            )),
+            instance_id: None,
+            pg_init_timeout: None,
+            pg_isready_bin: "/usr/local/bin/pg_isready".to_string(),
+            lakebase_mode,
+            build_tag: "test".to_string(),
+            control_plane_uri: None,
+            config_path_test_only: None,
+        }
+    }
+
+    fn test_node(lakebase_mode: bool) -> ComputeNode {
+        ComputeNode::new(
+            test_params(lakebase_mode),
+            ComputeConfig {
+                spec: None,
+                compute_ctl_config: ComputeCtlConfig::default(),
+            },
+        )
+        .expect("failed to build ComputeNode in test")
+    }
+
+    fn init_state() -> ComputeState {
+        let mut state = ComputeState::new();
+        state.status = ComputeStatus::Init;
+        state
+    }
+
+    fn running_state() -> ComputeState {
+        let mut state = ComputeState::new();
+        state.status = ComputeStatus::Running;
+        state
+    }
+
+    fn role(name: &str, encrypted_password: Option<&str>) -> Role {
+        Role {
+            name: PgIdent::from(name),
+            encrypted_password: encrypted_password.map(str::to_string),
+            options: None,
+        }
+    }
+
+    fn database(name: &str, owner: &str) -> Database {
+        Database {
+            name: PgIdent::from(name),
+            owner: PgIdent::from(owner),
+            options: None,
+            restrict_conn: false,
+            invalid: false,
+        }
+    }
+
+    fn option(name: &str, value: &str) -> GenericOption {
+        GenericOption {
+            name: name.to_string(),
+            value: Some(value.to_string()),
+            vartype: "string".to_string(),
+        }
+    }
+
+    fn delete_op(action: &str, name: &str, new_name: Option<&str>) -> DeltaOp {
+        DeltaOp {
+            action: action.to_string(),
+            name: PgIdent::from(name),
+            new_name: new_name.map(PgIdent::from),
+        }
+    }
+
+    fn spec_with_settings(settings: Vec<GenericOption>) -> ComputeSpec {
+        let mut spec = ComputeSpec::default();
+        spec.cluster.settings = Some(settings);
+        spec
+    }
+
+    fn ctx_with(roles: Vec<Role>, dbs: Vec<Database>) -> RwLock<MutableApplyContext> {
+        RwLock::new(MutableApplyContext {
+            roles: roles.into_iter().map(|r| (r.name.clone(), r)).collect(),
+            dbs: dbs.into_iter().map(|d| (d.name.clone(), d)).collect(),
+        })
+    }
+
+    async fn collect_ops(
+        params: &ComputeNodeParams,
+        spec: &ComputeSpec,
+        ctx: &RwLock<MutableApplyContext>,
+        jwks_roles: &HashSet<String>,
+        phase: &ApplySpecPhase,
+    ) -> Vec<Operation> {
+        get_operations(params, spec, ctx, jwks_roles, phase)
+            .await
+            .expect("get_operations() should not fail for offline phases")
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn merged_roles_phase_combines_subphases() {
+        let node = test_node(false);
+        let mut spec = ComputeSpec::default();
+        spec.cluster.roles = vec![role("app", None)];
+        let ctx = ctx_with(vec![], vec![]);
+
+        let ops = collect_ops(
+            &node.params,
+            &spec,
+            &ctx,
+            &HashSet::new(),
+            &CreateAndAlterAllRoles,
+        )
+        .await;
+
+        assert_eq!(
+            ops.len(),
+            6,
+            "unexpected operations: {:?}",
+            ops.iter().map(|op| &op.query).collect::<Vec<_>>()
+        );
+        assert!(ops[0].query.contains("CREATE ROLE cloud_admin"));
+        assert!(ops[0].query.contains("REPLICATION BYPASSRLS"));
+        assert!(ops[1].query.contains("databricks_monitor"));
+        assert!(ops[2].query.contains("databricks_control_plane"));
+        assert!(ops[3].query.contains("databricks_gateway"));
+        assert!(ops[4].query.contains("databricks_reader"));
+        assert!(ops[5].query.contains("CREATE ROLE \"app\""));
+        assert!(ops[5].query.contains("IN ROLE cloud_admin"));
+    }
+
+    #[tokio::test]
+    async fn merged_databases_phase_combines_subphases() {
+        let node = test_node(false);
+        let mut spec = ComputeSpec::default();
+        spec.cluster.databases = vec![database("mydb", "app")];
+        spec.delta_operations = Some(vec![delete_op("delete_db", "olddb", None)]);
+        let ctx = ctx_with(vec![], vec![]);
+
+        let ops = collect_ops(
+            &node.params,
+            &spec,
+            &ctx,
+            &HashSet::new(),
+            &SetupDatabasesAndSchema,
+        )
+        .await;
+
+        assert_eq!(
+            ops.len(),
+            5,
+            "unexpected operations: {:?}",
+            ops.iter().map(|op| &op.query).collect::<Vec<_>>()
+        );
+        assert!(ops[0].query.contains("template"));
+        assert_eq!(
+            ops[1].query,
+            "DROP DATABASE IF EXISTS \"olddb\" WITH (FORCE)"
+        );
+        assert!(ops[2].query.contains("CREATE DATABASE \"mydb\""));
+        assert!(ops[2].query.contains("OWNER \"app\""));
+        assert!(
+            ops[3]
+                .query
+                .contains("GRANT ALL PRIVILEGES ON DATABASE \"mydb\" TO cloud_admin")
+        );
+        assert_eq!(ops[4].query, "CREATE SCHEMA IF NOT EXISTS neon");
+        assert!(ctx.read().await.dbs.contains_key("mydb"));
+    }
+
+    #[tokio::test]
+    async fn merged_misc_phase_combines_subphases() {
+        let node = test_node(false);
+        let mut spec = spec_with_settings(vec![option(
+            "shared_preload_libraries",
+            "pg_stat_statements",
+        )]);
+        spec.delta_operations = Some(vec![delete_op("delete_role", "legacy", None)]);
+        let ctx = ctx_with(vec![], vec![]);
+
+        let ops = collect_ops(
+            &node.params,
+            &spec,
+            &ctx,
+            &HashSet::new(),
+            &SetupExtensionsGrantsMisc,
+        )
+        .await;
+
+        assert_eq!(
+            ops.len(),
+            11,
+            "unexpected operations: {:?}",
+            ops.iter().map(|op| &op.query).collect::<Vec<_>>()
+        );
+        assert!(
+            ops[0]
+                .query
+                .contains("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
+        );
+        assert!(ops[1].query.contains("CREATE EXTENSION IF NOT EXISTS neon"));
+        assert!(
+            ops[5]
+                .query
+                .contains("CREATE EXTENSION IF NOT EXISTS databricks_auth")
+        );
+        assert!(
+            ops[6]
+                .query
+                .contains("GRANT SELECT ON databricks_auth_metrics TO pg_monitor")
+        );
+        assert!(ops[7].query.contains("health_check"));
+        assert_eq!(ops[8].query, "DROP ROLE IF EXISTS \"legacy\"");
+        assert!(
+            ops[9]
+                .query
+                .contains("GRANT USAGE ON SCHEMA neon TO databricks_monitor")
+        );
+        assert!(ops[10].query.contains("databricks_monitor"));
+    }
+
+    #[tokio::test]
+    async fn merged_misc_phase_without_preload_libraries() {
+        let node = test_node(false);
+        let spec = ComputeSpec::default();
+        let ctx = ctx_with(vec![], vec![]);
+
+        let ops = collect_ops(
+            &node.params,
+            &spec,
+            &ctx,
+            &HashSet::new(),
+            &SetupExtensionsGrantsMisc,
+        )
+        .await;
+
+        // Two ops fewer than `merged_misc_phase_combines_subphases`: the
+        // pg_stat_statements extension is not preloaded here, and no roles are
+        // given, so the DropRoles sub-phase contributes nothing.
+        assert_eq!(ops.len(), 9);
+        assert!(ops[0].query.contains("CREATE EXTENSION IF NOT EXISTS neon"));
+        assert!(!ops.iter().any(|op| op.query.contains("pg_stat_statements")));
+    }
+
+    #[tokio::test]
+    async fn create_privileged_role_respects_lakebase_mode() {
+        let spec = ComputeSpec::default();
+        let ctx = ctx_with(vec![], vec![]);
+
+        let lakebase_node = test_node(true);
+        let ops = collect_ops(
+            &lakebase_node.params,
+            &spec,
+            &ctx,
+            &HashSet::new(),
+            &CreatePrivilegedRole,
+        )
+        .await;
+        assert_eq!(ops.len(), 1);
+        assert!(
+            ops[0]
+                .query
+                .contains("CREATEDB CREATEROLE NOLOGIN BYPASSRLS")
+        );
+        assert!(!ops[0].query.contains("REPLICATION"));
+
+        let vm_node = test_node(false);
+        let ops = collect_ops(
+            &vm_node.params,
+            &spec,
+            &ctx,
+            &HashSet::new(),
+            &CreatePrivilegedRole,
+        )
+        .await;
+        assert_eq!(ops.len(), 1);
+        assert!(ops[0].query.contains("REPLICATION BYPASSRLS"));
+    }
+
+    #[tokio::test]
+    async fn drop_invalid_databases_drops_only_invalid() {
+        let node = test_node(false);
+        let spec = ComputeSpec::default();
+        let mut broken = database("broken", "app");
+        broken.invalid = true;
+        let ctx = ctx_with(vec![], vec![broken, database("healthy", "app")]);
+
+        let ops = collect_ops(
+            &node.params,
+            &spec,
+            &ctx,
+            &HashSet::new(),
+            &DropInvalidDatabases,
+        )
+        .await;
+
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].query, "DROP DATABASE IF EXISTS \"broken\"");
+        let guard = ctx.read().await;
+        assert!(!guard.dbs.contains_key("broken"));
+        assert!(guard.dbs.contains_key("healthy"));
+    }
+
+    #[tokio::test]
+    async fn rename_roles_skips_when_source_role_still_present() {
+        let node = test_node(false);
+        let mut spec = ComputeSpec::default();
+        spec.delta_operations = Some(vec![delete_op("rename_role", "present", Some("renamed"))]);
+        let ctx = ctx_with(vec![role("present", None)], vec![]);
+
+        let ops = collect_ops(&node.params, &spec, &ctx, &HashSet::new(), &RenameRoles).await;
+
+        assert!(ops.is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_and_alter_roles_alters_changed_password() {
+        let node = test_node(false);
+        let mut spec = ComputeSpec::default();
+        spec.cluster.roles = vec![role("app", Some("SCRAM-SHA-256$new"))];
+        let ctx = ctx_with(vec![role("app", Some("SCRAM-SHA-256$old"))], vec![]);
+
+        let ops = collect_ops(
+            &node.params,
+            &spec,
+            &ctx,
+            &HashSet::new(),
+            &CreateAndAlterRoles,
+        )
+        .await;
+
+        assert_eq!(ops.len(), 1);
+        assert!(ops[0].query.starts_with("ALTER ROLE \"app\""));
+        assert!(ops[0].query.contains("PASSWORD 'SCRAM-SHA-256$new'"));
+    }
+
+    #[tokio::test]
+    async fn create_and_alter_roles_skips_unchanged_password() {
+        let node = test_node(false);
+        let mut spec = ComputeSpec::default();
+        spec.cluster.roles = vec![role("app", Some("SCRAM-SHA-256$same"))];
+        let ctx = ctx_with(vec![role("app", Some("SCRAM-SHA-256$same"))], vec![]);
+
+        let ops = collect_ops(
+            &node.params,
+            &spec,
+            &ctx,
+            &HashSet::new(),
+            &CreateAndAlterRoles,
+        )
+        .await;
+
+        assert!(ops.is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_and_alter_roles_creates_jwks_role_without_privileged_grant() {
+        let node = test_node(false);
+        let mut spec = ComputeSpec::default();
+        spec.cluster.roles = vec![role("app", None)];
+        let ctx = ctx_with(vec![], vec![]);
+        let jwks_roles: HashSet<String> = ["app".to_string()].into_iter().collect();
+
+        let ops = collect_ops(&node.params, &spec, &ctx, &jwks_roles, &CreateAndAlterRoles).await;
+
+        assert_eq!(ops.len(), 1);
+        assert!(ops[0].query.contains("CREATE ROLE \"app\""));
+        assert!(!ops[0].query.contains("IN ROLE"));
+        assert!(ops[0].query.contains("PASSWORD NULL"));
+    }
+
+    #[tokio::test]
+    async fn create_and_alter_databases_alters_owner() {
+        let node = test_node(false);
+        let mut spec = ComputeSpec::default();
+        spec.cluster.databases = vec![database("db1", "new_owner")];
+        let ctx = ctx_with(vec![], vec![database("db1", "old_owner")]);
+
+        let ops = collect_ops(
+            &node.params,
+            &spec,
+            &ctx,
+            &HashSet::new(),
+            &CreateAndAlterDatabases,
+        )
+        .await;
+
+        assert_eq!(ops.len(), 1);
+        assert_eq!(
+            ops[0].query,
+            "ALTER DATABASE \"db1\" OWNER TO \"new_owner\""
+        );
+        assert_eq!(ctx.read().await.dbs["db1"].owner, "new_owner");
+    }
+
+    #[tokio::test]
+    async fn rename_and_delete_databases_renames_known_db() {
+        let node = test_node(false);
+        let mut spec = ComputeSpec::default();
+        spec.delta_operations = Some(vec![delete_op("rename_db", "db1", Some("db2"))]);
+        let ctx = ctx_with(vec![], vec![database("db1", "app")]);
+
+        let ops = collect_ops(
+            &node.params,
+            &spec,
+            &ctx,
+            &HashSet::new(),
+            &RenameAndDeleteDatabases,
+        )
+        .await;
+
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].query, "ALTER DATABASE \"db1\" RENAME TO \"db2\"");
+        let guard = ctx.read().await;
+        assert!(!guard.dbs.contains_key("db1"));
+        assert!(guard.dbs.contains_key("db2"));
+    }
+
+    #[tokio::test]
+    async fn run_in_each_database_change_schema_perms() {
+        let node = test_node(false);
+        let spec = ComputeSpec::default();
+
+        let ctx = ctx_with(vec![], vec![]);
+        let system_db = RunInEachDatabase {
+            db: DB::SystemDB,
+            subphase: ChangeSchemaPerms,
+        };
+        assert!(
+            collect_ops(&node.params, &spec, &ctx, &HashSet::new(), &system_db)
+                .await
+                .is_empty()
+        );
+
+        let absent_db = RunInEachDatabase {
+            db: DB::new(database("absent", "app")),
+            subphase: ChangeSchemaPerms,
+        };
+        assert!(
+            collect_ops(&node.params, &spec, &ctx, &HashSet::new(), &absent_db)
+                .await
+                .is_empty()
+        );
+
+        let ctx = ctx_with(vec![], vec![database("db1", "app")]);
+        let present_db = RunInEachDatabase {
+            db: DB::new(database("db1", "app")),
+            subphase: ChangeSchemaPerms,
+        };
+        let ops = collect_ops(&node.params, &spec, &ctx, &HashSet::new(), &present_db).await;
+
+        assert_eq!(ops.len(), 2);
+        // The owner is rendered as a dollar-quoted literal by `pg_quote_dollar()`.
+        assert!(ops[0].query.contains("$x$app$x$"));
+        assert!(ops[1].query.contains("cloud_admin"));
+        assert!(!ops[1].query.contains("neon_superuser"));
+    }
+
+    #[tokio::test]
+    async fn delete_db_role_references_reassigns_and_drops_owned() {
+        let node = test_node(false);
+        let mut spec = ComputeSpec::default();
+        spec.delta_operations = Some(vec![delete_op("delete_role", "legacy", None)]);
+
+        let ctx = ctx_with(vec![role("legacy", None)], vec![database("db1", "app")]);
+        let phase = RunInEachDatabase {
+            db: DB::new(database("db1", "app")),
+            subphase: DeleteDBRoleReferences,
+        };
+        let ops = collect_ops(&node.params, &spec, &ctx, &HashSet::new(), &phase).await;
+
+        assert_eq!(ops.len(), 3);
+        assert_eq!(ops[0].query, "REASSIGN OWNED BY \"legacy\" TO \"app\"");
+        // The revoke script is rendered with the role dollar-quoted, and the
+        // `neon_superuser` -> privileged role substitution (a no-op here) must
+        // not break the template.
+        assert!(ops[1].query.contains("$x$legacy$x$"));
+        assert!(ops[1].query.contains("REVOKE ALL PRIVILEGES"));
+        assert_eq!(ops[2].query, "DROP OWNED BY \"legacy\"");
+
+        // The database owner itself is skipped, and so are unknown roles.
+        let owned_ctx = ctx_with(vec![role("legacy", None)], vec![database("db1", "legacy")]);
+        let owned_db = RunInEachDatabase {
+            db: DB::new(database("db1", "legacy")),
+            subphase: DeleteDBRoleReferences,
+        };
+        assert!(
+            collect_ops(&node.params, &spec, &owned_ctx, &HashSet::new(), &owned_db)
+                .await
+                .is_empty()
+        );
+
+        let unknown_ctx = ctx_with(vec![], vec![database("db1", "app")]);
+        let unknown_role_db = RunInEachDatabase {
+            db: DB::new(database("db1", "app")),
+            subphase: DeleteDBRoleReferences,
+        };
+        assert!(
+            collect_ops(
+                &node.params,
+                &spec,
+                &unknown_ctx,
+                &HashSet::new(),
+                &unknown_role_db
+            )
+            .await
+            .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn drop_logical_subscriptions_skips_system_db() {
+        let node = test_node(false);
+        let spec = ComputeSpec::default();
+        let ctx = ctx_with(vec![], vec![database("db1", "app")]);
+
+        let user_db = RunInEachDatabase {
+            db: DB::new(database("db1", "app")),
+            subphase: DropLogicalSubscriptions,
+        };
+        let ops = collect_ops(&node.params, &spec, &ctx, &HashSet::new(), &user_db).await;
+        assert_eq!(ops.len(), 1);
+        assert!(
+            ops[0]
+                .comment
+                .as_deref()
+                .unwrap_or_default()
+                .contains("optionally dropping subscriptions")
+        );
+
+        let system_db = RunInEachDatabase {
+            db: DB::SystemDB,
+            subphase: DropLogicalSubscriptions,
+        };
+        assert!(
+            collect_ops(&node.params, &spec, &ctx, &HashSet::new(), &system_db)
+                .await
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn db_debug_and_ownership_helpers() {
+        let user_db = DB::new(database("db1", "app"));
+        assert!(user_db.is_owned_by(&PgIdent::from("app")));
+        assert!(!user_db.is_owned_by(&PgIdent::from("other")));
+        assert_eq!(format!("{user_db:?}"), "UserDB(\"db1\")");
+
+        assert_eq!(format!("{:?}", DB::SystemDB), "SystemDB");
+        assert!(!DB::SystemDB.is_owned_by(&PgIdent::from("app")));
+    }
+
+    #[test]
+    fn max_service_connections_init_buckets_settings() {
+        let node = test_node(false);
+        let state = init_state();
+
+        for (max_connections, expected) in [
+            ("5", 5),
+            ("15", 10),
+            ("60", 20),
+            ("300", 100),
+            ("1000", 100),
+            ("not-a-number", 10),
+        ] {
+            let spec = spec_with_settings(vec![option("max_connections", max_connections)]);
+            assert_eq!(
+                node.max_service_connections(&state, &spec),
+                expected,
+                "max_connections={max_connections}"
+            );
+        }
+    }
+
+    #[test]
+    fn max_service_connections_init_uses_postgresql_conf() {
+        let node = test_node(false);
+        let state = init_state();
+
+        for (postgresql_conf, expected) in [
+            ("max_connections = 60\nmax_connections = 15", 20),
+            ("max_connections = 42", 14),
+            ("  # max_connections = 5", 10),
+            ("max_connections\n", 10),
+        ] {
+            let mut spec = ComputeSpec::default();
+            spec.cluster.postgresql_conf = Some(postgresql_conf.to_string());
+            assert_eq!(
+                node.max_service_connections(&state, &spec),
+                expected,
+                "postgresql_conf={postgresql_conf}"
+            );
+        }
+    }
+
+    #[test]
+    fn max_service_connections_init_defaults_and_precedence() {
+        let node = test_node(false);
+        let state = init_state();
+
+        let spec = ComputeSpec::default();
+        assert_eq!(node.max_service_connections(&state, &spec), 10);
+
+        let mut spec = spec_with_settings(vec![option("max_connections", "5")]);
+        spec.cluster.postgresql_conf = Some("max_connections = 300".to_string());
+        assert_eq!(node.max_service_connections(&state, &spec), 5);
+    }
+
+    #[test]
+    fn max_service_connections_running_uses_superuser_reserved() {
+        let node = test_node(false);
+        let state = running_state();
+
+        assert_eq!(
+            node.max_service_connections(&state, &ComputeSpec::default()),
+            3
+        );
+
+        for (reserved, expected) in [("10", 9), ("1", 1), ("0", 1), ("abc", 3)] {
+            let spec = spec_with_settings(vec![option("superuser_reserved_connections", reserved)]);
+            assert_eq!(
+                node.max_service_connections(&state, &spec),
+                expected,
+                "superuser_reserved_connections={reserved}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_spec_phase_debug_strings() {
+        assert_eq!(
+            format!("{:?}", ApplySpecPhase::CreateAndAlterAllRoles),
+            "CreateAndAlterAllRoles"
+        );
+        assert_eq!(
+            format!("{:?}", ApplySpecPhase::SetupDatabasesAndSchema),
+            "SetupDatabasesAndSchema"
+        );
+        assert_eq!(
+            format!("{:?}", ApplySpecPhase::SetupExtensionsGrantsMisc),
+            "SetupExtensionsGrantsMisc"
+        );
+
+        assert_eq!(
+            format!("{:?}", PerDatabasePhase::ChangeSchemaPerms),
+            "ChangeSchemaPerms"
+        );
+        assert_eq!(
+            format!("{:?}", PerDatabasePhase::DeleteDBRoleReferences),
+            "DeleteDBRoleReferences"
+        );
+        assert_eq!(
+            format!("{:?}", PerDatabasePhase::DropLogicalSubscriptions),
+            "DropLogicalSubscriptions"
+        );
+    }
+}

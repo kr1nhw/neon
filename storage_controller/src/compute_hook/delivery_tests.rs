@@ -3,7 +3,10 @@ use std::time::Duration;
 use pageserver_api::shard::{DEFAULT_STRIPE_SIZE, ShardCount, ShardNumber};
 use utils::id::{NodeId, TenantId};
 
-use super::tests::{ready_tenant_state, request_body, spawn_mock_server, trigger_hook_config};
+use super::tests::{
+    install_tracing_subscriber, ready_tenant_state, request_body, spawn_mock_server,
+    trigger_hook_config,
+};
 use super::*;
 
 // ---------------------------------------------------------------------------
@@ -184,6 +187,10 @@ fn trigger_retry_delay_fast_then_aging_ladder() {
 /// through the ladder; shutdown is the only exit besides delivery.
 #[tokio::test]
 async fn notify_execute_trigger_mode_never_drops_retryable_failures() {
+    // The retry ladder logs on every attempt; a subscriber makes those
+    // arguments evaluate.
+    install_tracing_subscriber();
+
     let (addr, received, server) = spawn_mock_server("503 Service Unavailable").await;
     let tenant = TenantId::from([0xab; 16]);
     let (tenants, send_result) = ready_tenant_state(tenant);

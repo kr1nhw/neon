@@ -3121,4 +3121,243 @@ mod test {
         fixture.detach_all_for_tests();
         Ok(())
     }
+
+    /// Drive one request through the real router and return `(status, body text)`.
+    ///
+    /// The router is rebuilt per call: it keeps the helper free of the
+    /// `RequestServiceBuilder` generic parameters, and a test only needs a
+    /// handful of requests.
+    async fn dispatch(
+        service: &Arc<crate::service::Service>,
+        request: Request<Body>,
+    ) -> anyhow::Result<(StatusCode, String)> {
+        use hyper::service::Service as HyperService;
+        use std::future::poll_fn;
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        let router = make_router(
+            service.clone(),
+            // No auth configured: requests pass `check_permissions` in dev mode.
+            None,
+            BuildInfo {
+                revision: "test",
+                build_tag: "test",
+            },
+        );
+        let router = router
+            .build()
+            .map_err(|e| anyhow::anyhow!("router build: {e:?}"))?;
+        let builder = routerify::RequestServiceBuilder::new(router)
+            .map_err(|e| anyhow::anyhow!("request service: {e:?}"))?;
+        let mut service = builder.build(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 80));
+        poll_fn(|ctx| service.poll_ready(ctx))
+            .await
+            .map_err(|e| anyhow::anyhow!("request service not ready: {e:?}"))?;
+
+        let response = service
+            .call(request)
+            .await
+            .map_err(|e| anyhow::anyhow!("request failed: {e:?}"))?;
+        let status = response.status();
+        let body = hyper::body::to_bytes(response.into_body()).await?;
+        Ok((status, String::from_utf8_lossy(&body).into_owned()))
+    }
+
+    fn json_put(path: String, body: serde_json::Value) -> Request<Body> {
+        Request::put(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    /// The DEK registration handler rejects every malformed payload before it can
+    /// reach the database, and reports "encryption disabled" as 412 rather than as
+    /// an internal error when the deployment has no key service configured.
+    #[tokio::test]
+    async fn lakebase_key_register_rejects_bad_payloads() -> anyhow::Result<()> {
+        let service = crate::service::Service::new_for_tests(&[], vec![], vec![]).await?;
+        let lakebase_tenant = "0123456789abcdef0123456789abcdef";
+        let good_plain_key = "ab".repeat(32);
+
+        // Path key_version and body key_version disagree.
+        let (status, body) = dispatch(
+            &service,
+            json_put(
+                format!("/internal/lakebase-keys/{lakebase_tenant}/versions/2"),
+                serde_json::json!({
+                    "key_version": 1,
+                    "key_id": "kid",
+                    "enc_key": "00",
+                    "plain_key": good_plain_key,
+                }),
+            ),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("key_version mismatch"), "{body}");
+
+        // enc_key is not hex.
+        let (status, body) = dispatch(
+            &service,
+            json_put(
+                format!("/internal/lakebase-keys/{lakebase_tenant}/versions/1"),
+                serde_json::json!({
+                    "key_version": 1,
+                    "key_id": "kid",
+                    "enc_key": "zz",
+                    "plain_key": good_plain_key,
+                }),
+            ),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("invalid hex in enc_key"), "{body}");
+
+        // plain_key decodes but is not a 32-byte AES-256 DEK.
+        let (status, body) = dispatch(
+            &service,
+            json_put(
+                format!("/internal/lakebase-keys/{lakebase_tenant}/versions/1"),
+                serde_json::json!({
+                    "key_version": 1,
+                    "key_id": "kid",
+                    "enc_key": "00",
+                    "plain_key": "0011",
+                }),
+            ),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("must be exactly 32 bytes"), "{body}");
+
+        // Well-formed request, but this deployment has no key service: the
+        // deployment-level gate rejects it as a configuration error (412), and the
+        // upcall alias must behave the same.
+        for path in [
+            format!("/internal/lakebase-keys/{lakebase_tenant}/versions/1"),
+            format!("/upcall/v1/internal/tenant-keys/{lakebase_tenant}/versions/1"),
+        ] {
+            let (status, body) = dispatch(
+                &service,
+                json_put(
+                    path.clone(),
+                    serde_json::json!({
+                        "key_version": 1,
+                        "key_id": "kid",
+                        "enc_key": "00",
+                        "plain_key": good_plain_key,
+                    }),
+                ),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{path}: {body}");
+            assert!(body.contains("encryption disabled"), "{path}: {body}");
+        }
+
+        Ok(())
+    }
+
+    /// The tenant-mapping and key-read routes validate path/body ids themselves, so a
+    /// bad request never reaches the (unconnected) fixture database.
+    #[tokio::test]
+    async fn tenant_key_routes_reject_bad_ids() -> anyhow::Result<()> {
+        let service = crate::service::Service::new_for_tests(&[], vec![], vec![]).await?;
+        let tenant = TenantId::from([0x22; 16]);
+        let other = TenantId::from([0x33; 16]);
+
+        // Unparseable tenant id in the path.
+        let (status, body) = dispatch(
+            &service,
+            json_put(
+                "/internal/tenant-key-mapping/not-a-tenant".to_string(),
+                serde_json::json!({
+                    "neon_tenant_id": tenant.to_string(),
+                    "lakebase_tenant_id": "lb",
+                }),
+            ),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+        // Path and body disagree about the neon tenant.
+        let (status, body) = dispatch(
+            &service,
+            json_put(
+                format!("/internal/tenant-key-mapping/{tenant}"),
+                serde_json::json!({
+                    "neon_tenant_id": other.to_string(),
+                    "lakebase_tenant_id": "lb",
+                }),
+            ),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("neon_tenant_id mismatch"), "{body}");
+
+        // A well-formed mapping registration reaches the fixture persistence, which
+        // has no database: the route must answer 5xx, not 2xx.
+        let (status, body) = dispatch(
+            &service,
+            json_put(
+                format!("/upcall/v1/internal/tenant-key-mapping/{tenant}"),
+                serde_json::json!({
+                    "neon_tenant_id": tenant.to_string(),
+                    "lakebase_tenant_id": "lb",
+                }),
+            ),
+        )
+        .await?;
+        assert!(status.is_server_error(), "{status}: {body}");
+
+        // Same for the read routes: a bad id is rejected by the handler before any
+        // database work happens.
+        for path in [
+            "/internal/tenant-keys/nope/versions/1".to_string(),
+            "/upcall/v1/internal/tenant-keys/nope/versions/1".to_string(),
+            "/internal/tenant-keys/nope/current".to_string(),
+            "/upcall/v1/internal/tenant-keys/nope/current".to_string(),
+        ] {
+            let (status, body) = dispatch(&service, Request::get(path.clone()).body(Body::empty())?)
+                .await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        }
+
+        Ok(())
+    }
+
+    // The two lakebase request bodies are deserialized with `serde`; a renamed
+    // or missing field would silently break the management-plane wire contract.
+    #[test]
+    fn lakebase_request_bodies_deserialize_field_by_field() {
+        let key: RegisterLakebaseKeyRequest = serde_json::from_value(serde_json::json!({
+            "key_version": 7,
+            "key_id": "kid",
+            "enc_key": "00ff",
+            "plain_key": "aabb",
+        }))
+        .unwrap();
+        assert_eq!(key.key_version, 7);
+        assert_eq!(key.key_id, "kid");
+        assert_eq!(key.enc_key, "00ff");
+        assert_eq!(key.plain_key, "aabb");
+
+        // Every field is mandatory.
+        assert!(
+            serde_json::from_value::<RegisterLakebaseKeyRequest>(serde_json::json!({
+                "key_id": "kid",
+                "enc_key": "00ff",
+                "plain_key": "aabb",
+            }))
+            .is_err()
+        );
+
+        // The two tenant ids are plain strings on the wire.
+        let mapping: RegisterTenantKeyMappingRequest = serde_json::from_value(serde_json::json!({
+            "neon_tenant_id": "0123456789abcdef0123456789abcdef",
+            "lakebase_tenant_id": "lb-1",
+        }))
+        .unwrap();
+        assert_eq!(mapping.neon_tenant_id, "0123456789abcdef0123456789abcdef");
+        assert_eq!(mapping.lakebase_tenant_id, "lb-1");
+    }
 }

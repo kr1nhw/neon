@@ -37,3 +37,8 @@ docker-compose/docker-compose-parallel.yml
 # various files for local testing
 /proxy/.subzero
 local_proxy.json
+
+# Patched third-party sources materialized from
+# third_party/rust-postgres-gaussdb/0001-gaussdb-sha256-auth.patch; the build scripts append
+# third_party/rust-postgres-gaussdb/Cargo.patch.toml to point Cargo at it (see the README).
+/.deps/

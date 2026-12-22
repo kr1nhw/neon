@@ -1480,6 +1480,43 @@ mod tests {
         assert_eq!(url.as_str(), "https://other-jobserver:8080/");
     }
 
+    /// Plain Redis auth either takes the URL from `--redis-plain` or fails with a
+    /// hint pointing at the CSMS template; it must never silently disable Redis.
+    #[tokio::test]
+    async fn configure_redis_plain_auth_uses_the_url_or_fails_with_a_hint() {
+        // An explicit URL is used as-is and produces a provider without dialing
+        // out: static credentials are not fetched during construction.
+        let args = super::ProxyCliArgs::parse_from([
+            "proxy",
+            "--redis-auth-type",
+            "plain",
+            "--redis-plain",
+            "redis://127.0.0.1:6379/0",
+            "--redis-cluster",
+        ]);
+        let provider = super::configure_redis(&args)
+            .await
+            .expect("an explicit plain URL must configure Redis");
+        assert!(
+            provider.is_some(),
+            "plain auth must produce a Redis connection provider"
+        );
+
+        // No URL and no template is a configuration error that names both ways
+        // out, so an operator can tell what to set.
+        // SAFETY: only `configure_redis` reads this variable, and no other test
+        // in this binary writes it.
+        unsafe { std::env::remove_var("LAKEBASE_REDIS_URL_TEMPLATE") };
+        let args = super::ProxyCliArgs::parse_from(["proxy", "--redis-auth-type", "plain"]);
+        let error = super::configure_redis(&args)
+            .await
+            .err()
+            .expect("plain auth without a URL and without a template must fail");
+        let message = format!("{error:#}");
+        assert!(message.contains("--redis-plain"), "{message}");
+        assert!(message.contains("LAKEBASE_REDIS_URL_TEMPLATE"), "{message}");
+    }
+
     /// `--tls-key` must win: the file source is returned without touching CSMS.
     #[tokio::test]
     async fn resolve_tls_key_source_prefers_tls_key_flag() {

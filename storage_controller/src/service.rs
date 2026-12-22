@@ -68,6 +68,7 @@ use utils::lsn::Lsn;
 use utils::shard::ShardIndex;
 use utils::sync::gate::{Gate, GateGuard};
 use utils::{failpoint_support, pausable_failpoint};
+use uuid::Uuid;
 
 use crate::background_node_operations::{
     Delete, Drain, Fill, MAX_RECONCILES_PER_OPERATION, Operation, OperationError, OperationHandler,
@@ -1264,6 +1265,8 @@ impl Service {
     ///
     /// 推送幂等（节点侧 ingest 覆盖同版本 key），因此"先推送后落库"不会引入
     /// 半状态；若推送成功但落库失败，节点多缓存一份 key，无害且可被重试覆盖。
+    // 8 个参数：注册请求的字段本身就是这么多，拆结构体会让调用点更晦涩。
+    #[allow(clippy::too_many_arguments)]
     pub async fn register_lakebase_key(
         &self,
         lakebase_tenant_id: String,
@@ -1328,17 +1331,18 @@ impl Service {
         // Phase 1（无锁）：为每个 neon tenant 解析 safekeeper 集合（sk_set，DB 查询）。
         let mut pending: Vec<(utils::id::TenantId, String, Vec<utils::id::NodeId>)> = Vec::new();
         for neon in &neon_tenants {
-            let neon_arr: [u8; 16] = neon
-                .as_slice()
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("invalid neon tenant id length"))?;
-            let tenant_id = utils::id::TenantId::from_array(neon_arr);
+            // `neon_tenants` 来自 `tenant_key_mapping.neon_tenant_id`（UUID 列），
+            // 在 Rust 侧保持字节数组形态向节点下发（节点侧按 `TenantId` 解析）。
+            let tenant_id = utils::id::TenantId::from_array(neon.into_bytes());
             let path = format!(
                 "/internal/lakebase-keys/{}/versions/{}",
-                hex::encode(neon),
+                hex::encode(neon.into_bytes()),
                 key_version
             );
-            let timelines = self.persistence.list_timelines_for_tenant(tenant_id).await?;
+            let timelines = self
+                .persistence
+                .list_timelines_for_tenant(tenant_id)
+                .await?;
             let sk_ids: Vec<utils::id::NodeId> = timelines
                 .iter()
                 .flat_map(|t| t.sk_set.iter().map(|id| utils::id::NodeId(*id as u64)))
@@ -1354,9 +1358,7 @@ impl Service {
                 let mut node_ids: Vec<utils::id::NodeId> = sk_ids.clone();
                 for shard in state.tenants.values() {
                     if shard.tenant_shard_id.tenant_id == *tenant_id {
-                        node_ids.extend(
-                            shard.attached_locations().into_iter().map(|(nid, _)| nid),
-                        );
+                        node_ids.extend(shard.attached_locations().into_iter().map(|(nid, _)| nid));
                         node_ids.extend(shard.intent.get_secondary().iter().copied());
                     }
                 }
@@ -1395,7 +1397,13 @@ impl Service {
                     tracing::info!(%url, key_version, "key ingest push ok");
                 }
                 Ok(resp) if resp.status() == StatusCode::BAD_REQUEST => {
-                    let brief: String = resp.text().await.unwrap_or_default().chars().take(200).collect();
+                    let brief: String = resp
+                        .text()
+                        .await
+                        .unwrap_or_default()
+                        .chars()
+                        .take(200)
+                        .collect();
                     return Err(anyhow::Error::new(EncryptionNotConfiguredError(format!(
                         "storage node {url} rejected key ingest with HTTP 400 (key service not configured? encryption disabled on kernel node); body: {brief}"
                     ))));
@@ -1427,7 +1435,7 @@ impl Service {
     ) -> anyhow::Result<()> {
         self.persistence
             .upsert_tenant_key_mapping_with_audit(
-                &neon_tenant_id,
+                Uuid::from_bytes(neon_tenant_id),
                 &lakebase_tenant_id,
                 &requester,
             )
@@ -1453,7 +1461,7 @@ impl Service {
             if let Some(cached) = self.encryption_enabled_cache.get(lakebase) {
                 // 缓存命中，回填数据库。
                 self.persistence
-                    .update_encryption_enabled(neon_tenant_id, cached)
+                    .update_encryption_enabled(Uuid::from_bytes(*neon_tenant_id), cached)
                     .await?;
                 return Ok(cached);
             }
@@ -1472,7 +1480,7 @@ impl Service {
             // 若 DB 更新失败提前返回，内存缓存未被污染，后续请求仍会回源
             // admin 重试，而不是命中一个与 DB 不一致的缓存条目反复失败。
             self.persistence
-                .update_encryption_enabled(neon_tenant_id, enabled)
+                .update_encryption_enabled(Uuid::from_bytes(*neon_tenant_id), enabled)
                 .await?;
             self.encryption_enabled_cache.insert(lakebase, enabled);
             return Ok(enabled);
@@ -1496,7 +1504,7 @@ impl Service {
         // neon id 推导 lakebase id）。
         let Some((lakebase, encryption_enabled)) = self
             .persistence
-            .get_tenant_encryption_status(&neon_tenant_id)
+            .get_tenant_encryption_status(Uuid::from_bytes(neon_tenant_id))
             .await?
         else {
             return Ok(None);
@@ -1517,7 +1525,7 @@ impl Service {
         // 本地 key 元数据缺失时，主动调 lakebase-admin 拉取并回填缓存。
         let (key_id, plain_key) = match self
             .persistence
-            .get_tenant_key_metadata(&neon_tenant_id, key_version)
+            .get_tenant_key_metadata(Uuid::from_bytes(neon_tenant_id), key_version)
             .await?
         {
             Some((_, kid)) => {
@@ -1550,7 +1558,7 @@ impl Service {
         self.persistence
             .insert_key_access_audit(
                 &lakebase,
-                Some(&neon_tenant_id),
+                Some(Uuid::from_bytes(neon_tenant_id)),
                 &requester,
                 "get_plain",
                 Some(key_version),
@@ -1576,7 +1584,7 @@ impl Service {
     ) -> anyhow::Result<Option<i32>> {
         let Some((lakebase, encryption_enabled)) = self
             .persistence
-            .get_tenant_encryption_status(&neon_tenant_id)
+            .get_tenant_encryption_status(Uuid::from_bytes(neon_tenant_id))
             .await?
         else {
             // 无映射：无法解析 lakebase id，视为未注册加密租户。
@@ -2783,8 +2791,9 @@ impl Service {
             LeadershipStatus::Leader
         };
 
-        let key_material_cache =
-            Arc::new(crate::key_material::KeyMaterialCache::new(config.key_material_cache_capacity));
+        let key_material_cache = Arc::new(crate::key_material::KeyMaterialCache::new(
+            config.key_material_cache_capacity,
+        ));
         let encryption_enabled_cache = Arc::new(crate::key_material::EncryptionEnabledCache::new(
             config.key_material_cache_capacity,
         ));
@@ -11885,7 +11894,7 @@ mod tests {
                 return None;
             }
         };
-        let p = Persistence::new(url).await;
+        let p = Persistence::new(url, crate::persistence::DatabaseKind::Postgres, None).await;
         p.migration_run().await.expect("migrations must apply");
         Some(Arc::new(p))
     }

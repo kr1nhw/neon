@@ -920,6 +920,8 @@ fn read_pidfile() -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::process::ExitStatusExt;
 
     #[test]
     fn backoff_is_exponential_and_capped() {
@@ -1110,5 +1112,888 @@ mod tests {
         let err = cfg.write_userlist().expect_err("must fail");
         let msg = format!("{err:#}");
         assert!(msg.contains("failed to create PgBouncer state dir"), "unexpected: {msg}");
+    }
+
+    /// Unique temp dir per test. Unit tests run as an arbitrary user in CI, so the
+    /// real paths (`/etc/pgbouncer.ini`, `/var/db/postgres/pgbouncer`) are never used.
+    fn temp_dir_for(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pgbouncer-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create PgBouncer test dir");
+        dir
+    }
+
+    /// Config whose admin identity differs from `auth_user`, so the `admin_users`
+    /// and `userlist.txt` joins have a second, distinct user to add - plus a
+    /// duplicate that must be dropped.
+    fn temp_config(dir: &std::path::Path) -> PgBouncerRuntimeConfig {
+        PgBouncerRuntimeConfig {
+            ini_path: dir.join("pgbouncer.ini").to_string_lossy().to_string(),
+            userlist_path: dir
+                .join("state")
+                .join("userlist.txt")
+                .to_string_lossy()
+                .to_string(),
+            port: PGBOUNCER_PORT,
+            backend_host: "127.0.0.1".to_string(),
+            backend_port: 55433,
+            auth_user: "cloud_admin".to_string(),
+            admin: AdminCreds {
+                user: "pgbouncer_admin".to_string(),
+                password: "admin-secret".to_string(),
+                source: "test",
+                extra_userlist: vec![
+                    // Same user as the admin identity: must be deduplicated.
+                    ("pgbouncer_admin".to_string(), "stale-secret".to_string()),
+                    ("cloud_admin".to_string(), "conn-pass".to_string()),
+                ],
+            },
+            settings: IndexMap::new(),
+            tls_config: None,
+        }
+    }
+
+    /// Set (`Some`) or clear (`None`) one environment variable.
+    #[allow(unsafe_code)]
+    fn set_env(key: &str, value: Option<&std::ffi::OsStr>) {
+        // SAFETY: unit tests in this crate share one process, but no other test in
+        // `compute_tools` reads `AUTOSCALING`, `NEON_PGBOUNCER_DISABLED`,
+        // `PGBOUNCER_ADMIN_USER` or `PGBOUNCER_PASSWORD` concurrently, and every
+        // caller restores the previous values before returning.
+        unsafe {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+
+    /// Serializes the two tests that inspect the process-wide pid atomics, so
+    /// `--test-threads=4` cannot let one observe the other's pid.
+    static PID_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn pid_guard() -> std::sync::MutexGuard<'static, ()> {
+        PID_LOCK.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    #[test]
+    fn write_ini_rewrites_the_runtime_section() {
+        let dir = temp_dir_for("ini-runtime");
+        let cfg = temp_config(&dir);
+        std::fs::write(
+            &cfg.ini_path,
+            "[databases]\n\n[pgbouncer]\npool_mode = transaction\nmax_client_conn = 500\n",
+        )
+        .expect("seed the image-provided ini");
+
+        cfg.write_ini().expect("write_ini must succeed");
+
+        let conf = Ini::load_from_file(&cfg.ini_path).expect("the rewritten ini must parse");
+        assert_eq!(
+            conf.get_from(Some("pgbouncer"), "listen_addr"),
+            Some("0.0.0.0")
+        );
+        assert_eq!(
+            conf.get_from(Some("pgbouncer"), "listen_port"),
+            Some(PGBOUNCER_PORT.to_string().as_str())
+        );
+        assert_eq!(
+            conf.get_from(Some("pgbouncer"), "auth_file"),
+            Some(cfg.userlist_path.as_str())
+        );
+        // Admin and stats users are exactly the users listed in `userlist.txt`.
+        assert_eq!(
+            conf.get_from(Some("pgbouncer"), "admin_users"),
+            Some("pgbouncer_admin,cloud_admin")
+        );
+        assert_eq!(
+            conf.get_from(Some("pgbouncer"), "stats_users"),
+            Some("pgbouncer_admin,cloud_admin")
+        );
+        assert_eq!(
+            conf.get_from(Some("pgbouncer"), "pidfile"),
+            Some(PGBOUNCER_PIDFILE)
+        );
+        assert_eq!(
+            conf.get_from(Some("pgbouncer"), "unix_socket_dir"),
+            Some("/tmp/")
+        );
+        assert_eq!(
+            conf.get_from(Some("pgbouncer"), "server_reset_query"),
+            Some("DISCARD ALL")
+        );
+        assert_eq!(
+            conf.get_from(Some("pgbouncer"), "server_reset_query_always"),
+            Some("1")
+        );
+        assert_eq!(
+            conf.get_from(Some("pgbouncer"), "max_prepared_statements"),
+            Some("200")
+        );
+        // Untouched image defaults survive the rewrite.
+        assert_eq!(
+            conf.get_from(Some("pgbouncer"), "pool_mode"),
+            Some("transaction")
+        );
+        assert_eq!(
+            conf.get_from(Some("pgbouncer"), "max_client_conn"),
+            Some("500")
+        );
+        // One wildcard database entry pointing at this compute's Postgres.
+        assert_eq!(
+            conf.get_from(Some("databases"), "*"),
+            Some(cfg.database_entry().as_str())
+        );
+    }
+
+    #[test]
+    fn write_ini_applies_control_plane_settings_and_client_tls() {
+        let dir = temp_dir_for("ini-settings");
+        let mut cfg = temp_config(&dir);
+        std::fs::write(
+            &cfg.ini_path,
+            "[databases]\n\n[pgbouncer]\npool_mode = transaction\n",
+        )
+        .expect("seed the image-provided ini");
+        cfg.settings
+            .insert("default_pool_size".to_string(), "42".to_string());
+        cfg.settings
+            .insert("pool_mode".to_string(), "session".to_string());
+        cfg.tls_config = Some(TlsConfig {
+            key_path: "/tls/tls.key".to_string(),
+            cert_path: "/tls/tls.crt".to_string(),
+        });
+
+        cfg.write_ini().expect("write_ini must succeed");
+
+        let conf = Ini::load_from_file(&cfg.ini_path).expect("the rewritten ini must parse");
+        // Control-plane settings win over the image defaults ...
+        assert_eq!(
+            conf.get_from(Some("pgbouncer"), "default_pool_size"),
+            Some("42")
+        );
+        assert_eq!(
+            conf.get_from(Some("pgbouncer"), "pool_mode"),
+            Some("session")
+        );
+        // ... and TLS is terminated inside PgBouncer when the control plane asks.
+        assert_eq!(
+            conf.get_from(Some("pgbouncer"), "client_tls_cert_file"),
+            Some("/tls/tls.crt")
+        );
+        assert_eq!(
+            conf.get_from(Some("pgbouncer"), "client_tls_key_file"),
+            Some("/tls/tls.key")
+        );
+        assert_eq!(
+            conf.get_from(Some("pgbouncer"), "client_tls_sslmode"),
+            Some("allow")
+        );
+    }
+
+    #[test]
+    fn write_ini_reports_a_missing_pgbouncer_section() {
+        let dir = temp_dir_for("ini-no-section");
+        let cfg = temp_config(&dir);
+        let seeded = "[databases]\n\n[users]\nsomeone = 1\n";
+        std::fs::write(&cfg.ini_path, seeded).expect("seed an ini without [pgbouncer]");
+
+        let err = cfg
+            .write_ini()
+            .expect_err("a missing [pgbouncer] section must fail");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("has no [pgbouncer] section"),
+            "unexpected: {msg}"
+        );
+        assert!(msg.contains(&cfg.ini_path), "the path must be in: {msg}");
+        // The operator's file is left untouched instead of being half-rewritten.
+        assert_eq!(std::fs::read_to_string(&cfg.ini_path).unwrap(), seeded);
+    }
+
+    #[test]
+    fn write_ini_reports_a_missing_ini_file() {
+        let dir = temp_dir_for("ini-missing");
+        let cfg = temp_config(&dir); // the ini is never created
+
+        let err = cfg.write_ini().expect_err("a missing ini must fail");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("failed to load PgBouncer ini"),
+            "unexpected: {msg}"
+        );
+        assert!(msg.contains(&cfg.ini_path), "the path must be in: {msg}");
+    }
+
+    #[test]
+    fn write_userlist_dedups_extra_users() {
+        let dir = temp_dir_for("userlist-dedup");
+        let cfg = temp_config(&dir); // `state/` does not exist yet
+
+        cfg.write_userlist().expect("userlist must be writable");
+
+        let content = std::fs::read_to_string(&cfg.userlist_path).expect("userlist must exist");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "the duplicate admin entry must be dropped: {content}"
+        );
+        assert_eq!(lines[0], "\"pgbouncer_admin\" \"admin-secret\"");
+        assert_eq!(lines[1], "\"cloud_admin\" \"conn-pass\"");
+
+        let mode = std::fs::metadata(&cfg.userlist_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "userlist must be 0600, got {mode:o}");
+    }
+
+    #[test]
+    fn write_userlist_reports_a_write_failure() {
+        let dir = temp_dir_for("userlist-write-error");
+        let cfg = temp_config(&dir);
+        // The parent exists, so creating the state dir succeeds and `write` is what
+        // fails - true for root as well, unlike permission bits.
+        std::fs::create_dir_all(&cfg.userlist_path).expect("create the state dir");
+
+        let err = cfg
+            .write_userlist()
+            .expect_err("writing over a directory must fail");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("failed to write PgBouncer userlist"),
+            "unexpected: {msg}"
+        );
+        assert!(
+            msg.contains(&cfg.userlist_path),
+            "the path must be in: {msg}"
+        );
+    }
+
+    #[test]
+    fn connstr_fragment_quotes_awkward_passwords() {
+        let admin = AdminCreds {
+            user: "cloud_admin".to_string(),
+            password: "p@ss word'".to_string(),
+            source: "test",
+            extra_userlist: vec![],
+        };
+        // A generated/env password with a space or a quote must stay one value.
+        assert_eq!(
+            admin.connstr_fragment(),
+            "user=cloud_admin sslmode=disable password='p@ss word\\''"
+        );
+        // ... and the redacted form never leaks it.
+        let masked = admin.masked();
+        assert!(!masked.contains("p@ss"), "the password leaked: {masked}");
+        assert!(masked.contains("<redacted>"), "unexpected: {masked}");
+    }
+
+    #[test]
+    fn endpoint_from_conn_conf_prefers_the_connstring_values() {
+        let conf: tokio_postgres::Config = "host=127.0.0.1 port=55444 user=cloud_admin \
+                                            password=s3cret"
+            .parse()
+            .expect("valid libpq connstring");
+        let (user, password, port) = endpoint_from_conn_conf(&conf);
+        assert_eq!(user, "cloud_admin");
+        assert_eq!(password.as_deref(), Some("s3cret"));
+        assert_eq!(port, 55444);
+
+        // The `-C` connstring may carry nothing but the host: fall back to the
+        // LakeBase defaults (superuser name and local Postgres port).
+        let bare: tokio_postgres::Config =
+            "host=127.0.0.1".parse().expect("valid libpq connstring");
+        let (user, password, port) = endpoint_from_conn_conf(&bare);
+        assert_eq!(user, "cloud_admin");
+        assert_eq!(password, None);
+        assert_eq!(port, 55433);
+    }
+
+    #[test]
+    fn is_running_and_process_liveness_track_the_pid() {
+        let _guard = pid_guard();
+        // Nothing recorded yet: neither process is considered running.
+        PGBOUNCER_PID.store(0, Ordering::SeqCst);
+        EXPORTER_PID.store(0, Ordering::SeqCst);
+        assert!(!is_running(), "pid 0 must not be reported as running");
+        assert!(!exporter_running(), "pid 0 must not be reported as running");
+
+        // Our own pid is alive; a live pid must not be reported as exited.
+        let self_pid = std::process::id();
+        PGBOUNCER_PID.store(self_pid, Ordering::SeqCst);
+        EXPORTER_PID.store(self_pid, Ordering::SeqCst);
+        assert!(is_running());
+        assert!(exporter_running());
+        assert!(process_alive(self_pid));
+        assert!(!wait_for_exit(self_pid, Duration::ZERO));
+
+        // A reaped child is gone, so the wait loop reports it immediately.
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 0")
+            .spawn()
+            .expect("spawn /bin/sh");
+        let dead_pid = child.id();
+        child.wait().expect("reap the helper process");
+        assert!(!process_alive(dead_pid));
+        assert!(wait_for_exit(dead_pid, Duration::from_millis(10)));
+
+        PGBOUNCER_PID.store(0, Ordering::SeqCst);
+        EXPORTER_PID.store(0, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn exporter_start_is_a_noop_without_the_binary() {
+        let _guard = pid_guard();
+        // The image ships `/bin/pgbouncer_exporter`; on a build/dev machine it is
+        // absent, which is exactly the "metrics unavailable" branch.
+        if Path::new(PGBOUNCER_EXPORTER_BIN).exists() {
+            return;
+        }
+        let dir = temp_dir_for("exporter-missing");
+        ensure_exporter_started(temp_config(&dir));
+        assert!(
+            !exporter_running(),
+            "no exporter may be reported when the binary is missing"
+        );
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn env_switches_control_enablement_and_credentials() {
+        let _guard = pid_guard();
+        // Restored before returning so no other test observes leaked state.
+        const KEYS: [&str; 4] = [
+            "AUTOSCALING",
+            "NEON_PGBOUNCER_DISABLED",
+            "PGBOUNCER_ADMIN_USER",
+            "PGBOUNCER_PASSWORD",
+        ];
+        let saved: Vec<Option<OsString>> = KEYS.iter().map(|key| std::env::var_os(key)).collect();
+
+        for key in KEYS {
+            set_env(key, None);
+        }
+
+        // K8s compute (no `AUTOSCALING`) with no disable flag: the pooler is on.
+        assert!(is_k8s(), "an unset AUTOSCALING means a K8s compute");
+        assert!(is_enabled(), "the pooler must default to enabled");
+        for value in ["", "0", "false", "False"] {
+            set_env("NEON_PGBOUNCER_DISABLED", Some(OsStr::new(value)));
+            assert!(is_enabled(), "{value:?} must keep the pooler enabled");
+        }
+        // The check trims and is case-insensitive, so `" false "` still means "on".
+        set_env("NEON_PGBOUNCER_DISABLED", Some(OsStr::new(" false ")));
+        assert!(is_enabled(), "the disable check must trim the value");
+        for value in ["1", "true", "yes", " 1 "] {
+            set_env("NEON_PGBOUNCER_DISABLED", Some(OsStr::new(value)));
+            assert!(!is_enabled(), "{value:?} must disable the pooler");
+        }
+
+        // VM computes are owned by sysvinit, so compute_ctl never manages the process.
+        set_env("AUTOSCALING", Some(OsStr::new("1")));
+        assert!(!is_k8s());
+        assert!(!is_enabled());
+
+        for key in KEYS {
+            set_env(key, None);
+        }
+
+        // `resolve()` reads the same matrix out of the process environment.
+        let admin = AdminCreds::resolve("cloud_admin", None);
+        assert_eq!(admin.user, PGBOUNCER_LOCAL_ADMIN_USER);
+        assert_eq!(admin.source, "generated");
+        assert!(!admin.password.is_empty());
+        assert!(admin.extra_userlist.is_empty());
+
+        set_env("PGBOUNCER_ADMIN_USER", Some(OsStr::new("pool_admin")));
+        let admin = AdminCreds::resolve("cloud_admin", None);
+        assert_eq!(admin.user, "pool_admin");
+        assert_eq!(admin.source, "generated (env user, no password)");
+        assert!(!admin.password.is_empty());
+        assert!(admin.extra_userlist.is_empty());
+
+        set_env("PGBOUNCER_PASSWORD", Some(OsStr::new("env-pass")));
+        let admin = AdminCreds::resolve("cloud_admin", Some("conn-pass"));
+        assert_eq!(admin.user, "pool_admin");
+        assert_eq!(admin.password, "env-pass");
+        assert_eq!(admin.source, "env");
+        // A real superuser password is still seeded for `auth_query`.
+        assert_eq!(
+            admin.extra_userlist,
+            vec![("cloud_admin".to_string(), "conn-pass".to_string())]
+        );
+
+        for (key, value) in KEYS.iter().zip(saved) {
+            set_env(key, value.as_deref());
+        }
+    }
+
+    /// A `Read` fixture that reports from `Drop` once the forwarding thread is done
+    /// with the stream, so the test never has to sleep and never waits forever.
+    struct SignalReader {
+        data: Option<std::io::Cursor<Vec<u8>>>,
+        error: Option<std::io::ErrorKind>,
+        done: std::sync::mpsc::Sender<()>,
+    }
+
+    impl std::io::Read for SignalReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(kind) = self.error.take() {
+                return Err(std::io::Error::new(kind, "simulated log stream failure"));
+            }
+            match &mut self.data {
+                Some(data) => std::io::Read::read(data, buf),
+                None => Ok(0),
+            }
+        }
+    }
+
+    impl Drop for SignalReader {
+        fn drop(&mut self) {
+            // The receiver is only gone if the test thread already panicked.
+            let _ = self.done.send(());
+        }
+    }
+
+    fn signal_reader(
+        data: Option<&[u8]>,
+        error: Option<std::io::ErrorKind>,
+    ) -> (SignalReader, std::sync::mpsc::Receiver<()>) {
+        let (done, wait) = std::sync::mpsc::channel();
+        let reader = SignalReader {
+            data: data.map(|bytes| std::io::Cursor::new(bytes.to_vec())),
+            error,
+            done,
+        };
+        (reader, wait)
+    }
+
+    /// `/bin/sleep` stands in for the supervised processes: these tests exercise the
+    /// signal handling and pid bookkeeping, but never start PgBouncer or Postgres.
+    fn spawn_sleeper() -> Child {
+        Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("/bin/sleep must be available")
+    }
+
+    /// Spawn the stand-in and reap it from a helper thread. Without the reaping the
+    /// exit would leave a zombie, which `process_alive` still reports as alive, so
+    /// the shutdown would sit out its full SIGINT timeout instead of moving on.
+    fn spawn_reaped_sleeper() -> (u32, std::sync::mpsc::Receiver<std::process::ExitStatus>) {
+        let mut child = spawn_sleeper();
+        let pid = child.id();
+        let (reaped, status) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let exit = child.wait().expect("/bin/sleep must be waitable");
+            // The receiver only goes away if the test already failed.
+            let _ = reaped.send(exit);
+        });
+        (pid, status)
+    }
+
+    /// Keeps `/tmp/pgbouncer.pid` out of the way for the duration of one test and
+    /// puts back whatever was there, so a leftover file on a build machine cannot
+    /// make a test pass without exercising anything.
+    ///
+    /// A machine that really runs PgBouncer is skipped instead of signalled.
+    struct PidfileGuard {
+        saved: Option<Vec<u8>>,
+    }
+
+    impl PidfileGuard {
+        fn acquire() -> Option<Self> {
+            let saved = std::fs::read(PGBOUNCER_PIDFILE).ok();
+            if read_pidfile().is_some_and(process_alive) {
+                return None;
+            }
+            let _ = std::fs::remove_file(PGBOUNCER_PIDFILE);
+            Some(Self { saved })
+        }
+    }
+
+    impl Drop for PidfileGuard {
+        fn drop(&mut self) {
+            match self.saved.take() {
+                Some(bytes) => {
+                    let _ = std::fs::write(PGBOUNCER_PIDFILE, bytes);
+                }
+                None => {
+                    let _ = std::fs::remove_file(PGBOUNCER_PIDFILE);
+                }
+            }
+        }
+    }
+
+    fn save_env(keys: &[&str]) -> Vec<Option<OsString>> {
+        keys.iter().map(|key| std::env::var_os(key)).collect()
+    }
+
+    fn restore_env(keys: &[&str], saved: Vec<Option<OsString>>) {
+        for (key, value) in keys.iter().zip(saved) {
+            set_env(key, value.as_deref());
+        }
+    }
+
+    fn current_thread_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("current-thread runtime")
+    }
+
+    /// Run `setup` (which spawns background tasks) on a current-thread runtime and
+    /// yield to the scheduler until `done` holds.
+    fn run_with_tasks<S, D>(setup: S, done: D)
+    where
+        S: FnOnce(),
+        D: Fn() -> bool,
+    {
+        let runtime = current_thread_runtime();
+        runtime.block_on(async {
+            setup();
+            for _ in 0..1_000 {
+                if done() {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+            panic!("the spawned task never settled");
+        });
+    }
+
+    const RECONCILE_ENV: [&str; 2] = ["AUTOSCALING", "NEON_PGBOUNCER_DISABLED"];
+
+    #[test]
+    fn log_forwarder_drains_lines_and_gives_up_on_read_errors() {
+        let (stream, done) =
+            signal_reader(Some(b"pfg: listening on 0.0.0.0:6432\nsecond line\n"), None);
+        spawn_log_forwarder("pgbouncer", stream);
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("the forwarding thread must consume the whole log stream");
+
+        let (stream, done) = signal_reader(None, Some(std::io::ErrorKind::BrokenPipe));
+        spawn_log_forwarder("pgbouncer_exporter", stream);
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("a broken log stream must end the forwarding thread");
+    }
+
+    #[test]
+    fn port_connectable_tracks_a_loopback_listener() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+        let port = listener.local_addr().expect("bound address").port();
+        assert!(
+            port_connectable(port),
+            "a bound loopback port must accept connections"
+        );
+        // Drain the probe connection first: a connection left in the accept queue
+        // keeps the closed port answerable for a moment.
+        listener
+            .set_nonblocking(true)
+            .expect("make the listener non-blocking");
+        for _ in 0..100 {
+            match listener.accept() {
+                Ok(_) => break,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(err) => panic!("accepting the probe connection failed: {err}"),
+            }
+        }
+        drop(listener);
+
+        let mut attempts = 0;
+        while port_connectable(port) {
+            attempts += 1;
+            assert!(attempts < 100, "a closed port must not stay reachable");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn supervisor_exits_immediately_when_shutdown_was_requested() {
+        let _guard = pid_guard();
+        let previous = SHUTDOWN_REQUESTED.swap(true, Ordering::SeqCst);
+        SUPERVISOR_ALIVE.store(false, Ordering::SeqCst);
+        PGBOUNCER_PID.store(0, Ordering::SeqCst);
+        PGBOUNCER_UP.set(0);
+        let dir = temp_dir_for("supervisor-shutdown");
+        let cfg = temp_config(&dir);
+
+        run_with_tasks(
+            || {
+                ensure_supervisor_started(cfg.clone());
+                // A second reconcile must reuse the running supervisor.
+                ensure_supervisor_started(cfg.clone());
+                assert!(
+                    SUPERVISOR_ALIVE.load(Ordering::SeqCst),
+                    "the supervisor must be registered before the task runs"
+                );
+            },
+            || !SUPERVISOR_ALIVE.load(Ordering::SeqCst),
+        );
+
+        assert_eq!(
+            PGBOUNCER_PID.load(Ordering::SeqCst),
+            0,
+            "a shutdown request must not lead to a spawn"
+        );
+        assert_eq!(PGBOUNCER_UP.get(), 0);
+        SHUTDOWN_REQUESTED.store(previous, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn exporter_start_is_idempotent_and_observes_the_shutdown_latch() {
+        let _guard = pid_guard();
+        let previous_shutdown = SHUTDOWN_REQUESTED.swap(true, Ordering::SeqCst);
+        EXPORTER_SUPERVISOR_ALIVE.store(false, Ordering::SeqCst);
+        EXPORTER_PID.store(0, Ordering::SeqCst);
+        let dir = temp_dir_for("exporter-supervisor");
+        let cfg = temp_config(&dir);
+        let binary_missing = !Path::new(PGBOUNCER_EXPORTER_BIN).exists();
+
+        run_with_tasks(
+            || {
+                ensure_exporter_started(cfg.clone());
+                // Without the binary the supervisor task is not started at all, so a
+                // second call returns before doing any work.
+                ensure_exporter_started(cfg.clone());
+                assert!(
+                    EXPORTER_SUPERVISOR_ALIVE.load(Ordering::SeqCst),
+                    "the exporter supervisor must be registered before the task runs"
+                );
+            },
+            || binary_missing || !EXPORTER_SUPERVISOR_ALIVE.load(Ordering::SeqCst),
+        );
+
+        assert_eq!(
+            EXPORTER_PID.load(Ordering::SeqCst),
+            0,
+            "a shutdown request must not lead to a spawn"
+        );
+        if !binary_missing {
+            assert!(
+                !EXPORTER_SUPERVISOR_ALIVE.load(Ordering::SeqCst),
+                "the exporter supervisor must exit on the shutdown latch"
+            );
+        }
+        EXPORTER_SUPERVISOR_ALIVE.store(false, Ordering::SeqCst);
+        SHUTDOWN_REQUESTED.store(previous_shutdown, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn reconcile_on_a_vm_returns_without_managing_the_process() {
+        let _guard = pid_guard();
+        let saved = save_env(&RECONCILE_ENV);
+        set_env("AUTOSCALING", Some(OsStr::new("1")));
+        set_env("NEON_PGBOUNCER_DISABLED", None);
+        SUPERVISOR_ALIVE.store(false, Ordering::SeqCst);
+        PGBOUNCER_PID.store(0, Ordering::SeqCst);
+
+        current_thread_runtime().block_on(async {
+            reconcile("cloud_admin", None, 55433, None, None)
+                .await
+                .expect("the VM path must not fail the compute");
+        });
+
+        assert!(!is_k8s(), "AUTOSCALING marks a VM compute");
+        assert!(
+            !SUPERVISOR_ALIVE.load(Ordering::SeqCst),
+            "sysvinit owns the process on a VM, compute_ctl must not supervise it"
+        );
+        restore_env(&RECONCILE_ENV, saved);
+    }
+
+    #[test]
+    fn reconcile_returns_early_when_the_pooler_is_disabled() {
+        let _guard = pid_guard();
+        let saved = save_env(&RECONCILE_ENV);
+        set_env("AUTOSCALING", None);
+        set_env("NEON_PGBOUNCER_DISABLED", Some(OsStr::new("1")));
+        SUPERVISOR_ALIVE.store(false, Ordering::SeqCst);
+        PGBOUNCER_PID.store(0, Ordering::SeqCst);
+        PGBOUNCER_UP.set(0);
+        let mut settings = IndexMap::new();
+        settings.insert("default_pool_size".to_string(), "42".to_string());
+
+        current_thread_runtime().block_on(async {
+            reconcile("cloud_admin", None, 55433, Some(&settings), None)
+                .await
+                .expect("a disabled pooler must not fail the compute");
+        });
+
+        assert!(is_k8s(), "an unset AUTOSCALING means a K8s compute");
+        assert!(
+            !is_enabled(),
+            "NEON_PGBOUNCER_DISABLED turns the pooler off"
+        );
+        assert!(
+            !SUPERVISOR_ALIVE.load(Ordering::SeqCst),
+            "a disabled pooler must not be supervised"
+        );
+        assert_eq!(PGBOUNCER_PID.load(Ordering::SeqCst), 0);
+        restore_env(&RECONCILE_ENV, saved);
+    }
+
+    #[test]
+    fn reconcile_without_settings_stops_a_running_pooler() {
+        let _guard = pid_guard();
+        let Some(_pidfile) = PidfileGuard::acquire() else {
+            return;
+        };
+        let saved = save_env(&RECONCILE_ENV);
+        set_env("AUTOSCALING", None);
+        set_env("NEON_PGBOUNCER_DISABLED", None);
+        assert!(is_k8s() && is_enabled());
+        let (pid, reaped) = spawn_reaped_sleeper();
+        PGBOUNCER_PID.store(pid, Ordering::SeqCst);
+        PGBOUNCER_UP.set(1);
+
+        let runtime = current_thread_runtime();
+        runtime.block_on(async {
+            // The control plane dropped `pgbouncer_settings`: roll back.
+            reconcile("cloud_admin", None, 55433, None, None)
+                .await
+                .expect("the rollback path must not fail the compute");
+        });
+        let status = reaped
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the pooler stand-in must be reaped");
+        assert_eq!(
+            status.signal(),
+            Some(Signal::SIGINT as i32),
+            "a rollback must stop the pooler gracefully before anything harsher"
+        );
+        assert_eq!(
+            PGBOUNCER_PID.load(Ordering::SeqCst),
+            0,
+            "the pid must be forgotten after a successful shutdown"
+        );
+        assert_eq!(PGBOUNCER_UP.get(), 0, "the pooler must be reported down");
+
+        // Idempotent: nothing is running any more, so the rollback is a no-op.
+        runtime.block_on(async {
+            reconcile("cloud_admin", None, 55433, None, None)
+                .await
+                .expect("a repeated rollback must not fail");
+        });
+        assert_eq!(PGBOUNCER_PID.load(Ordering::SeqCst), 0);
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+        restore_env(&RECONCILE_ENV, saved);
+    }
+
+    #[test]
+    fn shutdown_without_a_pidfile_is_a_noop() {
+        let _guard = pid_guard();
+        let Some(_pidfile) = PidfileGuard::acquire() else {
+            return;
+        };
+        PGBOUNCER_PID.store(0, Ordering::SeqCst);
+        EXPORTER_PID.store(0, Ordering::SeqCst);
+
+        shutdown_gracefully();
+
+        assert!(
+            SHUTDOWN_REQUESTED.load(Ordering::SeqCst),
+            "the supervisor must be told to stop as well"
+        );
+        assert!(
+            !is_running(),
+            "nothing was running, nothing must be recorded"
+        );
+        assert_eq!(PGBOUNCER_PID.load(Ordering::SeqCst), 0);
+        assert_eq!(EXPORTER_PID.load(Ordering::SeqCst), 0);
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn shutdown_uses_the_pidfile_when_no_pid_is_recorded() {
+        let _guard = pid_guard();
+        let Some(_pidfile) = PidfileGuard::acquire() else {
+            return;
+        };
+        let (pid, reaped) = spawn_reaped_sleeper();
+        std::fs::write(PGBOUNCER_PIDFILE, format!("{pid}\n")).expect("write the pgbouncer pidfile");
+        PGBOUNCER_PID.store(0, Ordering::SeqCst);
+        EXPORTER_PID.store(0, Ordering::SeqCst);
+        PGBOUNCER_UP.set(1);
+
+        shutdown_gracefully();
+
+        let status = reaped
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the pooler stand-in must be reaped");
+        assert_eq!(
+            status.signal(),
+            Some(Signal::SIGINT as i32),
+            "the pidfile pid must be stopped gracefully"
+        );
+        std::fs::remove_file(PGBOUNCER_PIDFILE).expect("remove the pidfile");
+        assert_eq!(PGBOUNCER_PID.load(Ordering::SeqCst), 0);
+        assert_eq!(PGBOUNCER_UP.get(), 0, "the pooler must be reported down");
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn shutdown_terminates_the_exporter_and_clears_its_pid() {
+        let _guard = pid_guard();
+        let Some(_pidfile) = PidfileGuard::acquire() else {
+            return;
+        };
+        let (pid, reaped) = spawn_reaped_sleeper();
+        EXPORTER_PID.store(pid, Ordering::SeqCst);
+        PGBOUNCER_PID.store(0, Ordering::SeqCst);
+
+        shutdown_gracefully();
+
+        let status = reaped
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the exporter stand-in must be reaped");
+        assert_eq!(
+            status.signal(),
+            Some(Signal::SIGTERM as i32),
+            "the exporter must be stopped with SIGTERM"
+        );
+        assert_eq!(
+            EXPORTER_PID.load(Ordering::SeqCst),
+            0,
+            "the exporter pid must be forgotten"
+        );
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn shutdown_is_safe_when_the_pooler_is_already_gone() {
+        let _guard = pid_guard();
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 0")
+            .spawn()
+            .expect("spawn a short-lived helper");
+        let dead = child.id();
+        child.wait().expect("reap the helper");
+        assert!(!process_alive(dead));
+        PGBOUNCER_PID.store(dead, Ordering::SeqCst);
+        EXPORTER_PID.store(0, Ordering::SeqCst);
+        PGBOUNCER_UP.set(1);
+
+        shutdown_gracefully();
+
+        assert_eq!(
+            PGBOUNCER_PID.load(Ordering::SeqCst),
+            0,
+            "a stale pid must be forgotten without signalling anyone"
+        );
+        assert_eq!(PGBOUNCER_UP.get(), 0);
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
     }
 }

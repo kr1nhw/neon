@@ -597,4 +597,104 @@ mod tests {
         assert_eq!(counter_vec.with_label_values(&["warn"]).get(), 1);
         assert_eq!(counter_vec.with_label_values(&["error"]).get(), 1);
     }
+
+    /// Tests that mutate process-wide environment variables must be serialized against
+    /// each other, since the test harness runs them on multiple threads.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_env() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A unique path under the system temp directory, not created by this helper.
+    fn temp_log_dir(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let name = format!("neon-logging-test-{}-{n}-{tag}", std::process::id());
+        std::env::temp_dir().join(name)
+    }
+
+    /// `maybe_file_layer` is generic over the subscriber type, so pick a concrete one.
+    fn build_file_layer() -> bool {
+        super::maybe_file_layer::<tracing_subscriber::Registry>().is_some()
+    }
+
+    #[test]
+    fn maybe_file_layer_disabled_without_directory() {
+        let _guard = lock_env();
+
+        // SAFETY: the environment is only read by tests serialized on ENV_LOCK.
+        unsafe {
+            std::env::remove_var("NEON_LOG_DIRECTORY");
+            std::env::remove_var("NEON_LOG_SERVICE_NAME");
+        }
+
+        assert!(!build_file_layer());
+    }
+
+    #[test]
+    fn maybe_file_layer_creates_directory_and_layer() {
+        let _guard = lock_env();
+        let log_dir = temp_log_dir("created");
+
+        // Neither the service name nor RUST_LOG is set: the defaults are used.
+        // SAFETY: the environment is only read by tests serialized on ENV_LOCK.
+        unsafe {
+            std::env::set_var("NEON_LOG_DIRECTORY", &log_dir);
+            std::env::remove_var("NEON_LOG_SERVICE_NAME");
+            std::env::remove_var("RUST_LOG");
+        }
+        let built_with_defaults = build_file_layer();
+        let dir_created = log_dir.is_dir();
+
+        // An explicit service name, and a RUST_LOG that parses, also work.
+        // SAFETY: the environment is only read by tests serialized on ENV_LOCK.
+        unsafe {
+            std::env::set_var("NEON_LOG_SERVICE_NAME", "neon-utils-test");
+            std::env::set_var("RUST_LOG", "debug");
+        }
+        let built_with_overrides = build_file_layer();
+
+        // SAFETY: the environment is only read by tests serialized on ENV_LOCK.
+        unsafe {
+            std::env::remove_var("NEON_LOG_DIRECTORY");
+            std::env::remove_var("NEON_LOG_SERVICE_NAME");
+            std::env::remove_var("RUST_LOG");
+        }
+        std::fs::remove_dir_all(&log_dir).expect("failed to clean up the log directory");
+
+        assert!(dir_created, "NEON_LOG_DIRECTORY should have been created");
+        assert!(built_with_defaults);
+        assert!(built_with_overrides);
+    }
+
+    #[test]
+    fn maybe_file_layer_falls_back_on_unusable_directory() {
+        let _guard = lock_env();
+
+        // A regular file where a directory is expected makes `create_dir_all` fail.
+        let blocker = temp_log_dir("blocker");
+        std::fs::write(&blocker, b"").expect("failed to create the blocking file");
+        let log_dir = blocker.join("logs");
+
+        // SAFETY: the environment is only read by tests serialized on ENV_LOCK.
+        unsafe {
+            std::env::set_var("NEON_LOG_DIRECTORY", &log_dir);
+            std::env::remove_var("NEON_LOG_SERVICE_NAME");
+        }
+        let built = build_file_layer();
+        let dir_created = log_dir.exists();
+
+        // SAFETY: the environment is only read by tests serialized on ENV_LOCK.
+        unsafe {
+            std::env::remove_var("NEON_LOG_DIRECTORY");
+        }
+        std::fs::remove_file(&blocker).expect("failed to clean up the blocking file");
+
+        assert!(!built, "an unusable log directory must not produce a layer");
+        assert!(!dir_created);
+    }
 }

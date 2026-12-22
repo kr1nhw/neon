@@ -268,3 +268,33 @@ pub(crate) fn unix_now() -> i64 {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_drops_entries_outside_the_window() {
+        // 窗口裁剪只看时间戳，用局部 VecDeque 即可，不触碰全局滚动窗口。
+        let fresh = Instant::now();
+        let old = fresh - RECENT_WINDOW - Duration::from_secs(1);
+
+        let mut outcomes: VecDeque<(Instant, bool)> = VecDeque::new();
+        outcomes.push_back((old, false));
+        outcomes.push_back((old, true));
+        outcomes.push_back((fresh, true));
+        assert_eq!(
+            prune_outcomes(&mut outcomes),
+            1,
+            "only the fresh entry stays"
+        );
+        assert_eq!(outcomes.front().map(|(t, _)| *t), Some(fresh));
+
+        let mut instants: VecDeque<Instant> = VecDeque::new();
+        instants.push_back(old);
+        instants.push_back(old);
+        instants.push_back(fresh);
+        assert_eq!(prune_instants(&mut instants), 1, "only the fresh 404 stays");
+        assert_eq!(instants.front(), Some(&fresh));
+    }
+}

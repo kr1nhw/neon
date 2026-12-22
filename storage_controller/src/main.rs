@@ -13,12 +13,12 @@ use hyper0::Uri;
 use metrics::BuildInfo;
 use metrics::launch_timestamp::LaunchTimestamp;
 use pageserver_api::config::PostHogConfig;
+use storage_controller::compute_hook::{ComputeHookMode, ComputeHookPayload};
 use storage_controller::http::make_router;
 use storage_controller::metrics::preinitialize_metrics;
-use storage_controller::persistence::Persistence;
+use storage_controller::persistence::{DatabaseKind, Persistence};
 use storage_controller::service::chaos_injector::ChaosInjector;
 use storage_controller::service::feature_flag::FeatureFlagService;
-use storage_controller::compute_hook::{ComputeHookMode, ComputeHookPayload};
 use storage_controller::service::{
     Config, HEARTBEAT_INTERVAL_DEFAULT, LONG_RECONCILE_THRESHOLD_DEFAULT,
     MAX_OFFLINE_INTERVAL_DEFAULT, MAX_WARMING_UP_INTERVAL_DEFAULT,
@@ -49,6 +49,21 @@ pub static malloc_conf: &[u8] = b"prof:true,prof_active:true,lg_prof_sample:21\0
 const DEFAULT_SSL_KEY_FILE: &str = "server.key";
 const DEFAULT_SSL_CERT_FILE: &str = "server.crt";
 const DEFAULT_SSL_CERT_RELOAD_PERIOD: &str = "60s";
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum DbKindArg {
+    Postgres,
+    Gaussdb,
+}
+
+impl From<DbKindArg> for DatabaseKind {
+    fn from(value: DbKindArg) -> Self {
+        match value {
+            DbKindArg::Postgres => DatabaseKind::Postgres,
+            DbKindArg::Gaussdb => DatabaseKind::GaussDb,
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
@@ -148,6 +163,21 @@ struct Cli {
     /// URL to connect to postgres, like postgresql://localhost:1234/storage_controller
     #[arg(long)]
     database_url: Option<String>,
+
+    /// Database backend kind
+    #[arg(long, value_enum, default_value = "postgres", env = "STORCON_DB_KIND")]
+    db_kind: DbKindArg,
+
+    /// Maximum number of database connections (default: 99 for postgres, 25 for gaussdb).
+    /// `0` is rejected; the value must also stay below 10% of the server's
+    /// `max_connections` (checked at start-up once the server is reachable).
+    #[arg(long, env = "STORCON_DB_MAX_CONNECTIONS")]
+    db_max_connections: Option<u32>,
+
+    /// Per-statement timeout applied to every database connection, e.g. `30s`.
+    /// Unset means no statement timeout (historical behaviour).
+    #[arg(long, env = "STORCON_DB_STATEMENT_TIMEOUT")]
+    db_statement_timeout: Option<humantime::Duration>,
 
     /// Flag to enable dev mode, which permits running without auth
     #[arg(long, default_value = "false")]
@@ -330,14 +360,15 @@ impl Secrets {
     ///   Identity temporary credentials (LakeBase feature: no plaintext
     ///   password in the deployment).
     async fn load(args: &Cli) -> anyhow::Result<Self> {
-        let database_url = if let Some(v) = Self::load_secret(&args.database_url, Self::DATABASE_URL_ENV) {
-            v
-        } else {
-            tracing::info!(
-                "No --database-url / DATABASE_URL provided; fetching database URL from DEW CSMS"
-            );
-            storage_controller::lakebase_csms::resolve_database_url().await?
-        };
+        let database_url =
+            if let Some(v) = Self::load_secret(&args.database_url, Self::DATABASE_URL_ENV) {
+                v
+            } else {
+                tracing::info!(
+                    "No --database-url / DATABASE_URL provided; fetching database URL from DEW CSMS"
+                );
+                storage_controller::lakebase_csms::resolve_database_url().await?
+            };
 
         let public_key = match Self::load_secret(&args.public_key, Self::PUBLIC_KEY_ENV) {
             Some(v) => Some(JwtAuth::from_key(v).context("Loading public key")?),
@@ -506,7 +537,9 @@ async fn async_main() -> anyhow::Result<()> {
             .jobserver_url
             .as_deref()
             .or(args.control_plane_url.as_deref())
-            .expect("strict mode validated jobserver_url; dev mode falls back to control_plane_url");
+            .expect(
+                "strict mode validated jobserver_url; dev mode falls back to control_plane_url",
+            );
         storage_controller::compute_hook::ping_reconfigure_trigger(jobserver_base).await?;
     }
 
@@ -586,10 +619,61 @@ async fn async_main() -> anyhow::Result<()> {
         handle_ps_local_disk_loss: args.handle_ps_local_disk_loss,
     };
 
-    // Validate that we can connect to the database
-    Persistence::await_connection(&secrets.database_url, args.db_connect_timeout.into()).await?;
+    // Validate that we can connect to the database.  The connection is kept rather
+    // than dropped: the capability probe runs on it, and the pool size depends on
+    // what the probe finds (`max_connections`), so the pool cannot be built yet.
+    let mut conn =
+        Persistence::await_connection(&secrets.database_url, args.db_connect_timeout.into())
+            .await?;
 
-    let persistence = Arc::new(Persistence::new(secrets.database_url).await);
+    // Must run before the pool is created: the timeout is applied to each new
+    // connection as it is established.
+    storage_controller::persistence::set_statement_timeout(
+        args.db_statement_timeout.map(|timeout| timeout.into()),
+    );
+
+    // `0` would make bb8 panic while building the pool; reject it with a proper
+    // message instead (design doc 3.6.3.1 G-5).
+    let db_kind: DatabaseKind = args.db_kind.into();
+    if args.db_max_connections == Some(0) {
+        anyhow::bail!(
+            "--db-max-connections=0 is invalid: set it to at least 1, or leave it unset to use \
+             the default ({} for --db-kind={})",
+            db_kind.default_max_connections(),
+            db_kind.as_str(),
+        );
+    }
+
+    // Probe the backend once, on the connection we already have.  This has to happen
+    // *before* the pool is built: the G-5 budget is derived from the server's
+    // `max_connections`, and bb8 fixes `max_size` at construction time -- a pool can
+    // never be shrunk afterwards.  Probing first also means a `--db-kind` mismatch
+    // (G-2/G-4) or a wrong database compatibility mode (G-7) fails before any pool,
+    // migration or reconcile exists.
+    //
+    // Note: this connection was established before `set_statement_timeout` above, so
+    // it runs without a statement timeout.  That is intentional -- the probe is a
+    // handful of read-only catalog queries with no lock waits -- and it is dropped
+    // right after the probe.
+    let capabilities = storage_controller::gaussdb::probe_backend(&mut conn, db_kind).await?;
+    drop(conn);
+
+    // G-5: the 10% connection budget applies to `--db-kind=gaussdb` only (P1: PostgreSQL
+    // keeps its historical behaviour, including the 99-connection default). For GaussDB an
+    // explicitly configured `--db-max-connections` above the budget is a configuration
+    // error (fatal), while an over-budget *default* is clamped with a warning, so that
+    // "no configuration" keeps working on small instances (G-1/P1).
+    let pool_max_size =
+        db_kind.resolve_pool_size(args.db_max_connections, capabilities.max_connections)?;
+
+    let persistence =
+        Arc::new(Persistence::new(secrets.database_url, db_kind, Some(pool_max_size)).await);
+
+    // Cross-check the probe against --db-kind, validate the database compatibility
+    // mode, warn about the pool budget, and publish the `storage_controller_db_*`
+    // metrics.  Any mismatch is fatal here, before we touch any data
+    // (design doc 3.6.3.1 G-2/G-4/G-5/G-7).
+    persistence.finish_init(capabilities)?;
 
     let service = Service::spawn(config, persistence.clone()).await?;
 

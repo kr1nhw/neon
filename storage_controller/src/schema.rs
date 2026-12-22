@@ -1,10 +1,11 @@
-// @generated automatically by Diesel CLI.
-
-pub mod sql_types {
-    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
-    #[diesel(postgres_type(name = "pg_lsn", schema = "pg_catalog"))]
-    pub struct PgLsn;
-}
+﻿// @generated automatically by Diesel CLI.
+//
+// Hand-edited (do not let `diesel print-schema` revert these): the columns whose
+// physical type differs between PostgreSQL and GaussDB use the OID-less portable
+// SQL types instead of `Int8`/`Uuid`. See `storage_controller/src/portable_sql.rs`.
+//   * tenant_key_mapping.neon_tenant_id   -> PortableUuid (Rust type NeonTenantId)
+//   * key_access_audit.neon_tenant_id     -> Nullable<PortableUuid> (Rust type NeonTenantId)
+//   * timelines.start_lsn                 -> PortableLsn
 
 diesel::table! {
     controllers (address, started_at) {
@@ -118,8 +119,11 @@ diesel::table! {
 }
 
 diesel::table! {
+    use diesel::sql_types::*;
+    use crate::portable_sql::PortableUuid;
+
     tenant_key_mapping (neon_tenant_id) {
-        neon_tenant_id -> Bytea,
+        neon_tenant_id -> PortableUuid,
         lakebase_tenant_id -> Text,
         created_at -> Timestamptz,
         encryption_enabled -> Nullable<Bool>,
@@ -127,10 +131,13 @@ diesel::table! {
 }
 
 diesel::table! {
+    use diesel::sql_types::*;
+    use crate::portable_sql::PortableUuid;
+
     key_access_audit (id) {
         id -> Int8,
         lakebase_tenant_id -> Text,
-        neon_tenant_id -> Nullable<Bytea>,
+        neon_tenant_id -> Nullable<PortableUuid>,
         requester -> Text,
         action -> Text,
         key_version -> Nullable<Int4>,
@@ -140,12 +147,12 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
-    use super::sql_types::PgLsn;
+    use crate::portable_sql::PortableLsn;
 
     timelines (tenant_id, timeline_id) {
         tenant_id -> Varchar,
         timeline_id -> Varchar,
-        start_lsn -> PgLsn,
+        start_lsn -> PortableLsn,
         generation -> Int4,
         sk_set -> Array<Nullable<Int8>>,
         new_sk_set -> Nullable<Array<Nullable<Int8>>>,

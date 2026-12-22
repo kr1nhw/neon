@@ -325,5 +325,350 @@ mod tests {
         let version = client.fetch_current_version(&[3u8; 16]).await.unwrap();
         assert_eq!(version, None);
     }
-}
 
+    #[test]
+    fn derive_sc_base_url_strips_upcall_prefix() {
+        let api = Url::parse("http://sc.example:1234/upcall/v1/").unwrap();
+        let base = derive_sc_base_url(&api);
+        assert_eq!(base.as_str(), "http://sc.example:1234/");
+        assert_eq!(base.host_str(), Some("sc.example"));
+        assert_eq!(base.port(), Some(1234));
+        assert_eq!(base.path(), "/");
+        // The original URL is left untouched, and the derived origin still
+        // composes the root-level key-service paths used by the client.
+        assert_eq!(api.path(), "/upcall/v1/");
+        let root = format!(
+            "{}/internal/tenant-keys",
+            base.as_str().trim_end_matches('/')
+        );
+        assert_eq!(root, "http://sc.example:1234/internal/tenant-keys");
+    }
+
+    /// Write `contents` to a unique file under the system temp directory and
+    /// return its path (the client only reads token files from disk).
+    fn temp_token_file(tag: &str, contents: &[u8]) -> PathBuf {
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "neon-kms-test-{}-{tag}-{seq}.token",
+            std::process::id()
+        ));
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    #[test]
+    fn bearer_header_is_none_without_token_file() {
+        let client = KeyServiceClient::new("http://sc:1", None);
+        assert_eq!(client.bearer_header().unwrap(), None);
+    }
+
+    #[test]
+    fn bearer_header_reads_trimmed_token() {
+        let path = temp_token_file("trimmed", b"  jwt-token-value\n");
+        let client = KeyServiceClient::new("http://sc:1", Some(path.clone()));
+        assert_eq!(
+            client.bearer_header().unwrap().as_deref(),
+            Some("Bearer jwt-token-value")
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn bearer_header_rejects_empty_token_file() {
+        let path = temp_token_file("empty", b" \n\t\n");
+        let client = KeyServiceClient::new("http://sc:1", Some(path.clone()));
+        let err = client.bearer_header().unwrap_err();
+        assert!(err.to_string().contains("is empty"), "{err:#}");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn bearer_header_errors_on_unreadable_token_file() {
+        let missing =
+            std::env::temp_dir().join(format!("neon-kms-test-{}-absent.token", std::process::id()));
+        let client = KeyServiceClient::new("http://sc:1", Some(missing));
+        let err = client.bearer_header().unwrap_err();
+        assert!(
+            err.to_string().contains("read key service token file"),
+            "{err:#}"
+        );
+    }
+
+    /// One canned HTTP exchange served by [`serve_seq`].
+    enum Step {
+        /// Reply with `status` and `body`.
+        Respond { status: u16, body: String },
+        /// Read the request, then close the connection without replying.
+        Close,
+    }
+
+    /// Loopback HTTP server serving `steps` sequentially on one port.
+    ///
+    /// Returns the base URL plus the raw requests it received, in order, so
+    /// tests can assert on the exact request line and headers.
+    ///
+    /// The serving thread is detached on purpose. It returns as soon as it has
+    /// served every step, so there is nothing to join in the normal case, and
+    /// joining unconditionally would hang exactly the tests that make fewer
+    /// requests than `steps` (the thread would sit in `accept` forever). To
+    /// keep even that case bounded the accept loop is non-blocking and gives
+    /// up after `SERVE_TIMEOUT`, and each accepted socket gets the same read
+    /// timeout, so a test that fails half-way cannot leave the thread behind
+    /// for longer than that.
+    fn serve_seq(steps: Vec<Step>) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        use std::time::Instant;
+
+        const SERVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + SERVE_TIMEOUT;
+            for step in steps {
+                let mut sock = loop {
+                    match listener.accept() {
+                        Ok((sock, _)) => break sock,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            if Instant::now() >= deadline {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(e) => panic!("accept failed: {e}"),
+                    }
+                };
+                // Accepted sockets are blocking; the timeout only bounds a
+                // client that connects and then sends nothing.
+                sock.set_nonblocking(false).ok();
+                sock.set_read_timeout(Some(SERVE_TIMEOUT)).ok();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    let n = match sock.read(&mut tmp) {
+                        Ok(n) => n,
+                        Err(_) => break,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if n == 0 || buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                tx.send(String::from_utf8_lossy(&buf).into_owned()).ok();
+                let Step::Respond { status, body } = step else {
+                    continue;
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+        (format!("http://{addr}"), rx)
+    }
+
+    #[tokio::test]
+    async fn fetch_plain_key_retries_network_error_then_succeeds() {
+        let dek = [0x5au8; 32];
+        let body = json!({
+            "key_version": 7,
+            "key_id": "tdk",
+            "plain_key": hex::encode(dek),
+        })
+        .to_string();
+        let (endpoint, requests) =
+            serve_seq(vec![Step::Close, Step::Respond { status: 200, body }]);
+        let token = temp_token_file("retry", b"jwt-retry\n");
+        let client = KeyServiceClient::new(endpoint, Some(token.clone()));
+
+        let got = client.fetch_plain_key(&[4u8; 16], 7).await.unwrap();
+        assert_eq!(got, dek);
+
+        let first = requests.recv().unwrap();
+        let second = requests.recv().unwrap();
+        assert!(
+            first.starts_with(
+                "GET /internal/tenant-keys/04040404040404040404040404040404/versions/7 "
+            ),
+            "{first}"
+        );
+        // 重试请求同样携带（每次请求重新读取的）JWT。
+        assert_eq!(
+            first
+                .lines()
+                .filter(|l| l.starts_with("authorization:") || l.starts_with("Authorization:"))
+                .count(),
+            1,
+            "{first}"
+        );
+        assert!(
+            second.contains("Authorization: Bearer jwt-retry")
+                || second.contains("authorization: Bearer jwt-retry"),
+            "{second}"
+        );
+        std::fs::remove_file(&token).ok();
+    }
+
+    #[tokio::test]
+    async fn fetch_plain_key_http_error_is_not_retried() {
+        let dek = [0x11u8; 32];
+        let ok_body = json!({ "plain_key": hex::encode(dek) }).to_string();
+        // A retry would hit the second step and succeed; HTTP 5xx must not.
+        let (endpoint, requests) = serve_seq(vec![
+            Step::Respond {
+                status: 503,
+                body: "storage controller unavailable".to_string(),
+            },
+            Step::Respond {
+                status: 200,
+                body: ok_body,
+            },
+        ]);
+        let client = KeyServiceClient::new(endpoint, None);
+
+        let err = client.fetch_plain_key(&[6u8; 16], 2).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 503"), "{msg}");
+        assert!(msg.contains("storage controller unavailable"), "{msg}");
+        let req = requests.recv().unwrap();
+        assert!(
+            req.starts_with(
+                "GET /internal/tenant-keys/06060606060606060606060606060606/versions/2 "
+            ),
+            "{req}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_plain_key_truncates_error_body_on_char_boundary() {
+        // 119 ASCII bytes + a 3-byte CJK char straddling the 120-byte cap.
+        let body = format!("{}中tail", "x".repeat(119));
+        let (endpoint, _requests) = serve_seq(vec![Step::Respond { status: 500, body }]);
+        let client = KeyServiceClient::new(endpoint, None);
+
+        let err = client.fetch_plain_key(&[8u8; 16], 1).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 500"), "{msg}");
+        assert!(msg.ends_with(&"x".repeat(119)), "{msg}");
+        assert!(!msg.contains('中'), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn fetch_current_version_sends_bearer_token() {
+        let (endpoint, requests) = serve_seq(vec![Step::Respond {
+            status: 200,
+            body: r#"{"key_version":12}"#.to_string(),
+        }]);
+        let token = temp_token_file("version", b"jwt-version\n");
+        let client = KeyServiceClient::new(endpoint, Some(token.clone()));
+
+        let version = client.fetch_current_version(&[9u8; 16]).await.unwrap();
+        assert_eq!(version, Some(12));
+
+        let req = requests.recv().unwrap();
+        assert!(
+            req.starts_with("GET /internal/tenant-keys/09090909090909090909090909090909/current "),
+            "{req}"
+        );
+        assert!(req.contains("Bearer jwt-version"), "{req}");
+        std::fs::remove_file(&token).ok();
+    }
+
+    #[tokio::test]
+    async fn fetch_current_version_truncates_http_error_body() {
+        let body = format!("{}中tail", "y".repeat(119));
+        let (endpoint, _requests) = serve_seq(vec![Step::Respond { status: 502, body }]);
+        let client = KeyServiceClient::new(endpoint, None);
+
+        let err = client.fetch_current_version(&[10u8; 16]).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("HTTP 502"), "{msg}");
+        assert!(msg.ends_with(&"y".repeat(119)), "{msg}");
+        assert!(!msg.contains('中'), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn fetch_plain_key_rejects_wrong_length() {
+        let (endpoint, _requests) = serve_seq(vec![Step::Respond {
+            status: 200,
+            body: json!({ "plain_key": "0011" }).to_string(),
+        }]);
+        let client = KeyServiceClient::new(endpoint, None);
+
+        let err = client.fetch_plain_key(&[11u8; 16], 1).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("returned 2 bytes"), "{msg}");
+        assert!(msg.contains("expected 32"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn fetch_plain_key_missing_field_is_error() {
+        let (endpoint, _requests) = serve_seq(vec![Step::Respond {
+            status: 200,
+            body: json!({ "key_version": 1 }).to_string(),
+        }]);
+        let client = KeyServiceClient::new(endpoint, None);
+
+        let err = client.fetch_plain_key(&[12u8; 16], 1).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("plain_key missing"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn fetch_plain_key_non_hex_is_error() {
+        let (endpoint, _requests) = serve_seq(vec![Step::Respond {
+            status: 200,
+            body: json!({ "plain_key": "zz" }).to_string(),
+        }]);
+        let client = KeyServiceClient::new(endpoint, None);
+
+        let err = client.fetch_plain_key(&[13u8; 16], 1).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("decode plain_key"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn fetch_plain_key_invalid_json_is_error() {
+        let (endpoint, _requests) = serve_seq(vec![Step::Respond {
+            status: 200,
+            body: "not-json".to_string(),
+        }]);
+        let client = KeyServiceClient::new(endpoint, None);
+
+        let err = client.fetch_plain_key(&[14u8; 16], 1).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("parse key service response"), "{msg}");
+    }
+
+    #[test]
+    fn empty_token_file_makes_requests_fail_before_dialing() {
+        // 空 token 文件是配置错误：客户端必须在发包前失败，而不是发未鉴权请求。
+        let path = temp_token_file("empty-preflight", b"\n");
+        let client = KeyServiceClient::new("http://127.0.0.1:1", Some(path.clone()));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let err = rt
+            .block_on(client.fetch_plain_key(&[15u8; 16], 1))
+            .unwrap_err();
+        assert!(err.to_string().contains("is empty"), "{err:#}");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn invalid_bearer_token_is_classified_as_http_error() {
+        // Token 里带换行 → Authorization 头非法：reqwest 在 send() 阶段返回
+        // Builder 类错误（既非 timeout 也非 connect/request），归类为
+        // http_error，不参与重试。
+        let path = temp_token_file("bad-header", b"jwt with\nnewline\n");
+        let client = KeyServiceClient::new("http://127.0.0.1:9", Some(path.clone()));
+        let err = client.fetch_plain_key(&[16u8; 16], 1).await.unwrap_err();
+        assert_eq!(classify_key_service_error(&err), "http_error", "{err:#}");
+        std::fs::remove_file(&path).ok();
+    }
+}

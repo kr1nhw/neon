@@ -559,3 +559,414 @@ pub(crate) struct SafekeepersUpdate {
     pub(crate) generation: SafekeeperGeneration,
     pub(crate) safekeepers: Vec<SafekeeperInfo>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STRIPE_SIZE: ShardStripeSize = ShardStripeSize(16 * 1024);
+
+    fn unsharded_id(tenant_id: TenantId) -> TenantShardId {
+        TenantShardId {
+            tenant_id,
+            shard_number: ShardNumber(0),
+            shard_count: ShardCount::unsharded(),
+        }
+    }
+
+    fn sharded_id(tenant_id: TenantId, shard_number: u8, shard_count: u8) -> TenantShardId {
+        TenantShardId {
+            tenant_id,
+            shard_number: ShardNumber(shard_number),
+            shard_count: ShardCount::new(shard_count),
+        }
+    }
+
+    #[test]
+    fn update_resets_state_when_shard_count_changes() {
+        let tenant_id = TenantId::generate();
+
+        // Unsharded -> sharded: the aggregated shard list is reset, so only the
+        // shard from the update remains.
+        let mut tenant = ComputeHookTenant::new(
+            unsharded_id(tenant_id),
+            STRIPE_SIZE,
+            Some(AvailabilityZone("az-1".to_string())),
+            NodeId(1),
+        );
+        assert!(!tenant.is_sharded());
+
+        tenant.update(ShardUpdate {
+            tenant_shard_id: sharded_id(tenant_id, 1, 2),
+            node_id: NodeId(2),
+            stripe_size: STRIPE_SIZE,
+            preferred_az: None,
+        });
+        assert!(tenant.is_sharded());
+        {
+            // Only one of the two shards is known after the reset, so nothing goes out.
+            assert!(matches!(
+                tenant.maybe_send(tenant_id, None),
+                MaybeSendResult::Noop
+            ));
+
+            tenant.update(ShardUpdate {
+                tenant_shard_id: sharded_id(tenant_id, 0, 2),
+                node_id: NodeId(4),
+                stripe_size: STRIPE_SIZE,
+                preferred_az: None,
+            });
+            let MaybeSendResult::Transmit((request, _)) = tenant.maybe_send(tenant_id, None) else {
+                panic!("a complete sharded tenant must be transmitted");
+            };
+            assert_eq!(
+                request.shards,
+                vec![
+                    NotifyAttachRequestShard {
+                        shard_number: ShardNumber(0),
+                        node_id: NodeId(4),
+                    },
+                    NotifyAttachRequestShard {
+                        shard_number: ShardNumber(1),
+                        node_id: NodeId(2),
+                    },
+                ]
+            );
+            assert_eq!(request.stripe_size, Some(STRIPE_SIZE));
+            // The reset took the AZ from the first update (`None`), not the old state.
+            assert_eq!(request.preferred_az, None);
+        }
+
+        // Sharded -> unsharded: same reset path, in the other direction.
+        tenant.update(ShardUpdate {
+            tenant_shard_id: unsharded_id(tenant_id),
+            node_id: NodeId(3),
+            stripe_size: STRIPE_SIZE,
+            preferred_az: Some(Cow::Owned(AvailabilityZone("az-2".to_string()))),
+        });
+        assert!(!tenant.is_sharded());
+        {
+            let MaybeSendResult::Transmit((request, _)) = tenant.maybe_send(tenant_id, None) else {
+                panic!("an unsharded tenant must be transmitted");
+            };
+            assert_eq!(
+                request.shards,
+                vec![NotifyAttachRequestShard {
+                    shard_number: ShardNumber(0),
+                    node_id: NodeId(3),
+                }]
+            );
+            assert_eq!(request.stripe_size, None);
+            assert_eq!(request.preferred_az.as_deref(), Some("az-2"));
+        }
+    }
+
+    #[test]
+    fn update_keeps_state_for_same_layout_and_resets_on_stripe_size_change() {
+        let tenant_id = TenantId::generate();
+        let mut tenant =
+            ComputeHookTenant::new(sharded_id(tenant_id, 0, 2), STRIPE_SIZE, None, NodeId(1));
+
+        // Same shard count and stripe size: only the shard's node changes.
+        tenant.update(ShardUpdate {
+            tenant_shard_id: sharded_id(tenant_id, 0, 2),
+            node_id: NodeId(7),
+            stripe_size: STRIPE_SIZE,
+            preferred_az: None,
+        });
+        tenant.update(ShardUpdate {
+            tenant_shard_id: sharded_id(tenant_id, 1, 2),
+            node_id: NodeId(8),
+            stripe_size: STRIPE_SIZE,
+            preferred_az: Some(Cow::Owned(AvailabilityZone("az-3".to_string()))),
+        });
+        {
+            let MaybeSendResult::Transmit((request, _)) = tenant.maybe_send(tenant_id, None) else {
+                panic!("two shards are complete and must be transmitted");
+            };
+            assert_eq!(request.shards.len(), 2);
+            assert_eq!(
+                request.shards,
+                vec![
+                    NotifyAttachRequestShard {
+                        shard_number: ShardNumber(0),
+                        node_id: NodeId(7),
+                    },
+                    NotifyAttachRequestShard {
+                        shard_number: ShardNumber(1),
+                        node_id: NodeId(8),
+                    },
+                ]
+            );
+            assert_eq!(request.stripe_size, Some(STRIPE_SIZE));
+            assert_eq!(request.preferred_az.as_deref(), Some("az-3"));
+        }
+
+        // A different stripe size resets the state, dropping the aggregated shards.
+        let new_stripe_size = ShardStripeSize(STRIPE_SIZE.0 * 2);
+        tenant.update(ShardUpdate {
+            tenant_shard_id: sharded_id(tenant_id, 1, 2),
+            node_id: NodeId(9),
+            stripe_size: new_stripe_size,
+            preferred_az: None,
+        });
+        // Only the shard from the update survived the reset, so the tenant is not
+        // complete any more and nothing is emitted.
+        assert!(matches!(
+            tenant.maybe_send(tenant_id, None),
+            MaybeSendResult::Noop
+        ));
+
+        tenant.update(ShardUpdate {
+            tenant_shard_id: sharded_id(tenant_id, 0, 2),
+            node_id: NodeId(10),
+            stripe_size: new_stripe_size,
+            preferred_az: None,
+        });
+        let MaybeSendResult::Transmit((request, _)) = tenant.maybe_send(tenant_id, None) else {
+            panic!("both shards are known again, so the request goes out");
+        };
+        assert_eq!(
+            request.shards,
+            vec![
+                NotifyAttachRequestShard {
+                    shard_number: ShardNumber(0),
+                    node_id: NodeId(10),
+                },
+                NotifyAttachRequestShard {
+                    shard_number: ShardNumber(1),
+                    node_id: NodeId(9),
+                },
+            ]
+        );
+        assert_eq!(request.stripe_size, Some(new_stripe_size));
+        assert_eq!(request.preferred_az, None);
+    }
+
+    #[test]
+    fn maybe_send_coalesces_only_fully_applied_requests() {
+        let tenant_id = TenantId::generate();
+        let mut tenant =
+            ComputeHookTenant::new(unsharded_id(tenant_id), STRIPE_SIZE, None, NodeId(1));
+
+        let MaybeSendResult::Transmit((request, mut guard)) = tenant.maybe_send(tenant_id, None)
+        else {
+            panic!("the first notification must be transmitted");
+        };
+        // Persisted by the control plane but not applied to running computes: retry.
+        *guard = Some(ComputeRemoteState {
+            request,
+            applied: false,
+        });
+        drop(guard);
+        assert!(!matches!(
+            tenant.maybe_send(tenant_id, None),
+            MaybeSendResult::Noop
+        ));
+
+        let MaybeSendResult::Transmit((request, mut guard)) = tenant.maybe_send(tenant_id, None)
+        else {
+            panic!("an unapplied request must be retried");
+        };
+        *guard = Some(ComputeRemoteState {
+            request,
+            applied: true,
+        });
+        drop(guard);
+        assert!(matches!(
+            tenant.maybe_send(tenant_id, None),
+            MaybeSendResult::Noop
+        ));
+
+        // Moving the shard invalidates the cached request.
+        tenant.update(ShardUpdate {
+            tenant_shard_id: unsharded_id(tenant_id),
+            node_id: NodeId(2),
+            stripe_size: STRIPE_SIZE,
+            preferred_az: None,
+        });
+        let MaybeSendResult::Transmit((request, _)) = tenant.maybe_send(tenant_id, None) else {
+            panic!("a moved shard must be transmitted");
+        };
+        assert_eq!(request.shards[0].node_id, NodeId(2));
+    }
+
+    #[test]
+    fn maybe_send_defers_while_the_send_lock_is_held() {
+        let tenant_id = TenantId::generate();
+        let tenant = ComputeHookTenant::new(unsharded_id(tenant_id), STRIPE_SIZE, None, NodeId(1));
+
+        let send_lock = tenant.get_send_lock().clone();
+        assert!(Arc::ptr_eq(&send_lock, tenant.get_send_lock()));
+        let guard = Arc::clone(&send_lock)
+            .try_lock_owned()
+            .expect("the lock is free");
+
+        let MaybeSendResult::AwaitLock((key, lock)) = tenant.maybe_send(tenant_id, None) else {
+            panic!("a held lock must defer the notification");
+        };
+        assert_eq!(key, tenant_id);
+        assert!(Arc::ptr_eq(&lock, &send_lock));
+
+        drop(guard);
+        drop(lock);
+        let MaybeSendResult::Transmit((request, _)) = tenant.maybe_send(tenant_id, None) else {
+            panic!("the notification goes out once the lock is released");
+        };
+        assert_eq!(request.shards.len(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "Detach of unsharded tenants is handled externally")]
+    fn remove_shard_on_unsharded_tenant_is_a_bug() {
+        let tenant_id = TenantId::generate();
+        let mut tenant =
+            ComputeHookTenant::new(unsharded_id(tenant_id), STRIPE_SIZE, None, NodeId(1));
+        tenant.remove_shard(unsharded_id(tenant_id), STRIPE_SIZE);
+    }
+
+    #[test]
+    fn api_method_metadata_and_trigger_fields() {
+        assert_eq!(<ComputeHookTenant as ApiMethod>::API_PATH, "notify-attach");
+        assert_eq!(ComputeHookTenant::trigger_reason(), "ps_attach");
+        assert_eq!(
+            <ComputeHookTimeline as ApiMethod>::API_PATH,
+            "notify-safekeepers"
+        );
+        assert_eq!(ComputeHookTimeline::trigger_reason(), "sk_generation");
+
+        let tenant_id = TenantId::generate();
+        let attach_request = NotifyAttachRequest {
+            tenant_id,
+            preferred_az: Some("az-1".to_string()),
+            stripe_size: Some(STRIPE_SIZE),
+            shards: vec![NotifyAttachRequestShard {
+                shard_number: ShardNumber(0),
+                node_id: NodeId(1),
+            }],
+        };
+        // Attach notifications are tenant-scoped: no timeline, no generation.
+        assert_eq!(
+            ComputeHookTenant::trigger_fields(&attach_request),
+            (tenant_id, None, None)
+        );
+
+        let timeline_id = TimelineId::generate();
+        let safekeepers_request = NotifySafekeepersRequest {
+            tenant_id,
+            timeline_id,
+            generation: SafekeeperGeneration::new(42),
+            safekeepers: vec![SafekeeperInfo {
+                id: NodeId(1),
+                hostname: Some("sk-1".to_string()),
+            }],
+        };
+        assert_eq!(
+            ComputeHookTimeline::trigger_fields(&safekeepers_request),
+            (tenant_id, Some(timeline_id), Some(42))
+        );
+    }
+
+    #[test]
+    fn timeline_update_ignores_non_advancing_generations() {
+        let tenant_id = TenantId::generate();
+        let timeline_id = TimelineId::generate();
+        let mut timeline = ComputeHookTimeline::new(
+            SafekeeperGeneration::new(4),
+            vec![SafekeeperInfo {
+                id: NodeId(1),
+                hostname: None,
+            }],
+        );
+
+        // An equal generation is stale information: keep the current state.
+        timeline.update(SafekeepersUpdate {
+            tenant_id,
+            timeline_id,
+            generation: SafekeeperGeneration::new(4),
+            safekeepers: vec![],
+        });
+        assert_eq!(timeline.safekeepers.len(), 1);
+        assert_eq!(u64::from(timeline.generation.into_inner()), 4);
+
+        // A greater generation replaces both the generation and the safekeepers.
+        timeline.update(SafekeepersUpdate {
+            tenant_id,
+            timeline_id,
+            generation: SafekeeperGeneration::new(5),
+            safekeepers: vec![SafekeeperInfo {
+                id: NodeId(2),
+                hostname: Some("sk-2".to_string()),
+            }],
+        });
+        assert_eq!(u64::from(timeline.generation.into_inner()), 5);
+        assert_eq!(timeline.safekeepers.len(), 1);
+        assert_eq!(timeline.safekeepers[0].id, NodeId(2));
+    }
+
+    #[test]
+    fn timeline_maybe_send_defers_while_the_send_lock_is_held() {
+        let tenant_id = TenantId::generate();
+        let timeline_id = TimelineId::generate();
+        let ttid = TenantTimelineId::new(tenant_id, timeline_id);
+        let timeline = ComputeHookTimeline::new(
+            SafekeeperGeneration::new(3),
+            vec![SafekeeperInfo {
+                id: NodeId(1),
+                hostname: None,
+            }],
+        );
+
+        let send_lock = timeline.send_lock.clone();
+        let guard = Arc::clone(&send_lock)
+            .try_lock_owned()
+            .expect("the lock is free");
+
+        let MaybeSendResult::AwaitLock((key, lock)) = timeline.maybe_send(ttid, None) else {
+            panic!("a held lock must defer the notification");
+        };
+        assert_eq!(key, ttid);
+        assert!(Arc::ptr_eq(&lock, &send_lock));
+
+        drop(guard);
+        drop(lock);
+        let MaybeSendResult::Transmit((request, _)) = timeline.maybe_send(ttid, None) else {
+            panic!("the notification goes out once the lock is released");
+        };
+        assert_eq!(request.tenant_id, tenant_id);
+        assert_eq!(request.timeline_id, timeline_id);
+        assert_eq!(u64::from(request.generation.into_inner()), 3);
+        assert_eq!(request.safekeepers.len(), 1);
+    }
+
+    #[test]
+    fn compute_remote_state_equality_includes_the_applied_flag() {
+        let applied = ComputeRemoteState {
+            request: 7_u32,
+            applied: true,
+        };
+
+        assert_eq!(
+            applied,
+            ComputeRemoteState {
+                request: 7_u32,
+                applied: true,
+            }
+        );
+        assert_ne!(
+            applied,
+            ComputeRemoteState {
+                request: 7_u32,
+                applied: false,
+            }
+        );
+        assert_ne!(
+            applied,
+            ComputeRemoteState {
+                request: 8_u32,
+                applied: true,
+            }
+        );
+        assert!(format!("{applied:?}").contains("applied: true"));
+    }
+}

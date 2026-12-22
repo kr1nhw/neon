@@ -26,6 +26,7 @@
 !safekeeper/
 !storage_broker/
 !storage_controller/
+!third_party/
 !vendor/postgres-*/
 !workspace_hack/
 !build-tools/patches

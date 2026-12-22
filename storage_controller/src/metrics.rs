@@ -17,7 +17,7 @@ use metrics::NeonMetrics;
 use once_cell::sync::Lazy;
 use strum::IntoEnumIterator;
 
-use crate::persistence::{DatabaseError, DatabaseOperation};
+use crate::persistence::{DatabaseError, DatabaseKind, DatabaseOperation};
 use crate::service::LeadershipStatus;
 
 pub(crate) static METRICS_REGISTRY: Lazy<StorageControllerMetrics> =
@@ -141,6 +141,15 @@ pub(crate) struct StorageControllerMetricGroup {
     #[metric(metadata = histogram::Thresholds::exponential_buckets(0.1, 2.0))]
     pub(crate) storage_controller_database_query_latency:
         measured::HistogramVec<DatabaseQueryLatencyLabelGroupSet, 5>,
+
+    /// Which database backend the storage controller is talking to, broken down by the
+    /// configured kind (`--db-kind`) and the detected kind.  Exactly one series is `1`.
+    pub(crate) storage_controller_db_backend: measured::GaugeVec<DbBackendLabelGroupSet>,
+
+    /// `1` if the connected backend exposes GaussDB's `pgxc_class` catalog.  Both the
+    /// centralized and the distributed GaussDB form have it, so this identifies "this is
+    /// a GaussDB server", not "this is a distributed cluster".
+    pub(crate) storage_controller_db_distributed: measured::Gauge,
 
     pub(crate) storage_controller_leadership_status: measured::GaugeVec<LeadershipStatusGroupSet>,
 
@@ -281,6 +290,36 @@ pub(crate) struct DatabaseQueryLatencyLabelGroup {
 #[label(set = LeadershipStatusGroupSet)]
 pub(crate) struct LeadershipStatusGroup {
     pub(crate) status: LeadershipStatus,
+}
+
+/// Labels for [`StorageControllerMetricGroup::storage_controller_db_backend`]: the
+/// backend we were configured for, and the backend the server looks like.  A mismatch
+/// (e.g. `configured=postgres, detected=gaussdb`) is visible directly in the metric.
+#[derive(measured::LabelGroup)]
+#[label(set = DbBackendLabelGroupSet)]
+pub(crate) struct DbBackendLabelGroup {
+    pub(crate) configured: DbBackendKindLabel,
+    pub(crate) detected: DbBackendKindLabel,
+}
+
+#[derive(FixedCardinalityLabel, Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DbBackendKindLabel {
+    Postgres,
+    Gaussdb,
+}
+
+impl DbBackendKindLabel {
+    const ALL: [DbBackendKindLabel; 2] =
+        [DbBackendKindLabel::Postgres, DbBackendKindLabel::Gaussdb];
+}
+
+impl From<DatabaseKind> for DbBackendKindLabel {
+    fn from(kind: DatabaseKind) -> Self {
+        match kind {
+            DatabaseKind::Postgres => DbBackendKindLabel::Postgres,
+            DatabaseKind::GaussDb => DbBackendKindLabel::Gaussdb,
+        }
+    }
 }
 
 #[derive(measured::LabelGroup, Clone)]
@@ -432,6 +471,110 @@ pub(crate) fn update_leadership_status(status: LeadershipStatus) {
             status_metric.set(LeadershipStatusGroup { status: s }, 1);
         } else {
             status_metric.set(LeadershipStatusGroup { status: s }, 0);
+        }
+    }
+}
+
+/// Update the database-backend gauges after the start-up capability probe.
+///
+/// Exactly one `(configured, detected)` series is set to `1`; the others are zeroed so
+/// that a restart switching backends does not leave stale series behind.
+pub(crate) fn update_db_backend_metrics(
+    configured: DatabaseKind,
+    detected: DatabaseKind,
+    has_distribution_catalog: bool,
+) {
+    let metrics_group = &METRICS_REGISTRY.metrics_group;
+
+    for (label_group, value) in db_backend_series(configured, detected) {
+        metrics_group.storage_controller_db_backend.set(label_group, value);
+    }
+
+    metrics_group
+        .storage_controller_db_distributed
+        .set(i64::from(has_distribution_catalog));
+}
+
+/// The full `storage_controller_db_backend` series for one start-up probe: all four
+/// `(configured, detected)` combinations, with the matching one set to `1` and the rest
+/// zeroed.  Split out of [`update_db_backend_metrics`] so the selection logic is testable
+/// without reading gauges back out of the registry.
+fn db_backend_series(
+    configured: DatabaseKind,
+    detected: DatabaseKind,
+) -> Vec<(DbBackendLabelGroup, i64)> {
+    let configured_label = DbBackendKindLabel::from(configured);
+    let detected_label = DbBackendKindLabel::from(detected);
+
+    let mut series = Vec::new();
+    for configured_variant in DbBackendKindLabel::ALL {
+        for detected_variant in DbBackendKindLabel::ALL {
+            let value = i64::from(
+                configured_variant == configured_label && detected_variant == detected_label,
+            );
+            series.push((
+                DbBackendLabelGroup {
+                    configured: configured_variant,
+                    detected: detected_variant,
+                },
+                value,
+            ));
+        }
+    }
+    series
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn db_backend_label_maps_configured_kind() {
+        assert_eq!(
+            DbBackendKindLabel::from(DatabaseKind::Postgres),
+            DbBackendKindLabel::Postgres
+        );
+        assert_eq!(
+            DbBackendKindLabel::from(DatabaseKind::GaussDb),
+            DbBackendKindLabel::Gaussdb
+        );
+        assert_ne!(DbBackendKindLabel::Postgres, DbBackendKindLabel::Gaussdb);
+    }
+
+    /// Exactly one `(configured, detected)` series carries `1`, and it is the pair the
+    /// probe observed.  The other three must be explicitly zeroed, otherwise a restart
+    /// that switches backends would leave a stale `1` behind.
+    #[test]
+    fn db_backend_series_marks_only_the_probed_pair() {
+        for (configured, detected) in [
+            (DatabaseKind::Postgres, DatabaseKind::Postgres),
+            (DatabaseKind::Postgres, DatabaseKind::GaussDb),
+            (DatabaseKind::GaussDb, DatabaseKind::Postgres),
+            (DatabaseKind::GaussDb, DatabaseKind::GaussDb),
+        ] {
+            let series = db_backend_series(configured, detected);
+            assert_eq!(series.len(), 4);
+            let on: Vec<_> = series.iter().filter(|(_, v)| *v == 1).collect();
+            assert_eq!(on.len(), 1, "exactly one series must be hot");
+            assert_eq!(series.iter().filter(|(_, v)| *v == 0).count(), 3);
+            assert_eq!(
+                on[0].0.configured,
+                DbBackendKindLabel::from(configured)
+            );
+            assert_eq!(on[0].0.detected, DbBackendKindLabel::from(detected));
+        }
+    }
+
+    /// The metric update must accept every probe outcome, including a configured/detected
+    /// mismatch, without panicking.
+    #[test]
+    fn update_db_backend_metrics_accepts_every_outcome() {
+        for configured in [DatabaseKind::Postgres, DatabaseKind::GaussDb] {
+            for detected in [DatabaseKind::Postgres, DatabaseKind::GaussDb] {
+                for distributed in [false, true] {
+                    update_db_backend_metrics(configured, detected, distributed);
+                }
+            }
         }
     }
 }

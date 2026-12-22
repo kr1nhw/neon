@@ -94,22 +94,17 @@ impl Leadership {
     }
 
     async fn current_leader(&self) -> DatabaseResult<Option<ControllerPersistence>> {
-        let res = self.persistence.get_leader().await;
-        if let Err(DatabaseError::Query(diesel::result::Error::DatabaseError(_kind, ref err))) = res
-        {
-            const REL_NOT_FOUND_MSG: &str = "relation \"controllers\" does not exist";
-            if err.message().trim() == REL_NOT_FOUND_MSG {
-                // Special case: if this is a brand new storage controller, migrations will not
-                // have run at this point yet, and, hence, the controllers table does not exist.
-                // Detect this case via the error string (diesel doesn't type it) and allow it.
-                tracing::info!(
-                    "Detected first storage controller start-up. Allowing missing controllers table ..."
-                );
-                return Ok(None);
-            }
+        // On a brand new storage controller, migrations have not run yet, so the
+        // controllers table may not exist. Check for it explicitly rather than
+        // matching backend-specific error text (GaussDB may format errors differently).
+        if !self.persistence.table_exists("controllers").await? {
+            tracing::info!(
+                "Detected first storage controller start-up. Allowing missing controllers table ..."
+            );
+            return Ok(None);
         }
 
-        res
+        self.persistence.get_leader().await
     }
 
     /// Request step down from the currently registered leader in the database

@@ -250,6 +250,15 @@ env_logger = "0.11"
 log = "0.4"
 
 ## Libraries from neondatabase/ git forks, ideally with changes to be upstreamed
+#
+# GaussDB v5 `sha256` password authentication (password_encryption_type = 2) is not in
+# the approved fork yet. Instead of pointing these dependencies at a modified fork, the
+# change is carried as a patch: third_party/rust-postgres-gaussdb/0001-gaussdb-sha256-auth.patch
+# is applied with plain `patch -p1` at build time into `.deps/rust-postgres` (one-liner, see
+# that directory's README), and the build scripts append
+# third_party/rust-postgres-gaussdb/Cargo.patch.toml, which redirects the four crates to
+# that tree. This manifest therefore stays resolvable as-is, on the original repository,
+# with the upstream pin untouched - which is what lint and CodeCheck need.
 postgres = { git = "https://codehub-g.huawei.com/opensourcecenter/neondatabase/rust-postgres.git", branch = "neon" }
 postgres-protocol = { git = "https://codehub-g.huawei.com/opensourcecenter/neondatabase/rust-postgres.git", branch = "neon" }
 postgres-types = { git = "https://codehub-g.huawei.com/opensourcecenter/neondatabase/rust-postgres.git", branch = "neon" }
@@ -311,6 +320,14 @@ tonic-build = "0.13.1"
 [patch.crates-io]
 
 # Needed to get `tokio-postgres-rustls` to depend on our fork.
+# `tokio-postgres-rustls` depends on the crates.io release, so point it at the fork as well.
+#
+# NB: the GaussDB `sha256` patch is deliberately NOT wired in here. A clean checkout must
+# resolve without any local tree, because lint (`tools/clippy`) and CodeCheck run `cargo`
+# on the bare repository. The build scripts append
+# third_party/rust-postgres-gaussdb/Cargo.patch.toml instead, which redirects this crate
+# and the four git dependencies above to the patched `.deps/rust-postgres` tree. See that
+# directory's README.
 tokio-postgres = { git = "https://codehub-g.huawei.com/opensourcecenter/neondatabase/rust-postgres.git", branch = "neon" }
 
 ################# Binary contents sections
