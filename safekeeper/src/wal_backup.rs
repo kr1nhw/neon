@@ -16,6 +16,7 @@ use remote_storage::{
 };
 use safekeeper_api::models::PeerInfo;
 use tokio::fs::File;
+use tokio::io::AsyncReadExt;
 use tokio::select;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::sync::watch;
@@ -26,6 +27,7 @@ use utils::id::{NodeId, TenantTimelineId};
 use utils::lsn::Lsn;
 use utils::{backoff, pausable_failpoint};
 
+use crate::encryption::{SegmentEncryption, WAL_SEGMENT_PREFIX_LEN, detect_segment_encryption};
 use crate::metrics::{
     BACKED_UP_SEGMENTS, BACKUP_ERRORS, BACKUP_REELECT_LEADER_COUNT, WAL_BACKUP_TASKS,
 };
@@ -485,13 +487,41 @@ async fn backup_single_segment(
     let segment_file_path = seg.file_path(timeline_dir)?;
     let remote_segment_path = seg.remote_path(remote_timeline_path);
 
-    let res = backup_object(
-        storage,
-        &segment_file_path,
-        &remote_segment_path,
-        seg.size(),
-    )
+    // 加密段本地文件布局是 [8B NEK1 前缀][WAL]，上传长度必须包含前缀：
+    // 只传 seg.size() 会把远端对象截断，丢掉 WAL 末尾 prefix_len 字节，
+    // 读侧跳过前缀后在段尾表现为 early eof（wait_lsn 永久卡死）。
+    let prefix_len = local_segment_prefix_len(&segment_file_path).await?;
+    let upload_size = seg.size() + prefix_len;
+
+    let res = async {
+        backup_object(
+            storage,
+            &segment_file_path,
+            &remote_segment_path,
+            upload_size,
+        )
+        .await?;
+
+        // 上传后校验：远端对象长度必须与期望一致。对象存储可能"成功"接收
+        // 少于期望的字节；不校验就推进 backup_lsn 会让 offload 删掉唯一的
+        // 完整本地副本，造成不可逆的 WAL 丢失。
+        let listing = storage
+            .head_object(&remote_segment_path, &CancellationToken::new())
+            .await
+            .context("head object after WAL segment backup")?;
+        if listing.size != upload_size as u64 {
+            anyhow::bail!(
+                "uploaded WAL segment {:?} has remote size {} != expected {} (prefix_len={})",
+                remote_segment_path,
+                listing.size,
+                upload_size,
+                prefix_len
+            );
+        }
+        Ok(())
+    }
     .await;
+
     if res.is_ok() {
         BACKED_UP_SEGMENTS.inc();
     } else {
@@ -550,6 +580,23 @@ fn get_segments(start: Lsn, end: Lsn, seg_size: usize) -> Vec<Segment> {
     res
 }
 
+/// 检测本地 segment 文件的加密前缀长度（与读侧 `wal_storage::detect_segment_head`
+/// 对称）：明文 XLOG 头 -> 0，`NEK1` 头 -> 8。
+///
+/// 头无法识别时返回错误而不是猜测长度：上传失败不会推进 backup_lsn，
+/// 本地副本得以保留，等待重试/人工介入。
+async fn local_segment_prefix_len(source_file: &Utf8Path) -> Result<usize> {
+    let mut file = File::open(source_file)
+        .await
+        .with_context(|| format!("Failed to open file {source_file:?} for wal backup"))?;
+    let mut head = [0u8; WAL_SEGMENT_PREFIX_LEN];
+    let n = file.read(&mut head).await?;
+    Ok(match detect_segment_encryption(&head[..n])? {
+        SegmentEncryption::Plaintext => 0,
+        SegmentEncryption::Encrypted { prefix_len, .. } => prefix_len,
+    })
+}
+
 async fn backup_object(
     storage: &GenericRemoteStorage,
     source_file: &Utf8Path,
@@ -575,12 +622,18 @@ pub(crate) async fn backup_partial_segment(
     target_file: &RemotePath,
     size: usize,
 ) -> Result<()> {
+    // `size` 是 WAL 字节数（flush_lsn 的段内偏移）。与整段上传同理：
+    // 加密 partial 文件布局是 [prefix][WAL]，上传必须包含前缀，
+    // 否则远端对象丢失 WAL 末尾 prefix_len 字节。
+    let prefix_len = local_segment_prefix_len(source_file).await?;
+    let upload_size = size + prefix_len;
+
     let file = File::open(&source_file)
         .await
         .with_context(|| format!("Failed to open file {source_file:?} for wal backup"))?;
 
-    // limiting the file to read only the first `size` bytes
-    let limited_file = tokio::io::AsyncReadExt::take(file, size as u64);
+    // limiting the file to read only the first `upload_size` bytes
+    let limited_file = tokio::io::AsyncReadExt::take(file, upload_size as u64);
 
     let file = tokio_util::io::ReaderStream::with_capacity(limited_file, BUFFER_SIZE);
 
@@ -589,7 +642,7 @@ pub(crate) async fn backup_partial_segment(
     storage
         .upload(
             file,
-            size,
+            upload_size,
             target_file,
             Some(StorageMetadata::from([("sk_type", "partial_segment")])),
             &cancel,
@@ -830,4 +883,137 @@ pub async fn copy_s3_segments(
 /// Get S3 (remote_storage) prefix path used for timeline files.
 pub fn remote_timeline_path(ttid: &TenantTimelineId) -> Result<RemotePath> {
     RemotePath::new(&Utf8Path::new(&ttid.tenant_id.to_string()).join(ttid.timeline_id.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encryption::encode_segment_prefix;
+    use remote_storage::TypedRemoteStorageKind;
+
+    const TEST_SEG_SIZE: usize = 1024 * 1024;
+
+    async fn make_storage(root: &Utf8Path) -> anyhow::Result<GenericRemoteStorage> {
+        Ok(
+            GenericRemoteStorage::from_storage_kind(TypedRemoteStorageKind::LocalFs {
+                local_path: root.to_path_buf(),
+            })
+            .await?,
+        )
+    }
+
+    fn make_segment() -> Segment {
+        Segment::new(1, Lsn(TEST_SEG_SIZE as u64), Lsn(2 * TEST_SEG_SIZE as u64))
+    }
+
+    fn payload(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// 加密整段上传回归：远端对象必须是 [8B 前缀][完整 WAL]，
+    /// 从段内任意偏移读到段尾不得 early eof（事故症状：恰好少 8 字节）。
+    #[tokio::test]
+    async fn encrypted_segment_backup_includes_prefix() -> anyhow::Result<()> {
+        let tempdir = camino_tempfile::tempdir()?;
+        let timeline_dir = tempdir.path().join("timeline");
+        tokio::fs::create_dir_all(&timeline_dir).await?;
+        let remote_root = tempdir.path().join("remote");
+        let storage = make_storage(&remote_root).await?;
+
+        let seg = make_segment();
+        let mut content = encode_segment_prefix(7).to_vec();
+        content.extend(payload(TEST_SEG_SIZE));
+        tokio::fs::write(seg.file_path(&timeline_dir)?, &content).await?;
+
+        let remote_timeline_path = RemotePath::new(Utf8Path::new("tenant/timeline"))?;
+        backup_single_segment(&storage, &seg, &timeline_dir, &remote_timeline_path).await?;
+
+        let remote_path = seg.remote_path(&remote_timeline_path);
+        let listing = storage
+            .head_object(&remote_path, &CancellationToken::new())
+            .await?;
+        assert_eq!(
+            listing.size,
+            (TEST_SEG_SIZE + WAL_SEGMENT_PREFIX_LEN) as u64
+        );
+        let downloaded = tokio::fs::read(remote_root.join(remote_path.get_path())).await?;
+        assert_eq!(downloaded, content);
+
+        // 读侧：跳过前缀，从段内读 WAL 末尾 64 字节，必须读全。
+        let wal_tail = 64;
+        let offset = (TEST_SEG_SIZE - wal_tail + WAL_SEGMENT_PREFIX_LEN) as u64;
+        let mut reader = read_object(&storage, &remote_path, offset).await?;
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf).await?;
+        assert_eq!(buf, &content[content.len() - wal_tail..]);
+        Ok(())
+    }
+
+    /// 明文整段：上传长度保持 WAL 大小，行为不受加密修复影响。
+    #[tokio::test]
+    async fn plaintext_segment_backup_unchanged() -> anyhow::Result<()> {
+        let tempdir = camino_tempfile::tempdir()?;
+        let timeline_dir = tempdir.path().join("timeline");
+        tokio::fs::create_dir_all(&timeline_dir).await?;
+        let remote_root = tempdir.path().join("remote");
+        let storage = make_storage(&remote_root).await?;
+
+        let seg = make_segment();
+        // PG14 XLOG_PAGE_MAGIC 0xD10D 小端存储 -> 段头前两字节 0D D1。
+        let mut content = vec![0x0D, 0xD1];
+        content.extend(payload(TEST_SEG_SIZE - 2));
+        tokio::fs::write(seg.file_path(&timeline_dir)?, &content).await?;
+
+        let remote_timeline_path = RemotePath::new(Utf8Path::new("tenant/timeline"))?;
+        backup_single_segment(&storage, &seg, &timeline_dir, &remote_timeline_path).await?;
+
+        let remote_path = seg.remote_path(&remote_timeline_path);
+        let listing = storage
+            .head_object(&remote_path, &CancellationToken::new())
+            .await?;
+        assert_eq!(listing.size, TEST_SEG_SIZE as u64);
+        let downloaded = tokio::fs::read(remote_root.join(remote_path.get_path())).await?;
+        assert_eq!(downloaded, content);
+        Ok(())
+    }
+
+    /// 加密 partial 上传：远端对象 = 前缀 + WAL 前 `size` 字节。
+    #[tokio::test]
+    async fn encrypted_partial_backup_includes_prefix() -> anyhow::Result<()> {
+        let tempdir = camino_tempfile::tempdir()?;
+        let timeline_dir = tempdir.path().join("timeline");
+        tokio::fs::create_dir_all(&timeline_dir).await?;
+        let remote_root = tempdir.path().join("remote");
+        let storage = make_storage(&remote_root).await?;
+
+        let seg = make_segment();
+        let mut content = encode_segment_prefix(3).to_vec();
+        content.extend(payload(TEST_SEG_SIZE));
+        let local_path = seg.file_path(&timeline_dir)?;
+        tokio::fs::write(&local_path, &content).await?;
+
+        let remote_timeline_path = RemotePath::new(Utf8Path::new("tenant/timeline"))?;
+        let remote_partial = remote_timeline_path.join("test.partial");
+        let wal_bytes = 1000;
+        backup_partial_segment(&storage, &local_path, &remote_partial, wal_bytes).await?;
+
+        let listing = storage
+            .head_object(&remote_partial, &CancellationToken::new())
+            .await?;
+        assert_eq!(listing.size, (wal_bytes + WAL_SEGMENT_PREFIX_LEN) as u64);
+        let downloaded = tokio::fs::read(remote_root.join(remote_partial.get_path())).await?;
+        assert_eq!(downloaded, &content[..wal_bytes + WAL_SEGMENT_PREFIX_LEN]);
+        Ok(())
+    }
+
+    /// 无法识别的段头：拒绝上传（不猜测长度），失败不推进 backup_lsn，
+    /// 本地副本保留。
+    #[tokio::test]
+    async fn unrecognized_head_fails_closed() -> anyhow::Result<()> {
+        let tempdir = camino_tempfile::tempdir()?;
+        let path = tempdir.path().join("bad_segment");
+        tokio::fs::write(&path, vec![0u8; TEST_SEG_SIZE]).await?;
+        assert!(local_segment_prefix_len(&path).await.is_err());
+        Ok(())
+    }
 }

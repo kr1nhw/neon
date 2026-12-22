@@ -4,14 +4,17 @@
 //! code to delete and re-download WAL files, cross-validate with partial WAL
 //! backup if local file is still present.
 
+use std::io::SeekFrom;
+
 use anyhow::Context;
 use camino::Utf8PathBuf;
 use remote_storage::{GenericRemoteStorage, RemotePath};
 use tokio::fs::File;
-use tokio::io::{AsyncRead, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tracing::{debug, info, instrument, warn};
 use utils::crashsafe::durable_rename;
 
+use crate::encryption::{SegmentEncryption, WAL_SEGMENT_PREFIX_LEN, detect_segment_encryption};
 use crate::metrics::{
     EVICTION_EVENTS_COMPLETED, EVICTION_EVENTS_STARTED, EvictionEvent, NUM_EVICTED_TIMELINES,
 };
@@ -208,10 +211,23 @@ async fn redownload_partial_segment(
     );
 
     let mut reader = wal_backup::read_object(storage, &remote_segfile, 0).await?;
-    let mut file = File::create(&tmp_file).await?;
 
-    let actual_len = tokio::io::copy(&mut reader, &mut file).await?;
-    let expected_len = partial.flush_lsn.segment_offset(mgr.wal_seg_size);
+    // 先读段头检测加密前缀：远端 partial 对象与本地文件布局一致（[prefix][WAL]）。
+    // 明文/无法识别的头按无前缀处理；旧版本上传的截断加密对象会在下面的
+    // 长度校验中显式失败，而不是静默落盘成错位文件。
+    let mut head = [0u8; WAL_SEGMENT_PREFIX_LEN];
+    let head_len = reader.read(&mut head).await?;
+    let prefix_len = match detect_segment_encryption(&head[..head_len]) {
+        Ok(SegmentEncryption::Encrypted { prefix_len, .. }) => prefix_len,
+        _ => 0,
+    };
+
+    let mut file = File::create(&tmp_file).await?;
+    file.write_all(&head[..head_len]).await?;
+
+    let copied_len = tokio::io::copy(&mut reader, &mut file).await?;
+    let actual_len = head_len as u64 + copied_len;
+    let expected_len = partial.flush_lsn.segment_offset(mgr.wal_seg_size) + prefix_len;
 
     if actual_len != expected_len as u64 {
         anyhow::bail!(
@@ -221,14 +237,14 @@ async fn redownload_partial_segment(
         );
     }
 
-    if actual_len > mgr.wal_seg_size as u64 {
+    if actual_len > (mgr.wal_seg_size + prefix_len) as u64 {
         anyhow::bail!(
-            "remote segment is too long: {} bytes, expected {}",
+            "remote segment is too long: {} bytes, expected at most {}",
             actual_len,
-            mgr.wal_seg_size
+            mgr.wal_seg_size + prefix_len
         );
     }
-    file.set_len(mgr.wal_seg_size as u64).await?;
+    file.set_len((mgr.wal_seg_size + prefix_len) as u64).await?;
     file.flush().await?;
 
     let final_path = local_segment_path(mgr, partial);
@@ -280,12 +296,30 @@ async fn do_validation(
     partial: &PartialRemoteSegment,
     storage: &GenericRemoteStorage,
 ) -> anyhow::Result<()> {
+    // 从本地文件头检测加密前缀（与上传侧对称）；头无法识别（如全零新文件）
+    // 时回退到当前加密配置，同 wal_storage::detect_segment_head 的语义。
+    let mut head = [0u8; WAL_SEGMENT_PREFIX_LEN];
+    file.seek(SeekFrom::Start(0)).await?;
+    let n = file.read(&mut head).await?;
+    let prefix_len = match detect_segment_encryption(&head[..n]) {
+        Ok(SegmentEncryption::Encrypted { prefix_len, .. }) => prefix_len,
+        Ok(SegmentEncryption::Plaintext) => 0,
+        Err(_) => {
+            if mgr.conf.encryption.is_some() {
+                WAL_SEGMENT_PREFIX_LEN
+            } else {
+                0
+            }
+        }
+    };
+    file.seek(SeekFrom::Start(0)).await?;
+
     let local_size = file.metadata().await?.len() as usize;
-    if local_size != wal_seg_size {
+    if local_size != wal_seg_size + prefix_len {
         anyhow::bail!(
             "local segment size is invalid: found {}, expected {}",
             local_size,
-            wal_seg_size
+            wal_seg_size + prefix_len
         );
     }
 
@@ -293,15 +327,15 @@ async fn do_validation(
     let mut remote_reader: std::pin::Pin<Box<dyn AsyncRead + Send + Sync>> =
         wal_backup::read_object(storage, &remote_segfile, 0).await?;
 
-    // remote segment should have bytes excatly up to `flush_lsn`
-    let expected_remote_size = partial.flush_lsn.segment_offset(mgr.wal_seg_size);
+    // remote segment should have bytes exactly up to `flush_lsn` (plus prefix)
+    let expected_remote_size = partial.flush_lsn.segment_offset(mgr.wal_seg_size) + prefix_len;
     // let's compare the first `expected_remote_size` bytes
     compare_n_bytes(&mut remote_reader, file, expected_remote_size).await?;
     // and check that the remote segment ends here
     check_end(&mut remote_reader).await?;
 
     // if local segment is longer, the rest should be zeroes
-    read_n_zeroes(file, mgr.wal_seg_size - expected_remote_size).await?;
+    read_n_zeroes(file, wal_seg_size + prefix_len - expected_remote_size).await?;
     // and check that the local segment ends here
     check_end(file).await?;
 
