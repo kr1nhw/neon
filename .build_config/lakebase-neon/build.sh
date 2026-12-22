@@ -93,7 +93,12 @@ else
 fi
 
 IMAGE_TYPE="${IMAGE_TYPE:-compute}"
-REGISTRY="registry-cbu.huawei.com/lakebase/neondatabase"
+# 业务镜像（compute-node / neon）推送组织名：由流水线参数 IMAGE_ORG 注入，
+# 未配置（或为空）时回退到原组织 lakebase
+IMAGE_ORG="${IMAGE_ORG:-lakebase}"
+REGISTRY="registry-cbu.huawei.com/${IMAGE_ORG}/neondatabase"
+# build-tools 镜像暂不迁移，仍固定使用旧组织 lakebase
+BUILD_TOOLS_REGISTRY="registry-cbu.huawei.com/lakebase/neondatabase"
 
 # ---- BuildKit vs legacy builder --------------------------------------------
 # compute-node.Dockerfile uses --mount=type=cache for yum (9 directives) →
@@ -142,10 +147,10 @@ case "${IMAGE_TYPE}" in
     DOCKERFILE="${WORKSPACE}/.build_config/lakebase-neon/neon-storage.Dockerfile"
     BUILD_ARGS=("${BASE_ARGS[@]}")
     # Legacy builder: use full registry ref (respects insecure-registries)
-    BUILD_ARGS+=(--build-arg "BUILD_TOOLS_IMAGE=registry-cbu.huawei.com/lakebase/neondatabase/build-tools:${BUILD_TOOLS_TAG}")
+    BUILD_ARGS+=(--build-arg "BUILD_TOOLS_IMAGE=${BUILD_TOOLS_REGISTRY}/build-tools:${BUILD_TOOLS_TAG}")
     ;;
   build_tool)
-    TARGET_IMAGE="${REGISTRY}/build-tools:${IMAGE_TAG}"
+    TARGET_IMAGE="${BUILD_TOOLS_REGISTRY}/build-tools:${IMAGE_TAG}"
     DOCKERFILE="${WORKSPACE}/.build_config/lakebase-neon/build-tools.Dockerfile"
     BUILD_ARGS=("${BASE_ARGS[@]}")
     ;;
@@ -235,7 +240,7 @@ echo "[build] buildkit    = ${DOCKER_BUILDKIT}"
 PRE_PULL_IMAGES=()
 PRE_PULL_IMAGES+=("${HCE_BASE_IMAGE}")
 if [ "${IMAGE_TYPE}" = "storage" ] && [ -n "${BUILD_TOOLS_TAG:-}" ]; then
-  PRE_PULL_IMAGES+=("registry-cbu.huawei.com/lakebase/neondatabase/build-tools:${BUILD_TOOLS_TAG}")
+  PRE_PULL_IMAGES+=("${BUILD_TOOLS_REGISTRY}/build-tools:${BUILD_TOOLS_TAG}")
 fi
 
 NEED_INSECURE=0
