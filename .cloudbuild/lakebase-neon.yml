@@ -19,6 +19,11 @@ params:
     value: ""
   - name: IMAGE_TYPE
     value: compute
+  # 业务镜像（compute-node / neon）推送的镜像组织名，默认 lakebase（原组织）。
+  # 需要推到 aidatalake-lakebase 时，触发流水线时把 IMAGE_ORG 改成 aidatalake-lakebase 即可，
+  # 不需要改代码；注意不要留空（空值会拼出非法镜像地址）。
+  - name: IMAGE_ORG
+    value: lakebase
   - name: PG_VERSION
     value: v17
   - name: CACHE_FROM
