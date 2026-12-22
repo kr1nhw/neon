@@ -747,7 +747,10 @@ fn parse_host_port(input: &str) -> Option<(&str, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{CacheOptions, ConcurrencyLockOptions, ProjectInfoCacheOptions};
+    use crate::control_plane::ControlPlaneApi;
     use crate::proxy::NeonOptions;
+    use crate::rate_limiter::RateBucketInfo;
 
     fn malformed_error_with_status(status: StatusCode) -> ControlPlaneError {
         ControlPlaneError::Message(Box::new(ControlPlaneErrorMessage {
@@ -976,5 +979,420 @@ mod tests {
             .expect("failed to parse");
         assert_eq!(host, "compute-foo-bar-1234.default.svc.cluster.local");
         assert_eq!(port, 5432);
+    }
+
+    /// Resolve the parsed node info of a `wake_compute` response body.
+    const WAKE_COMPUTE_OK_BODY: &str = r#"{"address":"127.0.0.1:5432","server_name":"compute.example.com","aux":{"endpoint_id":"ep-1","project_id":"proj-1","branch_id":"br-1","compute_id":"compute-1"}}"#;
+
+    /// Minimal control-plane error body: enough for `parse_body` to keep the
+    /// real HTTP status and decide about retryability.
+    const CONTROL_PLANE_ERROR_BODY: &str =
+        r#"{"error_code":"common.00000500","error_msg":"internal error"}"#;
+
+    /// Hermetic loopback HTTP server for the control-plane client.
+    ///
+    /// Accepts up to `expected_requests` connections on `127.0.0.1`, records the
+    /// raw request bytes and answers each of them with the same canned
+    /// status/body. This covers the request building and the response/error
+    /// mapping of the client without any external network or TLS fixture.
+    struct LoopbackCplane {
+        addr: std::net::SocketAddr,
+        expected_requests: usize,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl LoopbackCplane {
+        fn start(status: u16, body: &'static str, expected_requests: usize) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let addr = listener.local_addr().expect("loopback address");
+            listener.set_nonblocking(true).expect("non-blocking accept");
+            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let recorded = std::sync::Arc::clone(&requests);
+            let reason = StatusCode::from_u16(status)
+                .expect("valid status code")
+                .canonical_reason()
+                .unwrap_or("Status");
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\n\
+                 content-type: application/json\r\n\
+                 content-length: {}\r\n\
+                 connection: close\r\n\r\n\
+                 {body}",
+                body.len()
+            );
+            let handle = std::thread::spawn(move || {
+                use std::io::Write;
+
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                for _ in 0..expected_requests {
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                if std::time::Instant::now() > deadline {
+                                    return;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                            Err(_) => return,
+                        }
+                    };
+                    let _blocking = stream.set_nonblocking(false);
+                    let _timeout =
+                        stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+
+                    let request = read_http_request(&mut stream);
+                    recorded.lock().expect("record request").push(request);
+                    let _written = stream.write_all(response.as_bytes());
+                    let _flushed = stream.flush();
+                }
+            });
+            Self {
+                addr,
+                expected_requests,
+                requests,
+                handle: Some(handle),
+            }
+        }
+
+        /// Base URL used for the proxy-facing control-plane API.
+        fn proxy_url(&self) -> String {
+            format!("http://{}/internal/proxy", self.addr)
+        }
+
+        /// Base URL used for the jobserver-root lakebase keys API.
+        fn root_url(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+
+        /// Wait until every expected request was served and return the recorded
+        /// raw requests.
+        fn finish(mut self) -> Vec<Vec<u8>> {
+            if let Some(handle) = self.handle.take() {
+                handle.join().expect("loopback server thread");
+            }
+            let requests = std::sync::Arc::try_unwrap(self.requests)
+                .expect("no other request refs")
+                .into_inner()
+                .expect("recorded requests");
+            assert_eq!(requests.len(), self.expected_requests);
+            requests
+        }
+    }
+
+    /// Read one complete HTTP/1.1 request (head + `Content-Length` body).
+    fn read_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+        use std::io::Read;
+
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            if let Some(head_len) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&raw[..head_len]).to_ascii_lowercase();
+                let content_length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if raw.len() >= head_len + 4 + content_length {
+                    return raw;
+                }
+            }
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => return raw,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+            }
+        }
+    }
+
+    /// Split a raw request into its lower-cased head and its body.
+    fn split_request(raw: &[u8]) -> (String, String) {
+        let text = std::str::from_utf8(raw).expect("utf8 request");
+        let (head, body) = text.split_once("\r\n\r\n").expect("request head");
+        (head.to_ascii_lowercase(), body.to_owned())
+    }
+
+    /// Request line (`METHOD PATH?QUERY HTTP/1.1`) of a recorded request.
+    fn request_line(head: &str) -> &str {
+        head.lines().next().expect("request line")
+    }
+
+    /// Build a control-plane client aimed at the loopback fixture.
+    ///
+    /// The caches/locks are leaked because the production type keeps them as
+    /// `&'static` references. The client is built without proxy detection so
+    /// that `http_proxy`/`no_proxy` in the environment cannot interfere.
+    fn loopback_client(server: &LoopbackCplane) -> NeonControlPlaneClient {
+        let proxy_endpoint = http::Endpoint::new(
+            server.proxy_url().parse().expect("parse proxy url"),
+            loopback_http_client(),
+        );
+        let lakebase_keys_endpoint = http::Endpoint::new(
+            server.root_url().parse().expect("parse root url"),
+            loopback_http_client(),
+        );
+        let caches: &'static ApiCaches = Box::leak(Box::new(ApiCaches::new(
+            CacheOptions::CACHE_DEFAULT_OPTIONS
+                .parse()
+                .expect("wake_compute cache options"),
+            ProjectInfoCacheOptions::CACHE_DEFAULT_OPTIONS
+                .parse()
+                .expect("project_info cache options"),
+        )));
+        let lock_options: ConcurrencyLockOptions =
+            ConcurrencyLockOptions::DEFAULT_OPTIONS_WAKE_COMPUTE_LOCK
+                .parse()
+                .expect("wake_compute lock options");
+        let locks: &'static ApiLocks<EndpointCacheKey> = Box::leak(Box::new(ApiLocks::new(
+            "wake_compute_lock",
+            lock_options.limiter,
+            lock_options.shards,
+            lock_options.timeout,
+            lock_options.epoch,
+            &Metrics::get().wake_compute_lock,
+        )));
+        NeonControlPlaneClient::new(
+            proxy_endpoint,
+            lakebase_keys_endpoint,
+            Arc::from("test-jwt"),
+            caches,
+            locks,
+            Arc::new(WakeComputeRateLimiter::new(Vec::<RateBucketInfo>::new())),
+        )
+    }
+
+    fn loopback_http_client() -> reqwest::Client {
+        reqwest::ClientBuilder::new()
+            .no_proxy()
+            .build()
+            .expect("build loopback http client")
+    }
+
+    /// A successful `/get_endpoint_access_control` response is parsed into the
+    /// access control structs and cached for the endpoint/role pair.
+    #[tokio::test]
+    async fn endpoint_access_control_success_is_cached_and_parsed() {
+        let server = LoopbackCplane::start(200, r#"{"role_secret":""}"#, 1);
+        let api = loopback_client(&server);
+        let ctx = RequestContext::test();
+        let endpoint = EndpointId::from("ep-ok");
+        let role = RoleName::from("user-ok");
+
+        let control = api
+            .get_endpoint_access_control(&ctx, &endpoint, &role)
+            .await
+            .expect("access control");
+
+        // An empty `role_secret` means "no secret", not a broken secret.
+        assert!(control.allowed_ips.is_empty());
+        assert!(control.allowed_vpce.is_empty());
+        assert!(!control.flags.public_access_blocked);
+        assert!(!control.flags.vpc_access_blocked);
+
+        // The successful answer is cached, so the cache is consulted for the
+        // same (endpoint, role) without any further request.
+        let cached = api
+            .caches
+            .project_info
+            .get_endpoint_access(&endpoint, &role)
+            .expect("cached endpoint access");
+        let cached = cached.expect("cached endpoint access is ok");
+        assert_eq!(cached.allowed_ips.len(), control.allowed_ips.len());
+
+        let requests = server.finish();
+        let (head, _body) = split_request(&requests[0]);
+        let line = request_line(&head);
+        assert!(
+            line.starts_with("get /internal/proxy/get_endpoint_access_control?"),
+            "{line}"
+        );
+        assert!(line.contains("endpointish=ep-ok"), "{line}");
+        assert!(line.contains("role=user-ok"), "{line}");
+        assert!(line.contains("application_name="), "{line}");
+        assert!(
+            head.contains(&format!("x-request-id: {}", ctx.session_id())),
+            "{head}"
+        );
+        assert!(head.contains("authorization: bearer test-jwt"), "{head}");
+    }
+
+    /// A 401 from the control plane means "this role is not allowed on this
+    /// endpoint" and must not be reported as a generic control-plane error.
+    #[tokio::test]
+    async fn endpoint_access_control_maps_401_to_role_not_allowed() {
+        let server = LoopbackCplane::start(401, CONTROL_PLANE_ERROR_BODY, 1);
+        let api = loopback_client(&server);
+        let ctx = RequestContext::test();
+        let endpoint = EndpointId::from("ep-denied");
+        let role = RoleName::from("user-denied");
+
+        let err = api
+            .get_endpoint_access_control(&ctx, &endpoint, &role)
+            .await
+            .expect_err("a rejected role must not yield access control");
+
+        match err {
+            GetAuthInfoError::RoleNotAllowed(rejected) => assert_eq!(rejected, role),
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        let requests = server.finish();
+        let (head, _body) = split_request(&requests[0]);
+        assert!(request_line(&head).contains("role=user-denied"), "{head}");
+    }
+
+    /// BUG2026111910939: an auth 5xx must neither be cached nor turned into a
+    /// long-lived denial, so a retry really reaches the control plane again.
+    #[tokio::test]
+    async fn endpoint_access_control_server_errors_are_not_cached() {
+        let server = LoopbackCplane::start(503, CONTROL_PLANE_ERROR_BODY, 2);
+        let api = loopback_client(&server);
+        let ctx = RequestContext::test();
+        let endpoint = EndpointId::from("ep-5xx");
+        let role = RoleName::from("user-5xx");
+
+        for _attempt in 0..2 {
+            let err = api
+                .get_endpoint_access_control(&ctx, &endpoint, &role)
+                .await
+                .expect_err("503 must not yield access control");
+            match err {
+                GetAuthInfoError::ApiError(ControlPlaneError::Message(msg)) => {
+                    assert_eq!(msg.http_status_code, StatusCode::SERVICE_UNAVAILABLE);
+                    assert!(msg.could_retry(), "a 503 must stay retryable");
+                }
+                other => panic!("unexpected error: {other:?}"),
+            }
+
+            // Nothing was cached: neither a success nor an error entry exists.
+            assert!(
+                api.caches
+                    .project_info
+                    .get_endpoint_access(&endpoint, &role)
+                    .is_none(),
+                "server errors must not be cached"
+            );
+        }
+
+        // Two calls, two requests: the second one was not served from a cache.
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+    }
+
+    /// `refresh_lakebase_keys` posts to the jobserver root and returns the
+    /// parsed refresh response.
+    #[tokio::test]
+    async fn refresh_lakebase_keys_posts_request_and_parses_response() {
+        let server = LoopbackCplane::start(200, r#"{"applied":true,"key_version":7}"#, 1);
+        let api = loopback_client(&server);
+
+        let response = api
+            .refresh_lakebase_keys(
+                "db_1".to_owned(),
+                Some("tenant_1".to_owned()),
+                "first access",
+                "session-1",
+            )
+            .await
+            .expect("lakebase keys refresh");
+
+        assert_eq!(response.applied, Some(true));
+        assert_eq!(response.key_version, Some(7));
+
+        let requests = server.finish();
+        let (head, body) = split_request(&requests[0]);
+        let line = request_line(&head);
+        assert!(
+            line.starts_with("post /internal/lakebase-keys/refresh "),
+            "{line}"
+        );
+        assert!(
+            head.contains(&format!("x-request-id: {}", "session-1")),
+            "{head}"
+        );
+        assert!(head.contains("authorization: bearer test-jwt"), "{head}");
+        assert!(head.contains("content-type: application/json"), "{head}");
+
+        let body: serde_json::Value = serde_json::from_str(&body).expect("json body");
+        assert_eq!(body["db_id"], "db_1");
+        assert_eq!(body["tenant_id"], "tenant_1");
+        assert_eq!(body["trigger"], "proxy");
+        assert_eq!(body["reason"], "first access");
+    }
+
+    /// A failing key refresh is reported as a control-plane error (status and
+    /// retryability preserved), not as a transport/build failure.
+    #[tokio::test]
+    async fn refresh_lakebase_keys_maps_control_plane_errors() {
+        let server = LoopbackCplane::start(503, CONTROL_PLANE_ERROR_BODY, 1);
+        let api = loopback_client(&server);
+
+        let err = api
+            .refresh_lakebase_keys("db_2".to_owned(), None, "compute restarted", "session-2")
+            .await
+            .expect_err("503 must not yield a refresh response");
+
+        match err {
+            LakebaseKeysRefreshError::ControlPlane(ControlPlaneError::Message(msg)) => {
+                assert_eq!(msg.http_status_code, StatusCode::SERVICE_UNAVAILABLE);
+                assert!(msg.could_retry(), "a 503 must stay retryable");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        let requests = server.finish();
+        let (_head, body) = split_request(&requests[0]);
+        let body: serde_json::Value = serde_json::from_str(&body).expect("json body");
+        assert_eq!(body["db_id"], "db_2");
+        // A missing tenant is serialized explicitly as JSON null.
+        assert!(body["tenant_id"].is_null(), "{body}");
+    }
+
+    /// `do_wake_compute` sends the session/application/user query parameters and
+    /// parses the returned address, TLS server name and metrics aux info.
+    #[tokio::test]
+    async fn wake_compute_sends_query_params_and_parses_node_info() {
+        let server = LoopbackCplane::start(200, WAKE_COMPUTE_OK_BODY, 1);
+        let api = loopback_client(&server);
+        let ctx = RequestContext::test();
+        let user_info = ComputeUserInfo {
+            endpoint: "db1".into(),
+            user: "tenant_a_user".into(),
+            options: NeonOptions::default(),
+        };
+
+        let node = api
+            .do_wake_compute(&ctx, &user_info)
+            .await
+            .expect("wake compute");
+
+        assert_eq!(node.conn_info.host_addr, Some(IpAddr::from([127, 0, 0, 1])));
+        // A TLS server name replaces the address as the host to connect to.
+        assert_eq!(node.conn_info.host.as_str(), "compute.example.com");
+        assert_eq!(node.conn_info.port, 5432);
+        assert!(matches!(node.conn_info.ssl_mode, SslMode::Require));
+        assert_eq!(node.aux.compute_id.as_str(), "compute-1");
+
+        let requests = server.finish();
+        let (head, _body) = split_request(&requests[0]);
+        let line = request_line(&head);
+        assert!(
+            line.starts_with("get /internal/proxy/wake_compute?"),
+            "{line}"
+        );
+        assert!(line.contains("endpointish=db1"), "{line}");
+        assert!(line.contains("db_user=tenant_a_user"), "{line}");
+        assert!(
+            line.contains(&format!("session_id={}", ctx.session_id())),
+            "{line}"
+        );
+        // `application_name` is percent-encoded, so only the key is checked.
+        assert!(line.contains("application_name="), "{line}");
+        assert!(
+            head.contains(&format!("x-request-id: {}", ctx.session_id())),
+            "{head}"
+        );
+        assert!(head.contains("authorization: bearer test-jwt"), "{head}");
     }
 }

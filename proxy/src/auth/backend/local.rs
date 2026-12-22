@@ -78,3 +78,20 @@ impl FetchAuthRules for StaticAuthRules {
         Ok(rules)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_backend_targets_the_configured_read_write_compute() {
+        let addr: SocketAddr = "127.0.0.1:5432".parse().expect("valid socket addr");
+        let backend = LocalBackend::new(addr, "http://127.0.0.1:3080".parse().expect("valid url"));
+
+        assert_eq!(backend.node_info.conn_info.host_addr, Some(addr.ip()));
+        assert_eq!(backend.node_info.conn_info.port, addr.port());
+        assert_eq!(backend.node_info.aux.compute_id, "local");
+        // A local compute is a primary: the connection must not be forced read-only.
+        assert!(!backend.node_info.aux.read_only);
+    }
+}

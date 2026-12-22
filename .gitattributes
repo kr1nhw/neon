@@ -1,2 +1,5 @@
 # allows for nicer hunk headers with git show
 *.rs diff=rust
+# The GaussDB rust-postgres patch is applied by POSIX `patch` in the Linux build images.
+# Keep it LF even though this checkout uses core.autocrlf=true.
+third_party/rust-postgres-gaussdb/*.patch text eol=lf

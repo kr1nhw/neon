@@ -316,8 +316,8 @@ fn hex_tenant(id: &KeyId) -> String {
 
 #[cfg(test)]
 mod tests {
-    use neon_encryption::key::DEK_VERSION;
     use super::*;
+    use neon_encryption::key::DEK_VERSION;
 
     fn dk(n: u8) -> DataKey {
         DataKey::new([n; 32], DEK_VERSION)
@@ -332,6 +332,7 @@ mod tests {
 
     #[test]
     fn insert_and_get() {
+        crate::test_support::install_tracing();
         let cache = KeyCache::new(4, None, Duration::ZERO);
         let id = id(1);
         cache.insert(id.clone(), dk(1));
@@ -341,6 +342,7 @@ mod tests {
 
     #[test]
     fn evicts_least_recently_used() {
+        crate::test_support::install_tracing();
         let cache = KeyCache::new(2, None, Duration::ZERO);
         cache.insert(id(1), dk(1));
         cache.insert(id(2), dk(2));
@@ -362,6 +364,7 @@ mod tests {
 
     #[test]
     fn ttl_expires_and_misses() {
+        crate::test_support::install_tracing();
         let cache = KeyCache::new(4, Some(Duration::from_millis(10)), Duration::ZERO);
         cache.insert(id(1), dk(1));
         assert!(cache.get(&id(1)).is_some());
@@ -383,6 +386,7 @@ mod tests {
 
     #[test]
     fn purge_expired_removes_entries() {
+        crate::test_support::install_tracing();
         let cache = KeyCache::new(4, Some(Duration::from_millis(10)), Duration::ZERO);
         cache.insert(id(1), dk(1));
         cache.insert(id(2), dk(2));
@@ -424,7 +428,11 @@ mod tests {
         cache.insert(id(2), dk(2));
         cache.get(&id(1)); // 触碰后仍会过期
         std::thread::sleep(Duration::from_millis(30));
-        assert_eq!(cache.hot_ids(10), Vec::<KeyId>::new(), "expired entries must be excluded");
+        assert_eq!(
+            cache.hot_ids(10),
+            Vec::<KeyId>::new(),
+            "expired entries must be excluded"
+        );
         // 永不过期条目不受影响
         let cache2 = KeyCache::new(4, None, Duration::ZERO);
         cache2.insert(id(9), dk(9));
@@ -437,5 +445,50 @@ mod tests {
         assert_eq!(cache.capacity(), 7);
         let cache = KeyCache::new(0, None, Duration::ZERO);
         assert_eq!(cache.capacity(), 1, "capacity is clamped to at least 1");
+    }
+
+    #[test]
+    fn cache_config_default_matches_documented_values() {
+        let cfg = CacheConfig::default();
+        assert_eq!(cfg.capacity, 1024);
+        assert_eq!(cfg.ttl, Some(Duration::from_secs(3600)));
+        assert_eq!(cfg.jitter, Duration::from_secs(300));
+        assert_eq!(cfg.sweep_interval, Some(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn cache_config_from_seconds_maps_zero_to_none() {
+        let cfg = CacheConfig::from_seconds(64, 0, 15, 0);
+        assert_eq!(cfg.capacity, 64);
+        assert_eq!(cfg.ttl, None, "ttl_seconds == 0 means never expire");
+        assert_eq!(cfg.jitter, Duration::from_secs(15));
+        assert_eq!(
+            cfg.sweep_interval, None,
+            "0 disables the background sweeper"
+        );
+
+        let cfg = CacheConfig::from_seconds(8, 90, 0, 30);
+        assert_eq!(cfg.capacity, 8);
+        assert_eq!(cfg.ttl, Some(Duration::from_secs(90)));
+        assert_eq!(cfg.jitter, Duration::ZERO);
+        assert_eq!(cfg.sweep_interval, Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn ttl_accessor_reports_configured_ttl() {
+        let cache = KeyCache::new(2, Some(Duration::from_secs(45)), Duration::ZERO);
+        assert_eq!(cache.ttl(), Some(Duration::from_secs(45)));
+        let forever = KeyCache::new(2, None, Duration::ZERO);
+        assert_eq!(forever.ttl(), None);
+    }
+
+    #[test]
+    fn debug_output_hides_cache_contents() {
+        let cache = KeyCache::new(2, None, Duration::ZERO);
+        cache.insert(id(9), dk(9));
+        let text = format!("{cache:?}");
+        assert_eq!(text, "KeyCache { .. }");
+        assert!(!text.contains("KeyId"), "{text}");
+        assert!(!text.contains('9'), "{text}");
     }
 }

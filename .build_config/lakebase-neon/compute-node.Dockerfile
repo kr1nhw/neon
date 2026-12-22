@@ -1822,6 +1822,9 @@ USER root
 COPY . .
 
 COPY /code /opt/neon-git-deps/
+# The approved rust-postgres branch `neon` lacks GaussDB sha256 authentication; the patch
+# is applied to a local copy in `.deps/rust-postgres` and wired into the manifest right
+# below. The copy is needed here because this stage builds the workspace again.
 RUN git config --global url."file:///opt/neon-git-deps/rust-postgres".insteadOf "https://codehub-g.huawei.com/opensourcecenter/neondatabase/rust-postgres.git" && \
     git config --global url."file:///opt/neon-git-deps/azure-sdk-for-rust".insteadOf "https://codehub-g.huawei.com/opensourcecenter/neondatabase/azure-sdk-for-rust.git" && \
     git config --global url."file:///opt/neon-git-deps/tokio-epoll-uring".insteadOf "https://codehub-g.huawei.com/opensourcecenter/neondatabase/tokio-epoll-uring.git" && \
@@ -1831,6 +1834,16 @@ ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 # Re-apply cargo mirror config (overwritten by COPY above) and set up git insteadOf
 RUN mkdir -p /home/nonroot/.cargo && \
     echo -e "[source.crates-io]\nreplace-with = 'mirror'\n\n[source.mirror]\nregistry = \"sparse+http://mirrors.tools.huawei.com/cargo/\"\n\n[net]\ngit-fetch-with-cli = true\n\n[http]\nssl-check = false" > /home/nonroot/.cargo/config.toml
+
+# Materialize the patched rust-postgres sources and wire them into the manifest before
+# cargo resolves the workspace. The committed Cargo.toml deliberately has no `.deps`
+# reference (lint and CodeCheck resolve a clean checkout), so the build appends the path
+# overrides itself.
+RUN mkdir -p .deps && rm -rf .deps/rust-postgres \
+    && cp -R /opt/neon-git-deps/rust-postgres .deps/rust-postgres \
+    && patch -p1 -d .deps/rust-postgres < third_party/rust-postgres-gaussdb/0001-gaussdb-sha256-auth.patch \
+    && cat third_party/rust-postgres-gaussdb/Cargo.patch.toml >> Cargo.toml \
+    && sed -i '/^\[patch.crates-io\]$/,/^\[/ s|^tokio-postgres = { git = [^}]*}$|tokio-postgres = { path = ".deps/rust-postgres/tokio-postgres" }|' Cargo.toml
 
 RUN make -j ${BUILD_JOBS} -C pgxn -s install-compute \
       BUILD_TYPE=release CARGO_BUILD_FLAGS="--release" NEON_CARGO_ARTIFACT_TARGET_DIR="$(pwd)/target/release"
@@ -1942,6 +1955,11 @@ RUN mkdir -p /home/nonroot/.cargo && \
     git config --global url."file:///opt/neon-git-deps/azure-sdk-for-rust".insteadOf "https://codehub-g.huawei.com/opensourcecenter/neondatabase/azure-sdk-for-rust.git" && \
     git config --global url."file:///opt/neon-git-deps/tokio-epoll-uring".insteadOf "https://codehub-g.huawei.com/opensourcecenter/neondatabase/tokio-epoll-uring.git" && \
     git config --global url."file:///opt/neon-git-deps/framed-websockets".insteadOf "https://codehub-g.huawei.com/opensourcecenter/neondatabase/framed-websockets.git" && \
+    mkdir -p .deps && rm -rf .deps/rust-postgres && \
+    cp -R /opt/neon-git-deps/rust-postgres .deps/rust-postgres && \
+    patch -p1 -d .deps/rust-postgres < third_party/rust-postgres-gaussdb/0001-gaussdb-sha256-auth.patch && \
+    cat third_party/rust-postgres-gaussdb/Cargo.patch.toml >> Cargo.toml && \
+    sed -i '/^\[patch.crates-io\]$/,/^\[/ s|^tokio-postgres = { git = [^}]*}$|tokio-postgres = { path = ".deps/rust-postgres/tokio-postgres" }|' Cargo.toml && \
     echo "[compute-tools] CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}" && \
     CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" RUST_BACKTRACE=full cargo build --profile release-line-debug-size-lto --bin compute_ctl --bin fast_import --bin local_proxy && \
     mkdir target-bin && \

@@ -3,7 +3,10 @@ use safekeeper_api::membership::SafekeeperGeneration;
 use utils::id::{NodeId, TenantId, TimelineId};
 
 use super::request::NotifyAttachRequestShard;
-use super::tests::{ready_tenant_state, request_body, spawn_mock_server, trigger_hook_config};
+use super::tests::{
+    install_tracing_subscriber, ready_tenant_state, request_body, spawn_mock_server,
+    trigger_hook_config,
+};
 use super::*;
 
 // ---------------------------------------------------------------------------
@@ -310,4 +313,104 @@ async fn set_payload_source_first_writer_wins() {
     let body = request_body(&received.lock().unwrap()[0]);
     assert_eq!(body["payload"], expected);
     server.abort();
+}
+
+/// A sharded tenant which has not yet reported all of its shards must not emit
+/// a notification: the request would be missing shards.
+#[test]
+fn tenant_maybe_send_waits_for_all_shards() -> anyhow::Result<()> {
+    // The "not enough shards" path logs with structured fields.
+    install_tracing_subscriber();
+    let tenant = TenantId::generate();
+    let partially_known = TenantShardId {
+        tenant_id: tenant,
+        shard_number: ShardNumber(0),
+        shard_count: ShardCount::new(2),
+    };
+    let state = ComputeHookTenant::new(partially_known, ShardStripeSize(12345), None, NodeId(1));
+    assert!(state.is_sharded());
+
+    // Only shard 0 is known out of 2: no request can be built yet.
+    let result = state.maybe_send(tenant, None);
+    assert!(
+        matches!(result, MaybeSendResult::Noop),
+        "incomplete shard set must not be notified"
+    );
+
+    // Once the second shard arrives the request is transmitted.
+    let mut state = state;
+    state.update(ShardUpdate {
+        tenant_shard_id: TenantShardId {
+            tenant_id: tenant,
+            shard_number: ShardNumber(1),
+            shard_count: ShardCount::new(2),
+        },
+        node_id: NodeId(2),
+        stripe_size: ShardStripeSize(12345),
+        preferred_az: None,
+    });
+    let MaybeSendResult::Transmit((request, guard)) = state.maybe_send(tenant, None) else {
+        anyhow::bail!("complete shard set should transmit");
+    };
+    assert_eq!(request.shards.len(), 2);
+    drop(guard);
+    Ok(())
+}
+
+/// `maybe_send` accepts a send lock which the caller already holds
+/// (`notify_execute` passes it through from the deliver path).
+#[tokio::test]
+async fn tenant_maybe_send_uses_pregranted_send_lock() -> anyhow::Result<()> {
+    let tenant = TenantId::generate();
+    let tenant_shard_id = TenantShardId {
+        tenant_id: tenant,
+        shard_number: ShardNumber(0),
+        shard_count: ShardCount::new(0),
+    };
+    let state = ComputeHookTenant::new(tenant_shard_id, ShardStripeSize(12345), None, NodeId(1));
+
+    let guard = state.get_send_lock().clone().lock_owned().await;
+    let MaybeSendResult::Transmit((request, guard)) = state.maybe_send(tenant, Some(guard)) else {
+        anyhow::bail!("unsharded tenant should transmit");
+    };
+    assert_eq!(request.tenant_id, tenant);
+    assert_eq!(request.shards[0].node_id, NodeId(1));
+    drop(guard);
+    Ok(())
+}
+
+/// A pending notification identical to the one already applied on the compute
+/// side is coalesced away.
+#[test]
+fn tenant_maybe_send_skips_already_applied_state() -> anyhow::Result<()> {
+    // The "already matches" skip logs the request it is coalescing away.
+    install_tracing_subscriber();
+    let tenant = TenantId::generate();
+    let tenant_shard_id = TenantShardId {
+        tenant_id: tenant,
+        shard_number: ShardNumber(0),
+        shard_count: ShardCount::new(0),
+    };
+    let state = ComputeHookTenant::new(tenant_shard_id, ShardStripeSize(12345), None, NodeId(1));
+
+    let MaybeSendResult::Transmit((request, guard)) = state.maybe_send(tenant, None) else {
+        anyhow::bail!("first send should transmit");
+    };
+
+    // Mark the transmitted request as applied, the way the delivery path does
+    // after a 2xx response.
+    let mut guard = guard;
+    *guard = Some(ComputeRemoteState {
+        request,
+        applied: true,
+    });
+    drop(guard);
+
+    // Same state again: nothing to do.
+    let result = state.maybe_send(tenant, None);
+    assert!(
+        matches!(result, MaybeSendResult::Noop),
+        "identical applied state should not be re-sent"
+    );
+    Ok(())
 }

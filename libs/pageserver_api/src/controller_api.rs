@@ -675,6 +675,7 @@ mod test {
     use serde_json;
 
     use super::*;
+    use crate::shard::{ShardCount, ShardNumber};
 
     /// Check stability of PlacementPolicy's serialization
     #[test]
@@ -742,5 +743,203 @@ mod test {
 
         // Consistency check that the Default impl agrees with our serde defaults
         assert_eq!(MigrationConfig::default(), config);
+    }
+
+    fn sc_test_tenant_id() -> TenantId {
+        TenantId::from_str("1f359dd625e519a1a4e8d7509690f6fc").expect("valid tenant id")
+    }
+
+    fn sc_shard_id(tenant_id: TenantId, shard_number: u8, shard_count: u8) -> TenantShardId {
+        TenantShardId {
+            tenant_id,
+            shard_number: ShardNumber(shard_number),
+            shard_count: ShardCount(shard_count),
+        }
+    }
+
+    /// Check stability of `ScShardStatus`'s serialization, which is the `status` field
+    /// of [`ScShard`].
+    #[test]
+    fn sc_shard_status_encoding() -> anyhow::Result<()> {
+        for (status, encoded, debug) in [
+            (ScShardStatus::Attached, "\"Attached\"", "Attached"),
+            (ScShardStatus::Detached, "\"Detached\"", "Detached"),
+            (ScShardStatus::Pending, "\"Pending\"", "Pending"),
+        ] {
+            assert_eq!(serde_json::to_string(&status)?, encoded);
+            assert_eq!(format!("{status:?}"), debug);
+
+            let decoded: ScShardStatus = serde_json::from_str(encoded)?;
+            assert_eq!(decoded, status);
+
+            // The enum is `Copy`, sharing the same value.
+            let copied = status;
+            assert_eq!(copied, status);
+        }
+        Ok(())
+    }
+
+    /// Check stability of the storage controller tenant assignments response format.
+    #[test]
+    fn sc_tenant_assignments_encoding() -> anyhow::Result<()> {
+        let tenant_id = sc_test_tenant_id();
+        let timeline_id = TimelineId::from_str("07a2b9d462a8e0a5e2b4d1f9c0f7e8d3")?;
+
+        let assignments = ScTenantAssignments {
+            tenant_id,
+            placements: ScPlacements {
+                shard_params: ShardParameters {
+                    count: ShardCount(2),
+                    stripe_size: crate::shard::DEFAULT_STRIPE_SIZE,
+                },
+                shards: vec![
+                    ScShard {
+                        shard_id: sc_shard_id(tenant_id, 0, 2),
+                        node_id: NodeId(1),
+                        generation: 7,
+                        status: ScShardStatus::Attached,
+                        http_addr: "127.0.0.1:9898".to_string(),
+                        pg_addr: "127.0.0.1:6400".to_string(),
+                    },
+                    // An unattached shard: zeroed node fields, empty addresses.
+                    ScShard {
+                        shard_id: sc_shard_id(tenant_id, 1, 2),
+                        node_id: NodeId(0),
+                        generation: 0,
+                        status: ScShardStatus::Pending,
+                        http_addr: String::new(),
+                        pg_addr: String::new(),
+                    },
+                ],
+            },
+            safekeepers: ScSafekeeperSet {
+                timelines: vec![ScTimelineMembers {
+                    timeline_id,
+                    generation: 3,
+                    status: "active".to_string(),
+                    members: vec!["1".to_string(), "2".to_string()],
+                    connstrings: vec!["sk-1:5454".to_string(), "sk-2:5454".to_string()],
+                }],
+            },
+        };
+
+        let encoded = serde_json::to_value(&assignments)?;
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "tenant_id": "1f359dd625e519a1a4e8d7509690f6fc",
+                "placements": {
+                    "shard_params": {
+                        "count": 2,
+                        "stripe_size": 2048,
+                    },
+                    "shards": [
+                        {
+                            "shard_id": "1f359dd625e519a1a4e8d7509690f6fc-0002",
+                            "node_id": 1,
+                            "generation": 7,
+                            "status": "Attached",
+                            "http_addr": "127.0.0.1:9898",
+                            "pg_addr": "127.0.0.1:6400",
+                        },
+                        {
+                            "shard_id": "1f359dd625e519a1a4e8d7509690f6fc-0102",
+                            "node_id": 0,
+                            "generation": 0,
+                            "status": "Pending",
+                            "http_addr": "",
+                            "pg_addr": "",
+                        },
+                    ],
+                },
+                "safekeepers": {
+                    "timelines": [
+                        {
+                            "timeline_id": "07a2b9d462a8e0a5e2b4d1f9c0f7e8d3",
+                            "generation": 3,
+                            "status": "active",
+                            "members": ["1", "2"],
+                            "connstrings": ["sk-1:5454", "sk-2:5454"],
+                        },
+                    ],
+                },
+            })
+        );
+
+        // The response decodes back into the same values.
+        let json = serde_json::to_string(&assignments)?;
+        let decoded: ScTenantAssignments = serde_json::from_str(&json)?;
+
+        assert_eq!(decoded.tenant_id, tenant_id);
+        assert_eq!(decoded.placements.shard_params.count, ShardCount(2));
+        assert_eq!(
+            decoded.placements.shard_params.stripe_size,
+            crate::shard::DEFAULT_STRIPE_SIZE
+        );
+        assert!(!decoded.placements.shard_params.is_unsharded());
+
+        assert_eq!(decoded.placements.shards.len(), 2);
+
+        let attached = &decoded.placements.shards[0];
+        assert_eq!(attached.shard_id, sc_shard_id(tenant_id, 0, 2));
+        assert_eq!(
+            attached.shard_id.to_string(),
+            "1f359dd625e519a1a4e8d7509690f6fc-0002"
+        );
+        assert_eq!(attached.node_id, NodeId(1));
+        assert_eq!(attached.generation, 7);
+        assert_eq!(attached.status, ScShardStatus::Attached);
+        assert_eq!(attached.http_addr, "127.0.0.1:9898");
+        assert_eq!(attached.pg_addr, "127.0.0.1:6400");
+
+        let pending = &decoded.placements.shards[1];
+        assert_eq!(pending.shard_id, sc_shard_id(tenant_id, 1, 2));
+        assert_eq!(
+            pending.shard_id.to_string(),
+            "1f359dd625e519a1a4e8d7509690f6fc-0102"
+        );
+        assert_eq!(pending.node_id, NodeId(0));
+        assert_eq!(pending.generation, 0);
+        assert_eq!(pending.status, ScShardStatus::Pending);
+        assert!(pending.http_addr.is_empty());
+        assert!(pending.pg_addr.is_empty());
+
+        assert_eq!(decoded.safekeepers.timelines.len(), 1);
+        let members = decoded.safekeepers.timelines[0].clone();
+        assert_eq!(members.timeline_id, timeline_id);
+        assert_eq!(members.generation, 3);
+        assert_eq!(members.status, "active");
+        assert_eq!(members.members, vec!["1".to_string(), "2".to_string()]);
+        assert_eq!(
+            members.connstrings,
+            vec!["sk-1:5454".to_string(), "sk-2:5454".to_string()]
+        );
+        Ok(())
+    }
+
+    /// An unsharded `ScShard` is written with a bare tenant id, like the rest of the API.
+    #[test]
+    fn sc_shard_unsharded_id_encoding() -> anyhow::Result<()> {
+        let tenant_id = sc_test_tenant_id();
+        let shard = ScShard {
+            shard_id: TenantShardId::unsharded(tenant_id),
+            node_id: NodeId(0),
+            generation: 0,
+            status: ScShardStatus::Detached,
+            http_addr: String::new(),
+            pg_addr: String::new(),
+        };
+
+        let encoded = serde_json::to_value(&shard)?;
+        assert_eq!(
+            encoded["shard_id"].as_str(),
+            Some("1f359dd625e519a1a4e8d7509690f6fc")
+        );
+        assert_eq!(encoded["status"], serde_json::json!("Detached"));
+
+        let decoded: ScShard = serde_json::from_value(encoded)?;
+        assert_eq!(decoded.shard_id, TenantShardId::unsharded(tenant_id));
+        assert_eq!(decoded.status, ScShardStatus::Detached);
+        Ok(())
     }
 }

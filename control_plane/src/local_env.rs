@@ -1215,3 +1215,127 @@ fn generate_ssl_cert(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `EncryptionMode` replaced the raw-argv env hooks, so its config-file encoding has
+    /// to stay stable: kebab-case strings, with `default` as the default.
+    #[test]
+    fn encryption_mode_serde_encoding() {
+        for (mode, expected) in [
+            (EncryptionMode::Default, "\"default\""),
+            (EncryptionMode::Enabled, "\"enabled\""),
+            (EncryptionMode::Disabled, "\"disabled\""),
+        ] {
+            assert_eq!(serde_json::to_string(&mode).unwrap(), expected);
+            let decoded: EncryptionMode = serde_json::from_str(expected).unwrap();
+            assert_eq!(decoded, mode);
+        }
+
+        assert_eq!(EncryptionMode::default(), EncryptionMode::Default);
+        // Only the kebab-case spelling is accepted; the variant names are not aliases.
+        assert!(serde_json::from_str::<EncryptionMode>("\"Enabled\"").is_err());
+        assert!(serde_json::from_str::<EncryptionMode>("\"encryption\"").is_err());
+    }
+
+    #[test]
+    fn encryption_is_default_helper() {
+        assert!(encryption_is_default(&EncryptionMode::Default));
+        assert!(!encryption_is_default(&EncryptionMode::Enabled));
+        assert!(!encryption_is_default(&EncryptionMode::Disabled));
+    }
+
+    #[test]
+    fn page_server_conf_defaults() {
+        let conf = PageServerConf::default();
+        assert_eq!(conf.id, NodeId(0));
+        assert_eq!(conf.encryption, EncryptionMode::Default);
+        assert_eq!(conf.key_service_token_file, None);
+        assert_eq!(conf.pg_auth_type, AuthType::Trust);
+    }
+
+    #[test]
+    fn safekeeper_conf_defaults() {
+        let conf = SafekeeperConf::default();
+        assert_eq!(conf.encryption, EncryptionMode::Default);
+        assert_eq!(conf.key_service_token_file, None);
+        assert!(conf.sync);
+
+        // Both fields are optional in already existing config files.
+        let decoded: SafekeeperConf = toml::from_str("id = 1\n").unwrap();
+        assert_eq!(decoded.encryption, EncryptionMode::Default);
+        assert_eq!(decoded.key_service_token_file, None);
+    }
+
+    #[test]
+    fn storage_controller_conf_defaults() {
+        let conf = NeonStorageControllerConf::default();
+        assert_eq!(conf.lakebase_admin_url, None);
+        assert!(!conf.enable_encryption);
+
+        let decoded: NeonStorageControllerConf = toml::from_str(
+            "lakebase_admin_url = 'http://localhost:1234'\nenable_encryption = true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            decoded.lakebase_admin_url.as_deref(),
+            Some("http://localhost:1234")
+        );
+        assert!(decoded.enable_encryption);
+    }
+
+    #[test]
+    fn neon_local_init_pageserver_conf_conversion() {
+        let init_conf: NeonLocalInitPageserverConf = toml::from_str(
+            r#"
+id = 1
+listen_pg_addr = 'localhost:6400'
+listen_http_addr = 'localhost:9898'
+pg_auth_type = 'Trust'
+http_auth_type = 'Trust'
+grpc_auth_type = 'Trust'
+key_service_token_file = '/tmp/key.jwt'
+encryption = 'enabled'
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(init_conf.encryption, EncryptionMode::Enabled);
+        assert_eq!(
+            init_conf.key_service_token_file.as_deref(),
+            Some("/tmp/key.jwt")
+        );
+
+        // The encryption settings survive the conversion into `.neon/config`.
+        let conf = PageServerConf::from(&init_conf);
+        assert_eq!(conf.id, NodeId(1));
+        assert_eq!(conf.encryption, EncryptionMode::Enabled);
+        assert_eq!(conf.key_service_token_file.as_deref(), Some("/tmp/key.jwt"));
+        assert_eq!(conf.listen_pg_addr, "localhost:6400");
+        assert_eq!(conf.http_auth_type, AuthType::Trust);
+
+        // Defaults are not written out, keeping the generated config minimal.
+        let minimal: NeonLocalInitPageserverConf = toml::from_str(
+            r#"
+id = 2
+listen_pg_addr = 'localhost:6400'
+listen_http_addr = 'localhost:9898'
+pg_auth_type = 'Trust'
+http_auth_type = 'Trust'
+grpc_auth_type = 'Trust'
+"#,
+        )
+        .unwrap();
+        let serialized = toml::to_string(&minimal).unwrap();
+        let has_token_file = serialized.contains("key_service_token_file");
+        assert!(!serialized.contains("encryption"), "{serialized}");
+        assert!(!has_token_file, "{serialized}");
+
+        let conf = PageServerConf::from(&minimal);
+        assert_eq!(conf.id, NodeId(2));
+        assert_eq!(conf.encryption, EncryptionMode::Default);
+        assert_eq!(conf.key_service_token_file, None);
+    }
+}

@@ -162,6 +162,32 @@ git config --global url."file://${WORKSPACE}/code/azure-sdk-for-rust".insteadOf 
 git config --global url."file://${WORKSPACE}/code/tokio-epoll-uring".insteadOf "https://codehub-g.huawei.com/opensourcecenter/neondatabase/tokio-epoll-uring.git"
 git config --global url."file://${WORKSPACE}/code/framed-websockets".insteadOf "https://codehub-g.huawei.com/opensourcecenter/neondatabase/framed-websockets.git"
 
+# GaussDB sha256 认证补丁：Cargo.toml 的 [patch."<rust-postgres URL>"] 指向 .deps/rust-postgres，
+# 这里用上面的本地 mirror（PRE_BUILD 拉下来的完整 clone）拷出这棵打过补丁的源码树。
+# 不能直接改 code/ 下的 mirror：cargo 解析 git 依赖时只读提交对象，工作区改动不生效。
+# 用 git apply 而不是 patch：UT 构建机不保证装了 GNU patch，而 git 一定在。
+cd "${WORKSPACE}"
+mkdir -p .deps
+rm -rf .deps/rust-postgres
+cp -R "${WORKSPACE}/code/rust-postgres" .deps/rust-postgres
+git -C .deps/rust-postgres apply -p1 \
+  "${WORKSPACE}/third_party/rust-postgres-gaussdb/0001-gaussdb-sha256-auth.patch" || {
+    echo "[codecov] ERROR: rust-postgres patch failed" >&2
+    exit 1
+  }
+
+# 补丁后的源码树要在 Cargo.toml 里显式接上：入库的 Cargo.toml 不含 .deps 路径（干净
+# checkout 必须能被 lint / CodeCheck 直接解析），构建期补两处：
+#   1) 追加 [patch."<rust-postgres URL>"] → .deps 下的 4 个 crate（见 Cargo.patch.toml）
+#   2) 把已有的 [patch.crates-io] tokio-postgres 由 git 改写成 .deps 路径，
+#      否则 tokio-postgres-rustls 请求的 crates.io 版本与 git 版本冲突。
+# 追加前补一个空行：若 Cargo.toml 末行没有换行符，追加的 [patch."..."] 表头会粘到末行上，TOML 解析直接失败。
+# 空行对 TOML 无意义，所以无条件补一个是幂等的。
+echo >> Cargo.toml
+cat third_party/rust-postgres-gaussdb/Cargo.patch.toml >> Cargo.toml
+sed -i '/^\[patch.crates-io\]$/,/^\[/ s|^tokio-postgres = { git = [^}]*}$|tokio-postgres = { path = ".deps/rust-postgres/tokio-postgres" }|' Cargo.toml
+echo "[codecov] wired .deps/rust-postgres into Cargo.toml [patch] tables"
+
 # 清除 cargo git db 缓存：旧缓存里残留着上一轮的 shallow roots 和 refs/commit/，
 # 会让 cargo 报 "shallow roots are not allowed to be updated" / "not our ref"。
 # 清掉后 cargo 从 file:// 本地仓库重新 clone（本地克隆，代价很小）。

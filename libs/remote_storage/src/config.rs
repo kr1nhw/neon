@@ -617,4 +617,120 @@ timeout = '5s'";
             }
         );
     }
+
+    /// An [`ObsConfig`] whose every field differs from the defaults, so the
+    /// assertions below can tell the fields apart.
+    fn obs_config() -> ObsConfig {
+        ObsConfig {
+            bucket_name: "obs-bucket".to_string(),
+            endpoint: "obs.cn-north-4.myhuaweicloud.com".to_string(),
+            bucket_region: "cn-north-4".to_string(),
+            prefix_in_bucket: Some("pageserver".to_string()),
+            concurrency_limit: NonZeroUsize::new(11).expect("11 is not zero"),
+            max_keys_per_list_response: Some(42),
+            max_keys_per_delete: 7,
+            max_keys_per_list: 3,
+        }
+    }
+
+    fn obs_remote_storage_config() -> RemoteStorageConfig {
+        RemoteStorageConfig {
+            storage: RemoteStorageKind::OBS(obs_config()),
+            timeout: RemoteStorageConfig::DEFAULT_TIMEOUT,
+            small_timeout: RemoteStorageConfig::DEFAULT_SMALL_TIMEOUT,
+        }
+    }
+
+    #[test]
+    fn remote_storage_kind_reports_the_obs_bucket_name() {
+        assert_eq!(
+            RemoteStorageKind::OBS(obs_config()).bucket_name(),
+            Some("obs-bucket")
+        );
+    }
+
+    #[test]
+    fn remote_storage_config_reports_the_obs_concurrency_limit() {
+        assert_eq!(obs_remote_storage_config().concurrency_limit(), 11);
+    }
+
+    #[test]
+    fn parse_reports_a_missing_discriminating_field() {
+        let error = parse("timeout = '5s'")
+            .expect_err("a configuration without any storage kind must be rejected");
+
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains(
+                "cannot determine remote storage type: missing discriminating field \
+                 (expected one of: local_path, obs_endpoint, container_name, bucket_name)"
+            ),
+            "unexpected error: {rendered}"
+        );
+    }
+
+    #[test]
+    fn typed_remote_storage_kind_converts_an_obs_config() {
+        let typed = TypedRemoteStorageKind::OBS(obs_config());
+
+        let kind: RemoteStorageKind = typed.into();
+
+        assert_eq!(kind, RemoteStorageKind::OBS(obs_config()));
+    }
+
+    #[test]
+    fn obs_config_serializes_the_endpoint_under_its_config_name() {
+        let value = serde_json::to_value(obs_config()).expect("an OBS config must serialize");
+
+        let object = value
+            .as_object()
+            .expect("an OBS config must serialize to a JSON object");
+        assert_eq!(
+            object
+                .get("obs_endpoint")
+                .and_then(|endpoint| endpoint.as_str()),
+            Some("obs.cn-north-4.myhuaweicloud.com")
+        );
+        assert!(
+            !object.contains_key("endpoint"),
+            "the endpoint must be serialized as `obs_endpoint`, got {object:?}"
+        );
+    }
+
+    #[test]
+    fn obs_config_debug_prints_every_field() {
+        let rendered = format!("{:?}", obs_config());
+
+        assert_eq!(
+            rendered,
+            "ObsConfig { bucket_name: \"obs-bucket\", \
+             endpoint: \"obs.cn-north-4.myhuaweicloud.com\", \
+             bucket_region: \"cn-north-4\", \
+             prefix_in_bucket: Some(\"pageserver\"), \
+             concurrency_limit: 11, \
+             max_keys_per_list_response: Some(42), \
+             max_keys_per_delete: 7, \
+             max_keys_per_list: 3 }"
+        );
+    }
+
+    #[test]
+    fn obs_config_debug_prints_absent_optional_fields() {
+        let config = ObsConfig {
+            prefix_in_bucket: None,
+            max_keys_per_list_response: None,
+            ..obs_config()
+        };
+
+        let rendered = format!("{config:?}");
+
+        assert!(
+            rendered.contains("prefix_in_bucket: None, concurrency_limit: 11"),
+            "unexpected Debug output: {rendered}"
+        );
+        assert!(
+            rendered.contains("max_keys_per_list_response: None, max_keys_per_delete: 7"),
+            "unexpected Debug output: {rendered}"
+        );
+    }
 }

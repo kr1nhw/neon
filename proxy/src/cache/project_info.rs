@@ -669,4 +669,229 @@ mod tests {
         assert!(cache.get_endpoint_access(&endpoint_id, &user1).is_some());
         assert!(cache.get_endpoint_access(&endpoint_id, &user2).is_some());
     }
+
+    /// Console notifications are addressed to a project (`project2ep`): only the
+    /// endpoints of that project may lose their cached endpoint access.
+    #[tokio::test]
+    async fn invalidate_endpoint_access_for_project_scopes_to_project() {
+        let cache = ProjectInfoCache::new(cache_options());
+        let user1: RoleName = "user1".into();
+        let project_a = ProjectIdInt::from(&"project_a".into());
+        let project_b = ProjectIdInt::from(&"project_b".into());
+
+        for (endpointish, project) in [("ep-a", project_a), ("ep-b", project_b)] {
+            let endpoint_id: EndpointId = endpointish.into();
+            cache.insert_endpoint_access(
+                None,
+                Some(project),
+                (&endpoint_id).into(),
+                (&user1).into(),
+                access_control_with_ips(&["10.0.0.1"]),
+                role_secret(1),
+            );
+        }
+
+        let ep_a: EndpointId = "ep-a".into();
+        let ep_b: EndpointId = "ep-b".into();
+        assert!(cache.get_endpoint_access(&ep_a, &user1).is_some());
+        assert!(cache.get_endpoint_access(&ep_b, &user1).is_some());
+
+        cache.invalidate_endpoint_access_for_project(project_a);
+
+        assert!(cache.get_endpoint_access(&ep_a, &user1).is_none());
+        assert!(cache.get_endpoint_access(&ep_b, &user1).is_some());
+        // Role secrets are only dropped by role-secret notifications, not by
+        // endpoint-level invalidation.
+        assert!(cache.get_role_secret(&ep_a, &user1).is_some());
+        // The project index itself is not drained by an invalidation.
+        assert!(cache.project2ep.get(&project_a).is_some());
+        assert!(cache.project2ep.get(&project_b).is_some());
+    }
+
+    /// Org-wide notifications (`account2ep`) are scoped to the account's endpoints.
+    #[tokio::test]
+    async fn invalidate_endpoint_access_for_org_scopes_to_account() {
+        let cache = ProjectInfoCache::new(cache_options());
+        let user1: RoleName = "user1".into();
+        let account_a = AccountIdInt::from(&"account_a".into());
+        let account_b = AccountIdInt::from(&"account_b".into());
+
+        for (endpointish, account) in [("ep-a", account_a), ("ep-b", account_b)] {
+            let endpoint_id: EndpointId = endpointish.into();
+            cache.insert_endpoint_access(
+                Some(account),
+                None,
+                (&endpoint_id).into(),
+                (&user1).into(),
+                access_control_with_ips(&["10.0.0.1"]),
+                role_secret(1),
+            );
+        }
+
+        let ep_a: EndpointId = "ep-a".into();
+        let ep_b: EndpointId = "ep-b".into();
+        assert!(cache.get_endpoint_access(&ep_a, &user1).is_some());
+        assert!(cache.get_endpoint_access(&ep_b, &user1).is_some());
+
+        cache.invalidate_endpoint_access_for_org(account_a);
+
+        assert!(cache.get_endpoint_access(&ep_a, &user1).is_none());
+        assert!(cache.get_endpoint_access(&ep_b, &user1).is_some());
+        assert!(cache.get_role_secret(&ep_a, &user1).is_some());
+        assert!(cache.account2ep.get(&account_a).is_some());
+    }
+
+    /// Invalidation for ids that were never inserted (or an unknown endpoint) is a
+    /// no-op: the `unwrap_or_default()` fallbacks must not panic or clear anything.
+    #[tokio::test]
+    async fn invalidate_endpoint_access_for_unknown_ids_is_noop() {
+        let cache = ProjectInfoCache::new(cache_options());
+        let endpoint_id: EndpointId = "ep".into();
+        let user1: RoleName = "user1".into();
+        cache.insert_endpoint_access(
+            None,
+            None,
+            (&endpoint_id).into(),
+            (&user1).into(),
+            access_control_with_ips(&["10.0.0.1"]),
+            role_secret(1),
+        );
+
+        let unknown_project = ProjectIdInt::from(&"unknown_project".into());
+        let unknown_account = AccountIdInt::from(&"unknown_account".into());
+        let unknown_endpoint: EndpointId = "unknown-endpoint".into();
+
+        cache.invalidate_endpoint_access_for_project(unknown_project);
+        cache.invalidate_endpoint_access_for_org(unknown_account);
+        cache.invalidate_role_secret_for_project(unknown_project, (&user1).into());
+        cache.invalidate_endpoint_access((&unknown_endpoint).into());
+
+        assert!(cache.get_endpoint_access(&endpoint_id, &user1).is_some());
+        assert!(cache.get_role_secret(&endpoint_id, &user1).is_some());
+    }
+
+    /// The getters return `None` (not an error) both for ids that were never
+    /// interned and for an ordinary miss on an interned (endpoint, role) pair.
+    #[tokio::test]
+    async fn cache_getters_miss_for_unknown_or_absent_entries() {
+        let cache = ProjectInfoCache::new(cache_options());
+        let endpoint_id: EndpointId = "ep".into();
+        let other_endpoint: EndpointId = "ep-other".into();
+        let user1: RoleName = "user1".into();
+        let user2: RoleName = "user2".into();
+
+        cache.insert_endpoint_access(
+            None,
+            None,
+            (&endpoint_id).into(),
+            (&user1).into(),
+            access_control_with_ips(&["10.0.0.1"]),
+            role_secret(1),
+        );
+        // Intern `user2` on a different endpoint: the pair below is interned but absent.
+        cache.insert_endpoint_access(
+            None,
+            None,
+            (&other_endpoint).into(),
+            (&user2).into(),
+            access_control_with_ips(&["10.0.0.2"]),
+            role_secret(2),
+        );
+
+        assert!(cache.get_endpoint_access(&endpoint_id, &user2).is_none());
+        assert!(cache.get_role_secret(&endpoint_id, &user2).is_none());
+
+        // Never-interned ids short-circuit before touching the cache.
+        let unknown_endpoint: EndpointId = "never-interned-endpoint".into();
+        assert!(cache
+            .get_endpoint_access(&unknown_endpoint, &user1)
+            .is_none());
+        assert!(cache.get_role_secret(&unknown_endpoint, &user1).is_none());
+
+        // Sanity check: the entries that were inserted are still readable.
+        assert!(cache.get_endpoint_access(&endpoint_id, &user1).is_some());
+        assert!(cache.get_role_secret(&other_endpoint, &user2).is_some());
+    }
+
+    /// `gc_worker` prunes roles that are no longer present in `ep_controls` and drops
+    /// the endpoint entry once no role of it is left. Uses the paused clock, so the
+    /// gc interval (600s) elapses without any real sleeping.
+    #[tokio::test(start_paused = true)]
+    async fn gc_worker_prunes_stale_endpoint_roles() {
+        let cache = Arc::new(ProjectInfoCache::new(cache_options()));
+        let endpoint_id: EndpointId = "ep".into();
+        let user1: RoleName = "user1".into();
+        let user2: RoleName = "user2".into();
+        for (user, seed) in [(&user1, 1u8), (&user2, 2u8)] {
+            cache.insert_endpoint_access(
+                None,
+                None,
+                (&endpoint_id).into(),
+                user.into(),
+                access_control_with_ips(&["10.0.0.1"]),
+                role_secret(seed),
+            );
+        }
+        let endpoint_int = (&endpoint_id).into();
+        let user1_int = (&user1).into();
+        let user2_int = (&user2).into();
+
+        let gc_task = {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(async move {
+                let _result = cache.gc_worker().await;
+            })
+        };
+
+        // The first `interval.tick()` resolves immediately, so the first pass runs as
+        // soon as the worker is polled.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            cache
+                .endpoint2roles
+                .get(&endpoint_int)
+                .map(|kv| kv.value().clone()),
+            Some(HashSet::from([user1_int, user2_int]))
+        );
+
+        // Drop one role from `ep_controls`: the worker must prune it from the index.
+        cache.ep_controls.invalidate(&(endpoint_int, user1_int));
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert_eq!(
+            cache
+                .endpoint2roles
+                .get(&endpoint_int)
+                .map(|kv| kv.value().clone()),
+            Some(HashSet::from([user2_int]))
+        );
+
+        // No live role left: the whole endpoint entry has to go away.
+        cache.ep_controls.invalidate(&(endpoint_int, user2_int));
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert!(cache.endpoint2roles.get(&endpoint_int).is_none());
+
+        gc_task.abort();
+    }
+
+    /// `maybe_invalidate_role_secret` is intentionally a no-op today (the notification
+    /// path is still a TODO), so nothing may be evicted by calling it.
+    #[tokio::test]
+    async fn maybe_invalidate_role_secret_keeps_entries() {
+        let cache = ProjectInfoCache::new(cache_options());
+        let endpoint_id: EndpointId = "ep".into();
+        let user1: RoleName = "user1".into();
+        cache.insert_endpoint_access(
+            None,
+            None,
+            (&endpoint_id).into(),
+            (&user1).into(),
+            access_control_with_ips(&["10.0.0.1"]),
+            role_secret(1),
+        );
+
+        cache.maybe_invalidate_role_secret(&endpoint_id, &user1);
+
+        assert!(cache.get_role_secret(&endpoint_id, &user1).is_some());
+        assert!(cache.get_endpoint_access(&endpoint_id, &user1).is_some());
+    }
 }

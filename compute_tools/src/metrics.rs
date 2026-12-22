@@ -164,3 +164,47 @@ pub fn collect() -> Vec<MetricFamily> {
     metrics.extend(PGBOUNCER_RESTARTS.collect());
     metrics
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn family<'a>(metrics: &'a [MetricFamily], name: &str) -> &'a MetricFamily {
+        metrics
+            .iter()
+            .find(|family| family.get_name() == name)
+            .unwrap_or_else(|| panic!("the {name} metric must be collected"))
+    }
+
+    #[test]
+    fn collect_exports_the_pgbouncer_metrics() {
+        // Initialize both lazy metrics without changing their value, so that a
+        // concurrently running test can never observe a state we introduced here.
+        PGBOUNCER_UP.set(PGBOUNCER_UP.get());
+        PGBOUNCER_RESTARTS.inc_by(0);
+
+        let metrics = collect();
+        let up = family(&metrics, "compute_ctl_pgbouncer_up");
+        assert_eq!(
+            up.get_metric().len(),
+            1,
+            "the pgbouncer up gauge must have a single series"
+        );
+        let up_value = up.get_metric()[0].get_gauge().get_value();
+        assert!(
+            up_value == 0.0 || up_value == 1.0,
+            "the pgbouncer up gauge must report a boolean, got {up_value}"
+        );
+
+        let restarts = family(&metrics, "compute_ctl_pgbouncer_restarts_total");
+        assert_eq!(
+            restarts.get_metric().len(),
+            1,
+            "the pgbouncer restart counter must have a single series"
+        );
+        assert!(
+            restarts.get_metric()[0].get_counter().get_value() >= 0.0,
+            "a counter must never report a negative value"
+        );
+    }
+}

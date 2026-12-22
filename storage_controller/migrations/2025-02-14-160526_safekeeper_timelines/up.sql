@@ -1,7 +1,7 @@
 CREATE TABLE timelines (
   tenant_id VARCHAR NOT NULL,
   timeline_id VARCHAR NOT NULL,
-  start_lsn pg_lsn NOT NULL,
+  start_lsn BIGINT NOT NULL,
   generation INTEGER NOT NULL,
   sk_set BIGINT[] NOT NULL,
   new_sk_set BIGINT[],

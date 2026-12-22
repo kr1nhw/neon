@@ -369,6 +369,49 @@ pub(super) fn ready_tenant_state(
     (std::sync::Mutex::new(tenants), send_result)
 }
 
+/// Install a process-wide minimal `tracing` subscriber once per test binary.
+///
+/// Without any subscriber installed, `tracing` caches every callsite as
+/// "never interested", so `event!`/`warn!` return before evaluating their
+/// arguments: the lines that build the log fields never execute.  The
+/// subscriber below enables events/spans targeting this crate (and keeps no
+/// output) so the surrounding code runs; tests never assert on log text.
+pub(crate) fn install_tracing_subscriber() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(NoopSubscriber);
+        // Callsites hit before installation were cached as uninterested.
+        tracing::callsite::rebuild_interest_cache();
+    });
+}
+
+/// Subscriber that enables everything this crate emits and discards it.
+struct NoopSubscriber;
+
+impl tracing::Subscriber for NoopSubscriber {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target().starts_with("storage_controller")
+    }
+
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::TRACE)
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, _event: &tracing::Event<'_>) {}
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
 /// Parse the JSON body out of a captured raw HTTP request.
 pub(super) fn request_body(raw: &str) -> serde_json::Value {
     let idx = raw.find("\r\n\r\n").expect("no header/body split");

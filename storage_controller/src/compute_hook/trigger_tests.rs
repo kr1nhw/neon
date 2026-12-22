@@ -3,7 +3,10 @@ use std::time::Duration;
 use pageserver_api::shard::{DEFAULT_STRIPE_SIZE, ShardCount, ShardNumber};
 use utils::id::{NodeId, TenantId, TimelineId};
 
-use super::tests::{attach_request, safekeepers_request};
+use super::tests::{
+    attach_request, install_tracing_subscriber, safekeepers_request, spawn_mock_server,
+    trigger_hook_config,
+};
 use super::*;
 
 /// Trigger mapping for attach notifications: tenant-scoped, no timeline,
@@ -141,6 +144,9 @@ fn trigger_endpoint_url_composition() {
 async fn ping_reconfigure_trigger_success_on_http_response() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    // The 4xx branch logs; a subscriber makes it evaluate its arguments.
+    install_tracing_subscriber();
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
@@ -202,4 +208,59 @@ async fn ping_reconfigure_trigger_failure_on_unreachable() {
 fn compute_hook_mode_defaults_to_legacy() {
     assert_eq!(ComputeHookMode::default(), ComputeHookMode::Legacy);
     assert!(ComputeHookPayload::default().is_on());
+}
+
+fn trigger_request(tenant: TenantId) -> TriggerRequest {
+    TriggerRequest {
+        tenant_id: tenant,
+        timeline_id: None,
+        generation: None,
+        reason: "ps_attach",
+        payload: None,
+    }
+}
+
+fn trigger_hook(addr: std::net::SocketAddr) -> (ComputeHook, String) {
+    let config = trigger_hook_config(
+        ComputeHookMode::Trigger,
+        ComputeHookPayload::Off,
+        Some(format!("http://{addr}")),
+        None,
+    );
+    let hook = ComputeHook::new(config).unwrap();
+    (
+        hook,
+        format!("http://{addr}/internal/compute/reconfigure-trigger"),
+    )
+}
+
+/// A permanently failing trigger (400) is surfaced immediately, without
+/// burning the retry ladder: the notification stays pending in the caller.
+#[tokio::test]
+async fn do_notify_trigger_gives_up_on_permanent_error() {
+    install_tracing_subscriber();
+
+    let (addr, received, server) = spawn_mock_server("400 Bad Request").await;
+    let (hook, url) = trigger_hook(addr);
+    let request = trigger_request(TenantId::from([0x11; 16]));
+    let cancel = CancellationToken::new();
+
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        hook.do_notify_trigger(&url, &request, &cancel),
+    )
+    .await
+    .expect("permanent failure must not be retried")
+    .unwrap_err();
+
+    assert!(
+        matches!(&err, NotifyError::Fatal(status) if *status == StatusCode::BAD_REQUEST),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(
+        received.lock().unwrap().len(),
+        1,
+        "a fatal response must not be retried"
+    );
+    server.abort();
 }

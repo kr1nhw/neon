@@ -547,4 +547,70 @@ mod tests {
         let auth = AuthInfo::with_auth_keys(ComputeCredentialKeys::JwtPayload(vec![]));
         assert!(auth.effective_options().is_none());
     }
+
+    #[test]
+    fn test_not_forced_read_only_keeps_client_options() {
+        // force_read_only=false 且客户端已传 options：原样保留，不注入只读 GUC。
+        let mut auth = AuthInfo::with_auth_keys(ComputeCredentialKeys::JwtPayload(vec![]));
+        let mut params = StartupMessageParams::default();
+        params.insert("options", "-c geqo=off");
+        auth.server_params = params;
+        auth.set_force_read_only(false);
+        assert_eq!(auth.effective_options().as_deref(), Some("-c geqo=off"));
+    }
+
+    #[test]
+    fn test_enrich_keeps_client_options_when_not_forced() {
+        let mut auth = AuthInfo::with_auth_keys(ComputeCredentialKeys::JwtPayload(vec![]));
+        let mut params = StartupMessageParams::default();
+        params.insert("options", "-c geqo=off");
+        auth.server_params = params;
+
+        let config = auth.enrich(postgres_client::Config::new("localhost".into(), 5432));
+        // `postgres_client::Config` 不暴露 startup 参数，故通过其 Debug 输出断言。
+        let debug = format!("{config:?}");
+        assert!(
+            debug.contains("-c geqo=off"),
+            "client options must be kept: {debug}"
+        );
+        assert!(
+            !debug.contains("default_transaction_read_only"),
+            "must not inject read-only GUC: {debug}"
+        );
+    }
+
+    #[test]
+    fn test_enrich_appends_forced_read_only_after_client_options() {
+        let mut auth = AuthInfo::with_auth_keys(ComputeCredentialKeys::JwtPayload(vec![]));
+        let mut params = StartupMessageParams::default();
+        params.insert("options", "-c geqo=off");
+        params.insert("application_name", "enrich-test");
+        auth.server_params = params;
+        auth.set_force_read_only(true);
+
+        let config = auth.enrich(postgres_client::Config::new("localhost".into(), 5432));
+        let debug = format!("{config:?}");
+        // 注入必须追加在客户端 options 之后（PG 的 -c 后者生效）。
+        assert!(
+            debug.contains("-c geqo=off -c default_transaction_read_only=on"),
+            "forced read-only GUC must be appended last: {debug}"
+        );
+        assert!(
+            debug.contains("enrich-test"),
+            "other params must be kept: {debug}"
+        );
+    }
+
+    #[test]
+    fn test_enrich_injects_forced_read_only_without_client_options() {
+        let mut auth = AuthInfo::with_auth_keys(ComputeCredentialKeys::JwtPayload(vec![]));
+        auth.set_force_read_only(true);
+
+        let config = auth.enrich(postgres_client::Config::new("localhost".into(), 5432));
+        let debug = format!("{config:?}");
+        assert!(
+            debug.contains("options") && debug.contains("-c default_transaction_read_only=on"),
+            "forced read-only GUC must be injected: {debug}"
+        );
+    }
 }

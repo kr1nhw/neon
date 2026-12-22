@@ -658,3 +658,570 @@ pub fn postgres_conf_for_db(connstr: &url::Url, dbname: &str) -> Result<Config> 
     conf.dbname(dbname);
     Ok(conf)
 }
+
+#[cfg(test)]
+mod tests {
+    use compute_api::spec::PgComputeTlsSettings;
+
+    use super::*;
+    use crate::compute::fake_pg;
+
+    fn option(name: &str, value: Option<&str>, vartype: &str) -> GenericOption {
+        GenericOption {
+            name: name.to_string(),
+            value: value.map(str::to_string),
+            vartype: vartype.to_string(),
+        }
+    }
+
+    fn role(name: &str, encrypted_password: Option<&str>) -> Role {
+        Role {
+            name: PgIdent::from(name),
+            encrypted_password: encrypted_password.map(str::to_string),
+            options: None,
+        }
+    }
+
+    fn database(name: &str, owner: &str) -> Database {
+        Database {
+            name: PgIdent::from(name),
+            owner: PgIdent::from(owner),
+            options: None,
+            restrict_conn: false,
+            invalid: false,
+        }
+    }
+
+    /// Path inside the OS temp dir, so that no files are created inside the repo.
+    /// The name is unique per process *and* per call, so that tests running in
+    /// parallel (or repeated runs in the same process) never share a directory.
+    fn temp_dir(test_name: &str) -> std::path::PathBuf {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "compute_tools_pg_helpers_{}_{}_{}",
+            test_name,
+            std::process::id(),
+            unique
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("failed to create temp dir");
+        dir
+    }
+
+    #[test]
+    fn escape_literal_quotes_and_backslashes() {
+        assert_eq!(escape_literal("plain"), "'plain'");
+        assert_eq!(escape_literal("it's"), "'it''s'");
+        assert_eq!(escape_literal(""), "''");
+        // Backslashes force the E'' form.
+        assert_eq!(escape_literal("a\\b"), "E'a\\\\b'");
+        assert_eq!(escape_literal("a'b\\c"), "E'a''b\\\\c'");
+    }
+
+    #[test]
+    fn escape_conf_value_wraps_and_escapes() {
+        assert_eq!(escape_conf_value("plain"), "'plain'");
+        assert_eq!(escape_conf_value("it's"), "'it''s'");
+        assert_eq!(escape_conf_value("C:\\pg"), "'C:\\\\pg'");
+    }
+
+    #[test]
+    fn generic_option_to_pg_option_and_setting() {
+        let string_opt = option("search_path", Some("public"), "string");
+        assert_eq!(string_opt.to_pg_option(), "search_path 'public'");
+        assert_eq!(string_opt.to_pg_setting(), "search_path = 'public'");
+
+        let quoted = option("application_name", Some("it's me"), "string");
+        assert_eq!(quoted.to_pg_option(), "application_name 'it''s me'");
+        assert_eq!(quoted.to_pg_setting(), "application_name = 'it''s me'");
+
+        // Non-string values are inlined verbatim.
+        let int_opt = option("max_connections", Some("42"), "integer");
+        assert_eq!(int_opt.to_pg_option(), "max_connections 42");
+        assert_eq!(int_opt.to_pg_setting(), "max_connections = 42");
+
+        // No value, no separator.
+        let bool_opt = option("fsync", None, "bool");
+        assert_eq!(bool_opt.to_pg_option(), "fsync");
+        assert_eq!(bool_opt.to_pg_setting(), "fsync");
+    }
+
+    #[test]
+    fn pg_options_serialize_joins_with_space() {
+        let options: GenericOptions = Some(vec![
+            option("a", Some("x"), "string"),
+            option("b", Some("7"), "integer"),
+            option("c", None, "bool"),
+        ]);
+        assert_eq!(options.as_pg_options(), "a 'x' b 7 c");
+        assert_eq!(options.as_pg_settings(), "a = 'x'\nb = 7\nc\n");
+
+        let empty: GenericOptions = Some(vec![]);
+        assert_eq!(empty.as_pg_options(), "");
+        assert_eq!(empty.as_pg_settings(), "\n");
+
+        let missing: GenericOptions = None;
+        assert_eq!(missing.as_pg_options(), "");
+        assert_eq!(missing.as_pg_settings(), "");
+    }
+
+    #[test]
+    fn generic_options_search_finds_and_misses() {
+        let options: GenericOptions = Some(vec![
+            option("neon.tenant_id", Some("t1"), "string"),
+            option("neon.timeline_id", None, "string"),
+        ]);
+
+        assert_eq!(options.find("neon.tenant_id"), Some("t1".to_string()));
+        assert_eq!(options.find("neon.timeline_id"), None);
+        assert_eq!(options.find("absent"), None);
+        assert_eq!(
+            options
+                .find_ref("neon.timeline_id")
+                .map(|o| o.name.as_str()),
+            Some("neon.timeline_id")
+        );
+        assert!(options.find_ref("absent").is_none());
+
+        let missing: GenericOptions = None;
+        assert!(missing.find("anything").is_none());
+        assert!(missing.find_ref("anything").is_none());
+    }
+
+    #[test]
+    fn role_options_render_passwords() {
+        assert_eq!(role("app", None).to_pg_options(), " LOGIN PASSWORD NULL");
+
+        assert_eq!(
+            role("app", Some("SCRAM-SHA-256$abc")).to_pg_options(),
+            " LOGIN PASSWORD 'SCRAM-SHA-256$abc'"
+        );
+
+        // Legacy hashes are treated as md5 and get the prefix.
+        assert_eq!(
+            role("app", Some("deadbeef")).to_pg_options(),
+            " LOGIN PASSWORD 'md5deadbeef'"
+        );
+
+        let mut with_options = role("app", None);
+        with_options.options = Some(vec![option("statement_timeout", Some("1s"), "string")]);
+        assert_eq!(
+            with_options.to_pg_options(),
+            "statement_timeout '1s' LOGIN PASSWORD NULL"
+        );
+    }
+
+    #[test]
+    fn database_options_quote_owner() {
+        let db = database("mydb", "cloud_admin");
+        assert_eq!(db.to_pg_options(), " OWNER \"cloud_admin\"");
+
+        let mut with_options = database("mydb", "we\"ird");
+        with_options.options = Some(vec![option("TEMPLATE", Some("template0"), "string")]);
+        assert_eq!(
+            with_options.to_pg_options(),
+            "TEMPLATE 'template0' OWNER \"we\"\"ird\""
+        );
+    }
+
+    #[test]
+    fn databricks_settings_render_gucs() {
+        let settings = DatabricksSettings {
+            pg_compute_tls_settings: PgComputeTlsSettings {
+                cert_file: "/certs/server.crt".to_string(),
+                key_file: "/certs/server.key".to_string(),
+                ca_file: "/certs/ca.crt".to_string(),
+            },
+            databricks_pg_hba: "/databricks/pg_hba.conf".to_string(),
+            databricks_pg_ident: "/databricks/pg_ident.conf".to_string(),
+            databricks_workspace_host: "workspace.example.com".to_string(),
+        };
+
+        let rendered = settings.as_pg_settings();
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "ssl_ca_file = '/certs/ca.crt'");
+        assert_eq!(
+            lines[1],
+            "databricks.workspace_url = 'workspace.example.com'"
+        );
+        assert_eq!(
+            lines[2],
+            "databricks.enable_databricks_identity_login = true"
+        );
+        assert_eq!(lines[3], "databricks.enable_sql_restrictions = true");
+        assert!(rendered.ends_with('\n'));
+    }
+
+    #[test]
+    fn pg_quote_and_dollar_escaping() {
+        let ident = PgIdent::from("mydb");
+        assert_eq!(ident.pg_quote(), "\"mydb\"");
+        assert_eq!(
+            ident.pg_quote_dollar(),
+            ("$x$mydb$x$".to_string(), "xx".to_string())
+        );
+
+        let quoted = PgIdent::from("we\"ird");
+        assert_eq!(quoted.pg_quote(), "\"we\"\"ird\"");
+
+        // Tag escalates while it is still a substring of the identifier.
+        let colliding = PgIdent::from("x_db");
+        assert_eq!(
+            colliding.pg_quote_dollar(),
+            ("$xx$x_db$xx$".to_string(), "xxx".to_string())
+        );
+
+        let double_colliding = PgIdent::from("xx_db");
+        assert_eq!(
+            double_colliding.pg_quote_dollar(),
+            ("$xxx$xx_db$xxx$".to_string(), "xxxx".to_string())
+        );
+    }
+
+    #[test]
+    fn postgres_conf_for_db_overrides_dbname() {
+        let raw = "postgresql://cloud_admin@localhost:55432/postgres";
+        let connstr = url::Url::parse(raw).unwrap();
+        let conf = postgres_conf_for_db(&connstr, "neondb").expect("should parse connstr");
+
+        assert_eq!(conf.get_dbname(), Some("neondb"));
+        assert_eq!(conf.get_user(), Some("cloud_admin"));
+        assert_eq!(conf.get_ports(), &[55432]);
+
+        let invalid = url::Url::parse("http://localhost:8080/db").unwrap();
+        assert!(postgres_conf_for_db(&invalid, "neondb").is_err());
+    }
+
+    #[test]
+    fn update_pgbouncer_ini_updates_section() {
+        let dir = temp_dir("update_pgbouncer_ini");
+        let ini_path = dir.join("pgbouncer.ini");
+        fs::write(
+            &ini_path,
+            "[databases]\n* = host=localhost\n\n[pgbouncer]\npool_mode = session\n",
+        )
+        .expect("failed to write ini");
+
+        let mut config: IndexMap<String, String> = IndexMap::new();
+        config.insert("pool_mode".to_string(), "transaction".to_string());
+        config.insert("max_client_conn".to_string(), "1000".to_string());
+
+        update_pgbouncer_ini(config, ini_path.to_str().unwrap()).expect("failed to update ini");
+
+        let written = Ini::load_from_file(&ini_path).expect("failed to reload ini");
+        let section = written.section(Some("pgbouncer")).expect("missing section");
+        assert_eq!(section.get("pool_mode"), Some("transaction"));
+        assert_eq!(section.get("max_client_conn"), Some("1000"));
+        assert!(written.section(Some("databases")).is_some());
+
+        // A missing file is an error, not a panic.
+        let missing = dir.join("absent.ini");
+        assert!(update_pgbouncer_ini(IndexMap::new(), missing.to_str().unwrap()).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_pgdata_recreates_directory_with_tight_permissions() {
+        let dir = temp_dir("create_pgdata");
+        let pgdata = dir.join("pgdata");
+        fs::create_dir_all(pgdata.join("base")).expect("failed to pre-create pgdata");
+        fs::write(pgdata.join("base").join("stale"), b"old").expect("failed to write stale file");
+
+        create_pgdata(pgdata.to_str().unwrap()).expect("create_pgdata should succeed");
+
+        assert!(pgdata.is_dir());
+        assert!(
+            !pgdata.join("base").exists(),
+            "old contents should have been removed"
+        );
+        let mode = fs::metadata(&pgdata)
+            .expect("failed to stat pgdata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Serializes the tests below: they mutate the process-global environment,
+    /// bind the fixed PgBouncer admin port and rewrite the PgBouncer ini files,
+    /// all of which must not be shared with a concurrent test.
+    static PGBOUNCER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_pgbouncer_tests() -> std::sync::MutexGuard<'static, ()> {
+        // A panic in one of these tests must not make the others fail, so a
+        // poisoned lock is still taken.
+        PGBOUNCER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A current-thread runtime, so that both the `tune_pgbouncer` future and the
+    /// connection task spawned by `tokio_postgres` are driven to completion.
+    fn tune_test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("failed to build the test runtime")
+    }
+
+    /// Sets (or clears) an environment variable and restores the previous value
+    /// on drop. Every use must happen under `PGBOUNCER_TEST_LOCK`.
+    struct EnvGuard {
+        name: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        #[allow(unsafe_code)]
+        fn set(name: &'static str, value: Option<&str>) -> Self {
+            let previous = std::env::var_os(name);
+            // SAFETY: the caller holds `PGBOUNCER_TEST_LOCK` for as long as the
+            // guard lives, so no other thread of this process reads or writes the
+            // environment while it is mutated here (and in `drop`).
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+            Self { name, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            // SAFETY: see `EnvGuard::set`.
+            unsafe {
+                match self.previous.take() {
+                    Some(previous) => std::env::set_var(self.name, previous),
+                    None => std::env::remove_var(self.name),
+                }
+            }
+        }
+    }
+
+    /// Restores a file to the exact bytes it was found with (or removes it when it
+    /// did not exist), so VM-wide paths survive the test unchanged.
+    struct FileBackup {
+        path: std::path::PathBuf,
+        contents: Option<Vec<u8>>,
+    }
+
+    impl FileBackup {
+        fn capture(path: &str) -> Self {
+            let path = std::path::PathBuf::from(path);
+            let contents = fs::read(&path).ok();
+            Self { path, contents }
+        }
+    }
+
+    impl Drop for FileBackup {
+        fn drop(&mut self) {
+            match self.contents.take() {
+                Some(contents) => {
+                    let _ = fs::write(&self.path, contents);
+                }
+                None => {
+                    let _ = fs::remove_file(&self.path);
+                }
+            }
+        }
+    }
+
+    /// Creates the shared-volume directory with a *directory* at the mirrored ini
+    /// path, so `fs::copy` has to fail, and removes both again on drop.
+    struct SharedIniGuard {
+        dir: std::path::PathBuf,
+        created_dir: bool,
+    }
+
+    impl SharedIniGuard {
+        fn new() -> std::io::Result<Self> {
+            let ini = std::path::PathBuf::from(PGBOUNCER_SHARED_INI_PATH);
+            let dir = ini
+                .parent()
+                .expect("the shared pgbouncer.ini must have a parent directory")
+                .to_path_buf();
+            let created_dir = !dir.exists();
+            fs::create_dir_all(&dir)?;
+            // A leftover from an interrupted run would either satisfy the copy
+            // (making the test pass without exercising the failure) or make the
+            // setup below fail, so start from a clean path.
+            let _ = fs::remove_file(&ini);
+            let _ = fs::remove_dir(&ini);
+            // Copying onto a directory is an error, which is the failure the
+            // best-effort mirror has to survive.
+            fs::create_dir(&ini)?;
+            Ok(Self { dir, created_dir })
+        }
+    }
+
+    impl Drop for SharedIniGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir(PGBOUNCER_SHARED_INI_PATH);
+            if self.created_dir {
+                // Fails when somebody else left files behind, which means the
+                // directory is not ours to remove.
+                let _ = fs::remove_dir(&self.dir);
+            }
+        }
+    }
+
+    /// The ini PgBouncer owns in a Pod, with a `[pgbouncer]` section to update and
+    /// a `[databases]` section that has to survive the update.
+    const TEST_PGBOUNCER_INI: &str =
+        "[databases]\n* = host=localhost\n\n[pgbouncer]\npool_mode = session\n";
+
+    /// Seeds the ini `tune_pgbouncer` updates. Returns false (and skips the test)
+    /// when this process may not write the VM-wide path.
+    fn write_test_pgbouncer_ini() -> bool {
+        match fs::write(PGBOUNCER_INI_PATH, TEST_PGBOUNCER_INI) {
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!("skipping tune_pgbouncer: cannot write {PGBOUNCER_INI_PATH}: {err}");
+                false
+            }
+        }
+    }
+
+    fn read_test_pgbouncer_ini() -> Ini {
+        Ini::load_from_file(PGBOUNCER_INI_PATH)
+            .expect("tune_pgbouncer must have written a readable pgbouncer.ini")
+    }
+
+    #[test]
+    fn tune_pgbouncer_connects_with_the_upstream_password_and_logs_a_failed_mirror() {
+        let _lock = lock_pgbouncer_tests();
+        let _ini = FileBackup::capture(PGBOUNCER_INI_PATH);
+        // K8s (not autoscaling) with only the upstream `PGBOUNCER_PASSWORD` set.
+        let _autoscaling = EnvGuard::set("AUTOSCALING", None);
+        let _password = EnvGuard::set("PGBOUNCER_PASSWORD", Some("s3cr3t-pass"));
+        if !write_test_pgbouncer_ini() {
+            return;
+        }
+        // On a normal VM the shared volume does not exist; only with the directory
+        // below is the best-effort mirror actually exercised.
+        let shared = match SharedIniGuard::new() {
+            Ok(guard) => Some(guard),
+            Err(err) => {
+                eprintln!("shared pgbouncer state is not preparable, skipping the mirror: {err}");
+                None
+            }
+        };
+        let admin_port = crate::pgbouncer::PGBOUNCER_PORT;
+        let _server =
+            match fake_pg::FakePostgres::start_on_port(admin_port, fake_pg::QueryReply::NoRows) {
+                Ok(server) => server,
+                Err(err) => {
+                    eprintln!("skipping tune_pgbouncer: cannot listen on port {admin_port}: {err}");
+                    return;
+                }
+            };
+
+        let mut config: IndexMap<String, String> = IndexMap::new();
+        config.insert("pool_mode".to_string(), "transaction".to_string());
+        config.insert("max_client_conn".to_string(), "1000".to_string());
+
+        tune_test_runtime()
+            .block_on(tune_pgbouncer(config, None, None))
+            .expect("tuning against the fake admin console must succeed");
+
+        let written = read_test_pgbouncer_ini();
+        let section = written
+            .section(Some("pgbouncer"))
+            .expect("missing [pgbouncer] section");
+        assert_eq!(section.get("pool_mode"), Some("transaction"));
+        assert_eq!(section.get("max_client_conn"), Some("1000"));
+        assert!(
+            written.section(Some("databases")).is_some(),
+            "the update must not drop other sections"
+        );
+        if shared.is_some() {
+            assert!(
+                Path::new(PGBOUNCER_SHARED_INI_PATH).is_dir(),
+                "a failed mirror must leave the destination alone"
+            );
+        }
+    }
+
+    #[test]
+    fn tune_pgbouncer_uses_the_resolved_admin_credentials() {
+        let _lock = lock_pgbouncer_tests();
+        let _ini = FileBackup::capture(PGBOUNCER_INI_PATH);
+        let _autoscaling = EnvGuard::set("AUTOSCALING", None);
+        let _password = EnvGuard::set("PGBOUNCER_PASSWORD", Some("from-env"));
+        if !write_test_pgbouncer_ini() {
+            return;
+        }
+        let admin_port = crate::pgbouncer::PGBOUNCER_PORT;
+        let _server =
+            match fake_pg::FakePostgres::start_on_port(admin_port, fake_pg::QueryReply::NoRows) {
+                Ok(server) => server,
+                Err(err) => {
+                    eprintln!("skipping tune_pgbouncer: cannot listen on port {admin_port}: {err}");
+                    return;
+                }
+            };
+        let admin = AdminCreds {
+            user: "cloud_admin".to_string(),
+            password: "p@ssword".to_string(),
+            source: "env",
+            extra_userlist: Vec::new(),
+        };
+
+        let mut config: IndexMap<String, String> = IndexMap::new();
+        config.insert("default_pool_size".to_string(), "42".to_string());
+
+        tune_test_runtime()
+            .block_on(tune_pgbouncer(config, None, Some(&admin)))
+            .expect("tuning with explicit admin credentials must succeed");
+
+        let written = read_test_pgbouncer_ini();
+        let section = written
+            .section(Some("pgbouncer"))
+            .expect("missing [pgbouncer] section");
+        assert_eq!(section.get("default_pool_size"), Some("42"));
+        assert_eq!(section.get("pool_mode"), Some("session"));
+    }
+
+    #[test]
+    fn tune_pgbouncer_uses_the_unix_socket_admin_console_on_vms() {
+        let _lock = lock_pgbouncer_tests();
+        let _ini = FileBackup::capture(PGBOUNCER_INI_PATH);
+        // On a VM (`AUTOSCALING` set) the admin console is reached over the unix
+        // socket `/tmp/.s.PGSQL.6432` instead of loopback TCP.
+        let _autoscaling = EnvGuard::set("AUTOSCALING", Some("true"));
+        if !write_test_pgbouncer_ini() {
+            return;
+        }
+        let _server = match fake_pg::FakePostgres::start_on_unix_socket(
+            Path::new("/tmp"),
+            fake_pg::QueryReply::NoRows,
+        ) {
+            Ok(server) => server,
+            Err(err) => {
+                eprintln!("skipping tune_pgbouncer: cannot bind /tmp/.s.PGSQL.6432: {err}");
+                return;
+            }
+        };
+
+        let mut config: IndexMap<String, String> = IndexMap::new();
+        config.insert("max_client_conn".to_string(), "7".to_string());
+
+        tune_test_runtime()
+            .block_on(tune_pgbouncer(config, None, None))
+            .expect("tuning over the unix socket must succeed");
+
+        let written = read_test_pgbouncer_ini();
+        let section = written
+            .section(Some("pgbouncer"))
+            .expect("missing [pgbouncer] section");
+        assert_eq!(section.get("max_client_conn"), Some("7"));
+    }
+}

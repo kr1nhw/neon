@@ -541,3 +541,18 @@ impl Drop for DisconnectLogger {
         self.0.log_disconnect();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_id_is_unset_until_authentication_sets_it() {
+        let ctx = RequestContext::test();
+        assert_eq!(ctx.get_project_id(), None);
+
+        let project_id = ProjectIdInt::from(&crate::types::ProjectId::from("project-1"));
+        ctx.set_project_id(project_id);
+        assert_eq!(ctx.get_project_id(), Some(project_id));
+    }
+}

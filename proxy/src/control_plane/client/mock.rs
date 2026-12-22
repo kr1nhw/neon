@@ -272,3 +272,29 @@ impl super::ControlPlaneApi for MockControlPlane {
         self.do_wake_compute().map_ok(Cached::new_uncached).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn mock_wake_compute_points_at_the_configured_endpoint() {
+        let cplane =
+            MockControlPlane::new("http://127.0.0.1:5432".parse().expect("valid url"), false);
+
+        let node = cplane
+            .do_wake_compute()
+            .await
+            .expect("the mock never fails to wake a compute");
+
+        assert_eq!(node.conn_info.host, "127.0.0.1");
+        assert_eq!(node.conn_info.port, 5432);
+        assert_eq!(
+            node.conn_info.host_addr,
+            Some("127.0.0.1".parse().expect("valid ip"))
+        );
+        assert_eq!(node.aux.compute_id, "compute");
+        // The mock console never marks its endpoint read-only.
+        assert!(!node.aux.read_only);
+    }
+}
