@@ -710,7 +710,7 @@ fn build_config(args: &ProxyCliArgs) -> anyhow::Result<&'static ProxyConfig> {
     let compute_config = ComputeConfig {
         retry: config::RetryConfig::parse(&args.connect_to_compute_retry)?,
         tls: Arc::new(compute_client_config_with_root_certs()?),
-        timeout: Duration::from_secs(2),
+        timeout: Duration::from_millis(800),
     };
 
     #[cfg(feature = "rest_broker")]

@@ -37,7 +37,7 @@ pub struct ProxyConfig {
     pub proxy_protocol_v2: ProxyProtocolV2,
     pub handshake_timeout: Duration,
     pub wake_compute_retry_config: RetryConfig,
-    pub connect_compute_locks: ApiLocks<Host>,
+    pub connect_compute_locks: ApiLocks<(Host, u16)>,
     pub connect_to_compute: ComputeConfig,
     pub greetings: String, // Greeting message sent to the client after connection establishment and contains session_id.
     #[cfg(feature = "testing")]
@@ -305,10 +305,11 @@ pub struct ConcurrencyLockOptions {
 
 impl ConcurrencyLockOptions {
     /// Default options for [`crate::control_plane::client::ApiLocks`].
-    pub const DEFAULT_OPTIONS_WAKE_COMPUTE_LOCK: &'static str = "permits=0";
+    pub const DEFAULT_OPTIONS_WAKE_COMPUTE_LOCK: &'static str =
+        "shards=128,permits=1,epoch=10m,timeout=15s";
     /// Default options for [`crate::control_plane::client::ApiLocks`].
     pub const DEFAULT_OPTIONS_CONNECT_COMPUTE_LOCK: &'static str =
-        "shards=64,permits=100,epoch=10m,timeout=10ms";
+        "shards=128,permits=256,epoch=10m,timeout=250ms";
 
     // pub const DEFAULT_OPTIONS_WAKE_COMPUTE_LOCK: &'static str = "shards=32,permits=4,epoch=10m,timeout=1s";
 

@@ -44,8 +44,8 @@ pub(crate) trait ConnectMechanism {
 }
 
 struct TcpMechanism<'a> {
-    /// connect_to_compute concurrency lock
-    locks: &'a ApiLocks<Host>,
+    /// connect_to_compute concurrency lock keyed per (Host, port) door so shared-cell slots never contend
+    locks: &'a ApiLocks<(Host, u16)>,
     tls: TlsNegotiation,
 }
 
@@ -70,7 +70,8 @@ impl ConnectMechanism for TcpMechanism<'_> {
         node_info: &CachedNodeInfo,
         config: &ComputeConfig,
     ) -> Result<ComputeConnection, compute::ConnectionError> {
-        let permit = self.locks.get_permit(&node_info.conn_info.host).await?;
+        let target = (node_info.conn_info.host.clone(), node_info.conn_info.port);
+        let permit = self.locks.get_permit(&target).await?;
 
         permit.release_result(
             node_info
