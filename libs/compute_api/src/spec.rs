@@ -140,6 +140,15 @@ pub struct ComputeSpec {
     #[serde(default)]
     pub ddl_hash: Option<String>,
 
+    /// 静态 DDL hash（由 LakeBase 侧计算，不含库名/用户密码）。
+    ///
+    /// <p>静态 DDL（cloud_admin、neon schema/extension、health_check、default grants 等）
+    /// 每个新库都一样；模板 compute 预应用后把 `static:<hash>` 写入
+    /// `neon.last_applied_spec`，新库命中时只执行动态 delta（rename/role/owner/grant）。
+    /// 缺失或未命中时回退完整 apply_spec_sql。
+    #[serde(default)]
+    pub ddl_hash_static: Option<String>,
+
     /// Safekeeper membership config generation. It is put in
     /// neon.safekeepers GUC and serves two purposes:
     /// 1) Non zero value forces walproposer to use membership configurations.
