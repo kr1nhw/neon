@@ -27,10 +27,11 @@ use utils::{backoff, pausable_failpoint};
 use super::index::{IndexPart, LayerFileMetadata};
 use super::manifest::TenantManifest;
 use super::{
-    FAILED_DOWNLOAD_WARN_THRESHOLD, FAILED_REMOTE_OP_RETRIES, INITDB_PATH, parse_remote_index_path,
-    parse_remote_tenant_manifest_path, remote_index_path, remote_initdb_archive_path,
-    remote_initdb_preserved_archive_path, remote_tenant_manifest_path,
-    remote_tenant_manifest_prefix, remote_tenant_path,
+    FAILED_DOWNLOAD_WARN_THRESHOLD, FAILED_REMOTE_OP_RETRIES, INITDB_DELTA_PATH, INITDB_PATH,
+    parse_remote_index_path, parse_remote_tenant_manifest_path, remote_index_path,
+    remote_initdb_archive_path, remote_initdb_delta_path, remote_initdb_manifest_path,
+    remote_initdb_preserved_archive_path, remote_initdb_template_base_path,
+    remote_tenant_manifest_path, remote_tenant_manifest_prefix, remote_tenant_path,
 };
 use crate::TEMP_FILE_SUFFIX;
 use crate::config::PageServerConf;
@@ -652,6 +653,153 @@ pub(crate) async fn download_initdb_tar_zst(
     .inspect_err(|_e| {
         // Do a best-effort attempt at deleting the temporary file upon encountering an error.
         // We don't have async here nor do we want to pile on any extra errors.
+        if let Err(e) = std::fs::remove_file(&temp_path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                warn!("error deleting temporary file {temp_path}: {e}");
+            }
+        }
+    })?;
+
+    Ok((temp_path, file))
+}
+
+/// Download the initdb manifest. Returns `None` for tenants created before the
+/// split template format.
+pub(crate) async fn download_initdb_manifest(
+    storage: &GenericRemoteStorage,
+    tenant_shard_id: &TenantShardId,
+    timeline_id: &TimelineId,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, DownloadError> {
+    let remote_path = remote_initdb_manifest_path(&tenant_shard_id.tenant_id, timeline_id);
+    let download = match storage
+        .download(&remote_path, &DownloadOpts::default(), cancel)
+        .await
+    {
+        Ok(download) => download,
+        Err(DownloadError::NotFound) => return Ok(None),
+        Err(other) => return Err(other),
+    };
+    let mut reader = StreamReader::new(download.download_stream);
+    let mut buf = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut reader, &mut buf)
+        .await
+        .map_err(|e| DownloadError::Other(anyhow::Error::new(e)))?;
+    Ok(Some(buf))
+}
+
+/// Download the per-tenant initdb delta (`global/pg_control` + `pg_wal/`).
+pub(crate) async fn download_initdb_delta_zst(
+    conf: &'static PageServerConf,
+    storage: &GenericRemoteStorage,
+    tenant_shard_id: &TenantShardId,
+    timeline_id: &TimelineId,
+    cancel: &CancellationToken,
+) -> Result<(Utf8PathBuf, File), DownloadError> {
+    debug_assert_current_span_has_tenant_and_timeline_id();
+
+    let remote_path = remote_initdb_delta_path(&tenant_shard_id.tenant_id, timeline_id);
+
+    let timeline_path = conf.timelines_path(tenant_shard_id);
+    if !timeline_path.exists() {
+        tokio::fs::create_dir_all(&timeline_path)
+            .await
+            .with_context(|| format!("timeline dir creation {timeline_path}"))
+            .map_err(DownloadError::Other)?;
+    }
+    let temp_path = timeline_path.join(format!(
+        "{INITDB_DELTA_PATH}.download-{timeline_id}.{TEMP_FILE_SUFFIX}"
+    ));
+
+    let file = download_retry(
+        || async {
+            let file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&temp_path)
+                .await
+                .with_context(|| format!("tempfile creation {temp_path}"))
+                .map_err(DownloadError::Other)?;
+
+            let download = storage
+                .download(&remote_path, &DownloadOpts::default(), cancel)
+                .await?;
+            let mut download = StreamReader::new(download.download_stream);
+            let mut writer = tokio::io::BufWriter::with_capacity(super::BUFFER_SIZE, file);
+            tokio::io::copy_buf(&mut download, &mut writer).await?;
+            let mut file = writer.into_inner();
+            file.seek(std::io::SeekFrom::Start(0))
+                .await
+                .with_context(|| format!("rewinding {remote_path:?}"))
+                .map_err(DownloadError::Other)?;
+            Ok(file)
+        },
+        &format!("download {remote_path}"),
+        cancel,
+    )
+    .await
+    .inspect_err(|_e| {
+        if let Err(e) = std::fs::remove_file(&temp_path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                warn!("error deleting temporary file {temp_path}: {e}");
+            }
+        }
+    })?;
+
+    Ok((temp_path, file))
+}
+
+/// Download the shared, tenant-independent base template.
+pub(crate) async fn download_initdb_template_base(
+    conf: &'static PageServerConf,
+    storage: &GenericRemoteStorage,
+    fingerprint: &str,
+    cancel: &CancellationToken,
+) -> Result<(Utf8PathBuf, File), DownloadError> {
+    let remote_path = remote_initdb_template_base_path(fingerprint);
+
+    let dir = conf.workdir.join("initdb_template_cache").join(fingerprint);
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .with_context(|| format!("create template cache dir {dir}"))
+        .map_err(DownloadError::Other)?;
+    let temp_path = dir.join(format!(
+        "base.tar.zst.download-{}.{TEMP_FILE_SUFFIX}",
+        TimelineId::generate()
+    ));
+
+    let file = download_retry(
+        || async {
+            let file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&temp_path)
+                .await
+                .with_context(|| format!("tempfile creation {temp_path}"))
+                .map_err(DownloadError::Other)?;
+
+            let download = storage
+                .download(&remote_path, &DownloadOpts::default(), cancel)
+                .await?;
+            let mut download = StreamReader::new(download.download_stream);
+            let mut writer = tokio::io::BufWriter::with_capacity(super::BUFFER_SIZE, file);
+            tokio::io::copy_buf(&mut download, &mut writer).await?;
+            let mut file = writer.into_inner();
+            file.seek(std::io::SeekFrom::Start(0))
+                .await
+                .with_context(|| format!("rewinding {remote_path:?}"))
+                .map_err(DownloadError::Other)?;
+            Ok(file)
+        },
+        &format!("download {remote_path}"),
+        cancel,
+    )
+    .await
+    .inspect_err(|_e| {
         if let Err(e) = std::fs::remove_file(&temp_path) {
             if e.kind() != std::io::ErrorKind::NotFound {
                 warn!("error deleting temporary file {temp_path}: {e}");

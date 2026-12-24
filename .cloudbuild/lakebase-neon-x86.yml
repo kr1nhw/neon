@@ -418,6 +418,13 @@ steps:
               submodule_with_remote: false
               depth: 0
               path: ./code/framed-websockets
+          # pageserver run_initdb installs vector into template1; needs pgvector source in build context
+          - codehub:
+              url: https://codehub-dg-g.huawei.com/opensourcecenter/pgvector/pgvector.git
+              tag: v0.8.0
+              submodule: true
+              submodule_with_remote: false
+              path: ./code/pgvector
           - artget:
               artifact_type: cmcbinary
               action: pull

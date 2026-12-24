@@ -86,13 +86,23 @@ pub(crate) fn get() -> IoEngine {
                         }
                     },
                     Err(std::env::VarError::NotPresent) => {
-                        #[cfg(target_os = "linux")]
-                        {
-                            IoEngineKind::TokioEpollUring
-                        }
-                        #[cfg(not(target_os = "linux"))]
-                        {
-                            IoEngineKind::StdFs
+                        // Unit tests run on kernels/containers where io_uring may be
+                        // unavailable. Use the feature test instead of blindly picking
+                        // the platform-preferred engine, otherwise the first VirtualFile
+                        // open aborts the whole test process via on_fatal_io_error.
+                        match crate::virtual_file::io_engine_feature_test() {
+                            Ok(crate::virtual_file::IoEngineFeatureTestResult::PlatformPreferred(
+                                kind,
+                            )) => kind,
+                            Ok(crate::virtual_file::IoEngineFeatureTestResult::Worse {
+                                engine, ..
+                            }) => engine,
+                            Err(e) => {
+                                eprintln!(
+                                    "io_engine feature test failed: {e:#}; falling back to StdFs"
+                                );
+                                IoEngineKind::StdFs
+                            }
                         }
                     }
                     Err(std::env::VarError::NotUnicode(_)) => {

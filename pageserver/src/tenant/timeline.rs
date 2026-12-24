@@ -5375,6 +5375,7 @@ impl Timeline {
     pub(crate) async fn preserve_initdb_archive(&self) -> anyhow::Result<()> {
         self.remote_client
             .preserve_initdb_archive(
+                self.conf,
                 &self.tenant_shard_id.tenant_id,
                 &self.timeline_id,
                 &self.cancel,

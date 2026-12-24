@@ -189,8 +189,9 @@ use anyhow::Context;
 use camino::Utf8Path;
 use chrono::{NaiveDateTime, Utc};
 pub(crate) use download::{
-    download_index_part, download_initdb_tar_zst, download_tenant_manifest, is_temp_download_file,
-    list_remote_tenant_shards, list_remote_timelines,
+    download_index_part, download_initdb_delta_zst, download_initdb_manifest,
+    download_initdb_tar_zst, download_initdb_template_base, download_tenant_manifest,
+    is_temp_download_file, list_remote_tenant_shards, list_remote_timelines,
 };
 use index::GcCompactionState;
 pub(crate) use index::LayerFileMetadata;
@@ -201,6 +202,7 @@ use remote_storage::{
     DownloadError, GenericRemoteStorage, ListingMode, RemotePath, TimeoutOrCancel,
 };
 use scopeguard::ScopeGuard;
+use crate::TEMP_FILE_SUFFIX;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, error, info, info_span, instrument, warn};
 pub(crate) use upload::upload_initdb_dir;
@@ -253,6 +255,12 @@ pub(crate) const FAILED_UPLOAD_WARN_THRESHOLD: u32 = 3;
 pub(crate) const INITDB_PATH: &str = "initdb.tar.zst";
 
 pub(crate) const INITDB_PRESERVED_PATH: &str = "initdb-preserved.tar.zst";
+
+/// Per-tenant delta produced by the split initdb template path.
+pub(crate) const INITDB_DELTA_PATH: &str = "initdb.delta.tar.zst";
+
+/// Manifest describing the base template fingerprint and the tenant sysid.
+pub(crate) const INITDB_MANIFEST_PATH: &str = "initdb.manifest.json";
 
 /// Default buffer size when interfacing with [`tokio::fs::File`].
 pub(crate) const BUFFER_SIZE: usize = 32 * 1024;
@@ -1718,10 +1726,33 @@ impl RemoteTimelineClient {
 
     pub(crate) async fn preserve_initdb_archive(
         self: &Arc<Self>,
+        conf: &'static PageServerConf,
         tenant_id: &TenantId,
         timeline_id: &TimelineId,
         cancel: &CancellationToken,
     ) -> anyhow::Result<()> {
+        // Split tenants have no full initdb.tar.zst; compose it from base+delta.
+        let manifest = match download_initdb_manifest(
+            &self.storage_impl,
+            &self.tenant_shard_id,
+            timeline_id,
+            cancel,
+        )
+        .await
+        {
+            Ok(manifest) => manifest,
+            Err(e) => {
+                warn!("failed to download initdb manifest, falling back to full tar: {e:#}");
+                None
+            }
+        };
+        if let Some(manifest) = manifest {
+            let fingerprint = crate::initdb_template::manifest_fingerprint(&manifest)?;
+            return self
+                .preserve_split_initdb_archive(conf, tenant_id, timeline_id, &fingerprint, cancel)
+                .await;
+        }
+
         backoff::retry(
             || async {
                 upload::preserve_initdb_archive(&self.storage_impl, tenant_id, timeline_id, cancel)
@@ -1737,6 +1768,76 @@ impl RemoteTimelineClient {
         .ok_or_else(|| anyhow::Error::new(TimeoutOrCancel::Cancel))
         .and_then(|x| x)
         .context("backing up initdb archive")?;
+        Ok(())
+    }
+
+    /// Compose a full initdb tar from the shared base + the tenant's delta and
+    /// upload it to the preserved path.
+    async fn preserve_split_initdb_archive(
+        self: &Arc<Self>,
+        conf: &'static PageServerConf,
+        tenant_id: &TenantId,
+        timeline_id: &TimelineId,
+        fingerprint: &str,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<()> {
+        let base_dir =
+            match crate::initdb_template::load_base_by_fingerprint(conf, fingerprint).await? {
+                Some(dir) => dir,
+                None => {
+                    let (path, file) = download_initdb_template_base(
+                        conf,
+                        &self.storage_impl,
+                        fingerprint,
+                        cancel,
+                    )
+                    .await?;
+                    drop(file);
+                    crate::initdb_template::cache_base_tar(conf, fingerprint, &path).await?
+                }
+            };
+        let (delta_path, delta_file) = download_initdb_delta_zst(
+            conf,
+            &self.storage_impl,
+            &self.tenant_shard_id,
+            timeline_id,
+            cancel,
+        )
+        .await?;
+
+        let pgdata = conf
+            .workdir
+            .join(format!("initdb-preserve-{timeline_id}.{TEMP_FILE_SUFFIX}"));
+        if pgdata.exists() {
+            std::fs::remove_dir_all(&pgdata)
+                .with_context(|| format!("remove stale preserve dir {pgdata}"))?;
+        }
+        let _pgdata_cleanup = scopeguard::guard((), |_| {
+            let _ = std::fs::remove_dir_all(&pgdata);
+        });
+        let delta_reader = tokio::io::BufReader::with_capacity(BUFFER_SIZE, delta_file);
+        crate::initdb_template::compose_with_delta(&base_dir, delta_reader, &pgdata).await?;
+
+        let tar_path = conf.workdir.join(format!(
+            "initdb-preserved-{timeline_id}.{}.zst",
+            TEMP_FILE_SUFFIX
+        ));
+        let _tar_cleanup = scopeguard::guard((), |_| {
+            let _ = std::fs::remove_file(&tar_path);
+        });
+        let (tar_file, size) = utils::zstd::create_zst_tarball(&pgdata, &tar_path).await?;
+        upload::upload_initdb_preserved_archive(
+            &self.storage_impl,
+            tenant_id,
+            timeline_id,
+            tar_file,
+            size,
+            cancel,
+        )
+        .await?;
+
+        let _ = std::fs::remove_file(&delta_path);
+        // The base directory is cached and reused by later preserve calls.
         Ok(())
     }
 
@@ -2725,6 +2826,26 @@ pub fn remote_initdb_archive_path(tenant_id: &TenantId, timeline_id: &TimelineId
     .expect("Failed to construct path")
 }
 
+pub fn remote_initdb_delta_path(tenant_id: &TenantId, timeline_id: &TimelineId) -> RemotePath {
+    RemotePath::from_string(&format!(
+        "tenants/{tenant_id}/{TIMELINES_SEGMENT_NAME}/{timeline_id}/{INITDB_DELTA_PATH}"
+    ))
+    .expect("Failed to construct path")
+}
+
+pub fn remote_initdb_manifest_path(tenant_id: &TenantId, timeline_id: &TimelineId) -> RemotePath {
+    RemotePath::from_string(&format!(
+        "tenants/{tenant_id}/{TIMELINES_SEGMENT_NAME}/{timeline_id}/{INITDB_MANIFEST_PATH}"
+    ))
+    .expect("Failed to construct path")
+}
+
+/// Shared, tenant-independent base template.
+pub fn remote_initdb_template_base_path(fingerprint: &str) -> RemotePath {
+    RemotePath::from_string(&format!("initdb-templates/{fingerprint}/base.tar.zst"))
+        .expect("Failed to construct path")
+}
+
 pub fn remote_initdb_preserved_archive_path(
     tenant_id: &TenantId,
     timeline_id: &TimelineId,
@@ -2790,6 +2911,10 @@ mod tests {
     use crate::context::RequestContext;
     use crate::tenant::config::AttachmentMode;
     use crate::tenant::harness::{TIMELINE_ID, TenantHarness};
+    use crate::tenant::remote_timeline_client::upload::{
+        upload_initdb_delta_dir, upload_initdb_manifest, upload_initdb_preserved_archive,
+        upload_initdb_template_base,
+    };
     use crate::tenant::storage_layer::layer::local_layer_path;
     use crate::tenant::{TenantShard, Timeline};
 
@@ -3299,6 +3424,71 @@ mod tests {
         )
         .await;
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn initdb_template_remote_round_trip() -> anyhow::Result<()> {
+        let setup = TestSetup::new("initdb_template_remote_round_trip").await?;
+        let storage = &setup.harness.remote_storage;
+        let tenant_shard_id = setup.harness.tenant_shard_id;
+        let tenant_id = tenant_shard_id.tenant_id;
+        let timeline_id = TIMELINE_ID;
+        let cancel = CancellationToken::new();
+
+        let manifest = crate::initdb_template::manifest_json("fp-roundtrip", 42);
+        upload_initdb_manifest(storage, &tenant_id, &timeline_id, manifest.clone(), &cancel)
+            .await?;
+        let downloaded =
+            download_initdb_manifest(storage, &tenant_shard_id, &timeline_id, &cancel).await?;
+        assert_eq!(downloaded.as_deref(), Some(manifest.as_str()));
+
+        let missing_timeline = TimelineId::generate();
+        assert!(download_initdb_manifest(storage, &tenant_shard_id, &missing_timeline, &cancel)
+            .await?
+            .is_none());
+
+        let delta_path = setup.harness.remote_fs_dir.join("delta.tar.zst");
+        tokio::fs::write(&delta_path, b"delta").await?;
+        let delta_file = tokio::fs::File::open(&delta_path).await?;
+        upload_initdb_delta_dir(storage, &tenant_id, &timeline_id, delta_file, 5, &cancel)
+            .await?;
+
+        let base_path = setup.harness.remote_fs_dir.join("base.tar.zst");
+        tokio::fs::write(&base_path, b"base").await?;
+        let base_file = tokio::fs::File::open(&base_path).await?;
+        upload_initdb_template_base(storage, "fp-roundtrip", base_file, 4, &cancel).await?;
+        let (cached_base, base_file) =
+            download_initdb_template_base(setup.harness.conf, storage, "fp-roundtrip", &cancel)
+                .await?;
+        assert!(cached_base.exists());
+        drop(base_file);
+
+        let preserved_path = setup.harness.remote_fs_dir.join("preserved.tar.zst");
+        tokio::fs::write(&preserved_path, b"preserved").await?;
+        let preserved_file = tokio::fs::File::open(&preserved_path).await?;
+        upload_initdb_preserved_archive(
+            storage,
+            &tenant_id,
+            &timeline_id,
+            preserved_file,
+            9,
+            &cancel,
+        )
+        .await?;
+
+        assert!(remote_initdb_delta_path(&tenant_id, &timeline_id)
+            .to_string()
+            .contains("initdb"));
+        assert!(remote_initdb_manifest_path(&tenant_id, &timeline_id)
+            .to_string()
+            .contains("manifest"));
+        assert!(remote_initdb_template_base_path("fp")
+            .to_string()
+            .contains("initdb-templates"));
+        assert!(remote_initdb_preserved_archive_path(&tenant_id, &timeline_id)
+            .to_string()
+            .contains("preserved"));
         Ok(())
     }
 }

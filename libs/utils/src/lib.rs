@@ -104,6 +104,13 @@ pub mod linux_socket_ioctl;
 
 pub mod metrics_collector;
 
+/// Name of the empty database pre-created in the initdb base template.
+///
+/// The pageserver creates it once per template build; the compute renames it to
+/// the user's database name during first configuration, avoiding a per-database
+/// `CREATE DATABASE` copy (7+ MB of WAL) on the compute's critical path.
+pub const LAKEBASE_BOOTSTRAP_DB: &str = "__lakebase_bootstrap";
+
 // Re-export used in macro. Avoids adding git-version as dep in target crates.
 #[doc(hidden)]
 pub use git_version;
