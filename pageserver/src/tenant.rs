@@ -74,7 +74,10 @@ use utils::{backoff, completion, failpoint_support, fs_ext, pausable_failpoint};
 use self::config::{AttachedLocationConfig, AttachmentMode, LocationConf};
 use self::metadata::TimelineMetadata;
 use self::mgr::{GetActiveTenantError, GetTenantError};
-use self::remote_timeline_client::upload::{upload_index_part, upload_tenant_manifest};
+use self::remote_timeline_client::upload::{
+    upload_index_part, upload_initdb_delta_dir, upload_initdb_manifest,
+    upload_initdb_template_base, upload_tenant_manifest,
+};
 use self::remote_timeline_client::{RemoteTimelineClient, WaitCompletionError};
 use self::timeline::uninit::{TimelineCreateGuard, TimelineExclusionError, UninitializedTimeline};
 use self::timeline::{
@@ -1149,6 +1152,19 @@ pub(crate) enum LoadConfigError {
     #[error("Config not found at {0}")]
     NotFound(Utf8PathBuf),
 }
+
+/// Test-only switch: skip importing the pgdata directory when a unit test uses
+/// fake initdb/postgres scripts. The orchestration around it is still exercised.
+#[cfg(test)]
+pub(crate) static SKIP_IMPORT_PGDATADIR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Test-only switch: when set, `run_initdb` copies this prepared pgdata instead
+/// of spawning `initdb`. Unit tests use it to exercise the initdb-template
+/// orchestration without PostgreSQL binaries and without depending on a shell.
+#[cfg(test)]
+pub(crate) static SYNTHETIC_PGDATA: std::sync::Mutex<Option<camino::Utf8PathBuf>> =
+    std::sync::Mutex::new(None);
 
 impl TenantShard {
     /// Yet another helper for timeline initialization.
@@ -5264,6 +5280,113 @@ impl TenantShard {
         .and_then(|x| x)
     }
 
+    /// Compose pgdata from a pre-baked base+seed template and give the tenant a
+    /// unique system identifier.
+    async fn prepare_split_initdb(
+        &self,
+        pgdata_path: &Utf8Path,
+        timeline_id: TimelineId,
+        pg_version: PgMajorVersion,
+    ) -> anyhow::Result<(crate::initdb_template::Template, u64)> {
+        let template = match crate::initdb_template::load(self.conf, pg_version).await? {
+            Some(template) => template,
+            None => {
+                let tmp = self.conf.workdir.join(format!(
+                    "initdb-template-build-{timeline_id}.{TEMP_FILE_SUFFIX}"
+                ));
+                match tokio::fs::remove_dir_all(&tmp).await {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(e)
+                            .with_context(|| format!("remove stale template build dir {tmp}"));
+                    }
+                }
+                run_initdb(self.conf, &tmp, pg_version, &self.cancel, true).await?;
+                let template = crate::initdb_template::save(self.conf, pg_version, &tmp).await?;
+                let _ = tokio::fs::remove_dir_all(&tmp).await;
+                let base_path = template.base_tar_path();
+                match tokio::fs::File::open(&base_path).await {
+                    Ok(base_file) => {
+                        let size = tokio::fs::metadata(&base_path)
+                            .await
+                            .map(|m| m.len())
+                            .unwrap_or(0);
+                        if let Err(e) = upload_initdb_template_base(
+                            &self.remote_storage,
+                            &template.fingerprint,
+                            base_file,
+                            size,
+                            &self.cancel,
+                        )
+                        .await
+                        {
+                            warn!("failed to upload shared initdb template base: {e:#}");
+                        }
+                    }
+                    Err(e) => warn!("failed to open template base for upload: {e:#}"),
+                }
+                template
+            }
+        };
+        crate::initdb_template::compose(&template, pgdata_path).await?;
+        let sysid =
+            crate::initdb_template::sysid_for(self.tenant_shard_id.tenant_id, timeline_id);
+        crate::initdb_template::rewrite_system_identifier(
+            self.conf,
+            pg_version,
+            pgdata_path,
+            sysid,
+        )
+        .await?;
+        Ok((template, sysid))
+    }
+
+    /// Upload the per-tenant delta + manifest. The base template is shared via
+    /// the image or the local runtime cache.
+    async fn upload_initdb_delta(
+        &self,
+        timelines_path: &Utf8PathBuf,
+        pgdata_path: &Utf8PathBuf,
+        timeline_id: &TimelineId,
+        fingerprint: &str,
+        sysid: u64,
+    ) -> anyhow::Result<()> {
+        let temp_path = timelines_path.join(format!(
+            "initdb.delta.tar.zst.upload-{timeline_id}.{TEMP_FILE_SUFFIX}"
+        ));
+        let result = async {
+            let (delta_zstd, size) =
+                crate::initdb_template::create_delta_tar(pgdata_path, &temp_path).await?;
+            upload_initdb_delta_dir(
+                &self.remote_storage,
+                &self.tenant_shard_id.tenant_id,
+                timeline_id,
+                delta_zstd,
+                size,
+                &self.cancel,
+            )
+            .await?;
+            let manifest = crate::initdb_template::manifest_json(fingerprint, sysid);
+            upload_initdb_manifest(
+                &self.remote_storage,
+                &self.tenant_shard_id.tenant_id,
+                timeline_id,
+                manifest,
+                &self.cancel,
+            )
+            .await?;
+            Ok(())
+        }
+        .await;
+        if let Err(e) = tokio::fs::remove_file(&temp_path).await {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                error!("Failed to remove temporary initdb delta '{temp_path}': {e}");
+            }
+        }
+        result
+    }
+
     /// - run initdb to init temporary instance and get bootstrap data
     /// - after initialization completes, tar up the temp dir and upload it to S3.
     async fn bootstrap_timeline(
@@ -5315,52 +5438,153 @@ impl TenantShard {
             }
         }
         if let Some(existing_initdb_timeline_id) = load_existing_initdb {
-            if existing_initdb_timeline_id != timeline_id {
-                let source_path = &remote_initdb_archive_path(
-                    &self.tenant_shard_id.tenant_id,
-                    &existing_initdb_timeline_id,
-                );
-                let dest_path =
-                    &remote_initdb_archive_path(&self.tenant_shard_id.tenant_id, &timeline_id);
+            let manifest = self::remote_timeline_client::download_initdb_manifest(
+                &self.remote_storage,
+                &self.tenant_shard_id,
+                &existing_initdb_timeline_id,
+                &self.cancel,
+            )
+            .await
+            .context("download initdb manifest")?;
 
-                // if this fails, it will get retried by retried control plane requests
-                self.remote_storage
-                    .copy_object(source_path, dest_path, &self.cancel)
+            if let Some(manifest) = manifest {
+                let fingerprint = crate::initdb_template::manifest_fingerprint(&manifest)?;
+                let base_dir =
+                    match crate::initdb_template::load_base_by_fingerprint(self.conf, &fingerprint)
+                        .await?
+                    {
+                        Some(dir) => dir,
+                        None => {
+                            let (path, file) =
+                                self::remote_timeline_client::download_initdb_template_base(
+                                    self.conf,
+                                    &self.remote_storage,
+                                    &fingerprint,
+                                    &self.cancel,
+                                )
+                                .await
+                                .context("download initdb template base")?;
+                            drop(file);
+                            crate::initdb_template::cache_base_tar(
+                                self.conf,
+                                &fingerprint,
+                                &path,
+                            )
+                            .await
+                            .context("cache initdb template base")?
+                        }
+                    };
+                let (delta_path, delta_file) =
+                    self::remote_timeline_client::download_initdb_delta_zst(
+                        self.conf,
+                        &self.remote_storage,
+                        &self.tenant_shard_id,
+                        &existing_initdb_timeline_id,
+                        &self.cancel,
+                    )
                     .await
-                    .context("copy initdb tar")?;
-            }
-            let (initdb_tar_zst_path, initdb_tar_zst) =
-                self::remote_timeline_client::download_initdb_tar_zst(
-                    self.conf,
-                    &self.remote_storage,
-                    &self.tenant_shard_id,
-                    &existing_initdb_timeline_id,
-                    &self.cancel,
+                    .context("download initdb delta")?;
+                let delta_reader =
+                    BufReader::with_capacity(remote_timeline_client::BUFFER_SIZE, delta_file);
+                crate::initdb_template::compose_with_delta(
+                    &base_dir,
+                    delta_reader,
+                    &pgdata_path,
                 )
                 .await
-                .context("download initdb tar")?;
+                .context("compose initdb base+delta")?;
+                let _ = fs::remove_file(&delta_path);
+                // The base directory is cached under workdir/initdb_template_cache
+                // and reused by later secondary/shard bootstraps.
+            } else {
+                if existing_initdb_timeline_id != timeline_id {
+                    let source_path = &remote_initdb_archive_path(
+                        &self.tenant_shard_id.tenant_id,
+                        &existing_initdb_timeline_id,
+                    );
+                    let dest_path =
+                        &remote_initdb_archive_path(&self.tenant_shard_id.tenant_id, &timeline_id);
 
-            scopeguard::defer! {
-                if let Err(e) = fs::remove_file(&initdb_tar_zst_path) {
-                    error!("Failed to remove temporary initdb archive '{initdb_tar_zst_path}': {e}");
+                    // if this fails, it will get retried by retried control plane requests
+                    self.remote_storage
+                        .copy_object(source_path, dest_path, &self.cancel)
+                        .await
+                        .context("copy initdb tar")?;
+                }
+                let (initdb_tar_zst_path, initdb_tar_zst) =
+                    self::remote_timeline_client::download_initdb_tar_zst(
+                        self.conf,
+                        &self.remote_storage,
+                        &self.tenant_shard_id,
+                        &existing_initdb_timeline_id,
+                        &self.cancel,
+                    )
+                    .await
+                    .context("download initdb tar")?;
+
+                scopeguard::defer! {
+                    if let Err(e) = fs::remove_file(&initdb_tar_zst_path) {
+                        error!("Failed to remove temporary initdb archive '{initdb_tar_zst_path}': {e}");
+                    }
+                }
+
+                let buf_read =
+                    BufReader::with_capacity(remote_timeline_client::BUFFER_SIZE, initdb_tar_zst);
+                extract_zst_tarball(&pgdata_path, buf_read)
+                    .await
+                    .context("extract initdb tar")?;
+            }
+        } else {
+            let mut split_done = false;
+            if crate::initdb_template::enabled() {
+                match self
+                    .prepare_split_initdb(&pgdata_path, timeline_id, pg_version)
+                    .await
+                {
+                    Ok((template, sysid)) => {
+                        if self.tenant_shard_id().is_shard_zero() {
+                            let delta_uploaded = match self
+                                .upload_initdb_delta(
+                                    &timelines_path,
+                                    &pgdata_path,
+                                    &timeline_id,
+                                    &template.fingerprint,
+                                    sysid,
+                                )
+                                .await
+                            {
+                                Ok(()) => true,
+                                Err(e) => {
+                                    warn!("failed to upload initdb delta, falling back to full tar: {e:#}");
+                                    false
+                                }
+                            };
+                            if !delta_uploaded || crate::initdb_template::bridge_enabled() {
+                                self.upload_initdb(&timelines_path, &pgdata_path, &timeline_id)
+                                    .await?;
+                            }
+                        }
+                        split_done = true;
+                    }
+                    Err(e) => {
+                        crate::metrics::INITDB_TEMPLATE_LOAD
+                            .with_label_values(&["fallback"])
+                            .inc();
+                        warn!("initdb template path failed, falling back to run_initdb: {e:#}");
+                    }
                 }
             }
+            if !split_done {
+                // Init temporarily repo to get bootstrap data, this creates a directory in the `pgdata_path` path
+                run_initdb(self.conf, &pgdata_path, pg_version, &self.cancel, false)
+                    .await
+                    .context("run initdb")?;
 
-            let buf_read =
-                BufReader::with_capacity(remote_timeline_client::BUFFER_SIZE, initdb_tar_zst);
-            extract_zst_tarball(&pgdata_path, buf_read)
-                .await
-                .context("extract initdb tar")?;
-        } else {
-            // Init temporarily repo to get bootstrap data, this creates a directory in the `pgdata_path` path
-            run_initdb(self.conf, &pgdata_path, pg_version, &self.cancel)
-                .await
-                .context("run initdb")?;
-
-            // Upload the created data dir to S3
-            if self.tenant_shard_id().is_shard_zero() {
-                self.upload_initdb(&timelines_path, &pgdata_path, &timeline_id)
-                    .await?;
+                // Upload the created data dir to S3
+                if self.tenant_shard_id().is_shard_zero() {
+                    self.upload_initdb(&timelines_path, &pgdata_path, &timeline_id)
+                        .await?;
+                }
             }
         }
         let pgdata_lsn = import_datadir::get_lsn_from_controlfile(&pgdata_path)?.align();
@@ -5369,8 +5593,18 @@ impl TenantShard {
         // LSN, and any WAL after that.
         // Initdb lsn will be equal to last_record_lsn which will be set after import.
         // Because we know it upfront avoid having an option or dummy zero value by passing it to the metadata.
+        #[cfg(test)]
+        let initial_disk_consistent_lsn = if SKIP_IMPORT_PGDATADIR
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            pgdata_lsn
+        } else {
+            Lsn(0)
+        };
+        #[cfg(not(test))]
+        let initial_disk_consistent_lsn = Lsn(0);
         let new_metadata = TimelineMetadata::new(
-            Lsn(0),
+            initial_disk_consistent_lsn,
             None,
             None,
             Lsn(0),
@@ -5394,6 +5628,10 @@ impl TenantShard {
         let tenant_shard_id = raw_timeline.owning_tenant.tenant_shard_id;
         raw_timeline
             .write(|unfinished_timeline| async move {
+                #[cfg(test)]
+                if SKIP_IMPORT_PGDATADIR.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(());
+                }
                 import_datadir::import_timeline_from_postgres_datadir(
                     &unfinished_timeline,
                     &pgdata_path,
@@ -5817,6 +6055,28 @@ impl TenantShard {
     }
 }
 
+/// Test-only recursive copy used to materialize {@link SYNTHETIC_PGDATA}.
+#[cfg(test)]
+async fn copy_dir_recursive(src: &Utf8Path, dst: &Utf8Path) -> anyhow::Result<()> {
+    tokio::fs::create_dir_all(dst).await?;
+    let mut stack = vec![(src.to_owned(), dst.to_owned())];
+    while let Some((from, to)) = stack.pop() {
+        let mut entries = tokio::fs::read_dir(&from).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let child_from = from.join(&name);
+            let child_to = to.join(&name);
+            if entry.file_type().await?.is_dir() {
+                tokio::fs::create_dir_all(&child_to).await?;
+                stack.push((child_from, child_to));
+            } else {
+                tokio::fs::copy(&child_from, &child_to).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Create the cluster temporarily in 'initdbpath' directory inside the repository
 /// to get bootstrap data for timeline initialization.
 async fn run_initdb(
@@ -5824,6 +6084,7 @@ async fn run_initdb(
     initdb_target_dir: &Utf8Path,
     pg_version: PgMajorVersion,
     cancel: &CancellationToken,
+    with_bootstrap_db: bool,
 ) -> Result<(), InitdbError> {
     let initdb_bin_path = conf
         .pg_bin_dir(pg_version)
@@ -5846,6 +6107,18 @@ async fn run_initdb(
     }
 
     let _timer = INITDB_RUN_TIME.start_timer();
+
+    // Test-only: materialize a prepared pgdata and skip initdb plus the
+    // post-initdb `postgres --single` steps, so the template orchestration can
+    // run without PostgreSQL binaries (and without spawning a shell script).
+    #[cfg(test)]
+    if let Some(src) = SYNTHETIC_PGDATA.lock().ok().and_then(|guard| guard.clone()) {
+        copy_dir_recursive(&src, initdb_target_dir)
+            .await
+            .map_err(InitdbError::Other)?;
+        return Ok(());
+    }
+
     let res = postgres_initdb::do_run_initdb(postgres_initdb::RunInitdbArgs {
         superuser: &conf.superuser,
         locale: &conf.locale,
@@ -5863,7 +6136,193 @@ async fn run_initdb(
         return Err(InitdbError::Cancelled);
     }
 
-    res
+    // initdb 成功后，把 vector 装进 template1。新库 CREATE DATABASE 会继承它，
+    // 这样就不必再走 jobserver 的 enableDefaultExtensions（省约 1.2s）。
+    // 只有镜像里装了 vector 扩展（share/extension/vector.control）才执行。
+    res?;
+    match add_vector_extension_to_template1(conf, initdb_target_dir, pg_version).await {
+        Ok(true) => {
+            tracing::info!("installed vector extension into template1 for {pg_version:?}")
+        }
+        Ok(false) => tracing::debug!(
+            "vector extension not installed for {pg_version:?}, skipping template1 setup"
+        ),
+        Err(e) => return Err(InitdbError::Other(e)),
+    }
+
+    if with_bootstrap_db {
+        add_bootstrap_database(conf, initdb_target_dir, pg_version)
+            .await
+            .map_err(InitdbError::Other)?;
+        add_static_lakebase_ddl(conf, initdb_target_dir, pg_version)
+            .await
+            .map_err(InitdbError::Other)?;
+    }
+
+    Ok(())
+}
+
+/// 在 initdb 生成的 template1 里执行 `CREATE EXTENSION vector`。
+///
+/// 仅当 pageserver 的 PG 安装里有 `share/extension/vector.control` 时执行；
+/// 否则返回 `Ok(false)`（例如本地开发镜像没装 vector）。
+async fn add_vector_extension_to_template1(
+    conf: &'static PageServerConf,
+    pgdata: &Utf8Path,
+    pg_version: PgMajorVersion,
+) -> anyhow::Result<bool> {
+    let distrib_dir = conf.pg_distrib_dir(pg_version)?;
+    // 不同发行版布局：Debian 是 share/postgresql/extension，上游是 share/extension。
+    let control_exists = [
+        distrib_dir.join("share/postgresql/extension/vector.control"),
+        distrib_dir.join("share/extension/vector.control"),
+    ]
+    .iter()
+    .any(|p| p.exists());
+    if !control_exists {
+        return Ok(false);
+    }
+
+    let postgres_bin = conf.pg_bin_dir(pg_version)?.join("postgres");
+    let lib_dir = conf.pg_lib_dir(pg_version)?;
+
+    let mut cmd = tokio::process::Command::new(postgres_bin.as_str());
+    cmd.args(["--single", "-F", "-D", pgdata.as_str(), "template1"])
+        .env_clear()
+        .env("LD_LIBRARY_PATH", lib_dir.as_str())
+        .env("DYLD_LIBRARY_PATH", lib_dir.as_str())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    use tokio::io::AsyncWriteExt;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(b"CREATE EXTENSION IF NOT EXISTS vector;\n")
+            .await?;
+    }
+    let out = child.wait_with_output().await?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "CREATE EXTENSION vector in template1 failed: status={:?} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    Ok(true)
+}
+
+/// 在 initdb 模板里预建一个空库，供 compute 首次配置时 rename 成用户库名。
+///
+/// 这样 `CREATE DATABASE` 的 7+ MB 模板拷贝只在模板构建时发生一次；compute 侧
+/// 只做一次元数据 rename（毫秒级）。只在 split 模板路径调用，legacy initdb 路径
+/// 保持原样。
+async fn add_bootstrap_database(
+    conf: &'static PageServerConf,
+    pgdata: &Utf8Path,
+    pg_version: PgMajorVersion,
+) -> anyhow::Result<()> {
+    let postgres_bin = conf.pg_bin_dir(pg_version)?.join("postgres");
+    let lib_dir = conf.pg_lib_dir(pg_version)?;
+
+    let mut cmd = tokio::process::Command::new(postgres_bin.as_str());
+    cmd.args(["--single", "-F", "-D", pgdata.as_str(), "postgres"])
+        .env_clear()
+        .env("LD_LIBRARY_PATH", lib_dir.as_str())
+        .env("DYLD_LIBRARY_PATH", lib_dir.as_str())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    use tokio::io::AsyncWriteExt;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(
+                format!("CREATE DATABASE {};\n", utils::LAKEBASE_BOOTSTRAP_DB).as_bytes(),
+            )
+            .await?;
+    }
+    let out = child.wait_with_output().await?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "CREATE DATABASE {} in initdb template failed: status={:?} stderr={}",
+            utils::LAKEBASE_BOOTSTRAP_DB,
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    Ok(())
+}
+
+/// 在 initdb 模板的 postgres 库预应用 LakeBase 静态 DDL。
+///
+/// 只做 compute 侧 `apply_spec_sql` 中与 tenant 无关的部分：
+/// neon schema/extension、health_check、default grants、neon.last_applied_spec 静态 hash。
+/// `pg_stat_statements` 的 .so 不在 pageserver 镜像里，留给 compute 动态 delta。
+///
+/// 必须在 `postgres --single` 启动时带 `-c shared_preload_libraries=neon`，
+/// 否则 `CREATE EXTENSION neon` 会报 "cannot create PGC_POSTMASTER variables after startup"。
+async fn add_static_lakebase_ddl(
+    conf: &'static PageServerConf,
+    pgdata: &Utf8Path,
+    pg_version: PgMajorVersion,
+) -> anyhow::Result<()> {
+    let postgres_bin = conf.pg_bin_dir(pg_version)?.join("postgres");
+    let lib_dir = conf.pg_lib_dir(pg_version)?;
+    let superuser = conf.superuser.replace('"', "\"\"");
+    let static_hash = crate::initdb_template::static_ddl_hash();
+
+    // `postgres --single` 按行执行语句，多行 SQL 会被拆开导致语法错误；
+    // 每条语句必须写在同一行。
+    let sql = format!(
+        "CREATE SCHEMA IF NOT EXISTS neon;\n\
+         CREATE EXTENSION IF NOT EXISTS neon WITH SCHEMA neon;\n\
+         CREATE TABLE IF NOT EXISTS public.health_check (id pg_catalog.int4 primary key generated by default as identity, updated_at pg_catalog.timestamptz default pg_catalog.now());\n\
+         INSERT INTO public.health_check VALUES (1, pg_catalog.now()) ON CONFLICT (id) DO UPDATE SET updated_at = pg_catalog.now();\n\
+         ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO \"{superuser}\" WITH GRANT OPTION;\n\
+         ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO \"{superuser}\" WITH GRANT OPTION;\n\
+         CREATE TABLE IF NOT EXISTS neon.last_applied_spec (spec_hash TEXT PRIMARY KEY, applied_at TIMESTAMPTZ DEFAULT now());\n\
+         INSERT INTO neon.last_applied_spec (spec_hash) VALUES ('static:{static_hash}') ON CONFLICT (spec_hash) DO NOTHING;\n"
+    );
+
+    let mut cmd = tokio::process::Command::new(postgres_bin.as_str());
+    cmd.args([
+        "--single",
+        "-F",
+        "-D",
+        pgdata.as_str(),
+        "-c",
+        "shared_preload_libraries=neon",
+        "postgres",
+    ])
+    .env_clear()
+    .env("LD_LIBRARY_PATH", lib_dir.as_str())
+    .env("DYLD_LIBRARY_PATH", lib_dir.as_str())
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    use tokio::io::AsyncWriteExt;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(sql.as_bytes()).await?;
+    }
+    let out = child.wait_with_output().await?;
+    // `postgres --single` 对单条语句报错时进程仍可能以 0 退出，必须检查 stderr。
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() || stderr.contains("ERROR:") {
+        anyhow::bail!(
+            "apply LakeBase static DDL in initdb template failed: status={:?} stderr={}",
+            out.status,
+            stderr
+        );
+    }
+
+    Ok(())
 }
 
 /// Dump contents of a layer file to stdout.
@@ -5955,6 +6414,11 @@ pub(crate) mod harness {
         });
     }
 
+    /// Test-only override for the PG install root (fake initdb/postgres scripts).
+    #[cfg(test)]
+    pub(crate) static TEST_PG_DISTRIB_DIR: std::sync::Mutex<Option<Utf8PathBuf>> =
+        std::sync::Mutex::new(None);
+
     impl TenantHarness {
         pub async fn create_custom(
             test_name: &'static str,
@@ -5969,7 +6433,13 @@ pub(crate) mod harness {
             let _ = fs::remove_dir_all(&repo_dir);
             fs::create_dir_all(&repo_dir)?;
 
-            let conf = PageServerConf::dummy_conf(repo_dir);
+            let mut conf = PageServerConf::dummy_conf(repo_dir);
+            #[cfg(test)]
+            if let Ok(guard) = TEST_PG_DISTRIB_DIR.lock() {
+                if let Some(dir) = guard.as_ref() {
+                    conf.pg_distrib_dir = dir.clone();
+                }
+            }
             // Make a static copy of the config. This can never be free'd, but that's
             // OK in a test.
             let conf: &'static PageServerConf = Box::leak(Box::new(conf));
@@ -12925,5 +13395,142 @@ mod tests {
         let image_creation_lsn = timeline.get_force_image_creation_lsn().unwrap();
         assert_eq!(image_creation_lsn, Lsn(4300));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn split_initdb_template_build_reuse_and_existing() -> anyhow::Result<()> {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
+        // SAFETY: serialized by ENV_LOCK; the pipeline runs pageserver tests with
+        // --test-threads=1.
+        unsafe { std::env::set_var("PAGESERVER_INITDB_TEMPLATE_ENABLED", "true"); }
+        let result = async {
+            // Mock PG install, no shell involved: `run_initdb` copies a prepared
+            // pgdata (SYNTHETIC_PGDATA) instead of spawning initdb, and
+            // `pg_resetwal` is a symlink to /bin/true. The final pgdata import is
+            // skipped. This exercises the template orchestration without
+            // PostgreSQL binaries or a real cluster.
+            let fake_pg = camino_tempfile::tempdir()?;
+            let version_dir = fake_pg.path().join(DEFAULT_PG_VERSION.v_str());
+            let bin_dir = version_dir.join("bin");
+            std::fs::create_dir_all(&bin_dir)?;
+            std::fs::create_dir_all(version_dir.join("lib"))?;
+
+            let mut control: postgres_ffi::ControlFileData = unsafe { std::mem::zeroed() };
+            control.system_identifier = 42;
+            control.state = postgres_ffi::DBState_DB_SHUTDOWNED;
+            control.checkPoint = 0x10;
+            control.checkPointCopy.redo = 0x10;
+            control.blcksz = 8192;
+            control.xlog_blcksz = 8192;
+            control.xlog_seg_size = 16 * 1024 * 1024;
+            control.maxAlign = 8;
+            control.float8ByVal = true;
+
+            let synthetic_pgdata = fake_pg.path().join("synthetic-pgdata");
+            std::fs::create_dir_all(synthetic_pgdata.join("global"))?;
+            std::fs::create_dir_all(synthetic_pgdata.join("pg_wal"))?;
+            std::fs::create_dir_all(synthetic_pgdata.join("base/1"))?;
+            std::fs::write(synthetic_pgdata.join("global/pg_control"), control.encode())?;
+            std::fs::File::create(
+                synthetic_pgdata.join("pg_wal/000000010000000000000001"),
+            )?
+            .set_len(16 * 1024 * 1024)?;
+            std::fs::File::create(synthetic_pgdata.join("base/1/1234"))?.set_len(8192)?;
+
+            // Copy the real binary instead of symlinking: some CI sandboxes are
+            // picky about exec'ing through symlinks.
+            let pg_resetwal = bin_dir.join("pg_resetwal");
+            std::fs::copy("/bin/true", &pg_resetwal)
+                .or_else(|_| std::fs::copy("/usr/bin/true", &pg_resetwal))?;
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&pg_resetwal)?.permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&pg_resetwal, perms)?;
+            }
+            *super::harness::TEST_PG_DISTRIB_DIR.lock().unwrap() =
+                Some(fake_pg.path().to_owned());
+            *SYNTHETIC_PGDATA.lock().unwrap() = Some(synthetic_pgdata);
+            SKIP_IMPORT_PGDATADIR.store(true, std::sync::atomic::Ordering::Relaxed);
+
+            let harness = TenantHarness::create(
+                "split_initdb_template_build_reuse_and_existing",
+            )
+            .await?;
+            let (tenant, ctx) = harness.load().await;
+
+            // 1) No template yet: builds it via run_initdb + save + compose + rewrite.
+            let first_id = TimelineId::generate();
+            let first = tenant
+                .bootstrap_timeline_test(first_id, DEFAULT_PG_VERSION, None, &ctx)
+                .await?;
+
+            // The split path must actually have run: a silent fallback to run_initdb
+            // would still pass but leave the template orchestration uncovered.
+            anyhow::ensure!(
+                crate::initdb_template::load(harness.conf, DEFAULT_PG_VERSION)
+                    .await?
+                    .is_some(),
+                "initdb template was not built; split path fell back to run_initdb"
+            );
+
+            // 2) Template is cached: load + compose path.
+            let second_id = TimelineId::generate();
+            tenant
+                .bootstrap_timeline_test(second_id, DEFAULT_PG_VERSION, None, &ctx)
+                .await?;
+
+            // 3) load_existing_initdb: manifest/base/delta download + compose_with_delta.
+            //    Drop the local template cache first so the base must be re-downloaded
+            //    and re-cached instead of being served from workdir.
+            let _ = std::fs::remove_dir_all(harness.conf.workdir.join("initdb_template_cache"));
+            let third_id = TimelineId::generate();
+            tenant
+                .bootstrap_timeline_test(third_id, DEFAULT_PG_VERSION, Some(first_id), &ctx)
+                .await?;
+
+            // 3b) Legacy initdb (no manifest): full initdb.tar.zst copy + download +
+            //     extract. Build one with the template flag off, then branch from it.
+            unsafe { std::env::set_var("PAGESERVER_INITDB_TEMPLATE_ENABLED", "false"); }
+            let legacy_id = TimelineId::generate();
+            tenant
+                .bootstrap_timeline_test(legacy_id, DEFAULT_PG_VERSION, None, &ctx)
+                .await?;
+            unsafe { std::env::set_var("PAGESERVER_INITDB_TEMPLATE_ENABLED", "true"); }
+            let from_legacy_id = TimelineId::generate();
+            tenant
+                .bootstrap_timeline_test(from_legacy_id, DEFAULT_PG_VERSION, Some(legacy_id), &ctx)
+                .await?;
+
+            // 4) preserve_initdb_archive: download manifest/base/delta, compose full tar,
+            //    upload the preserved archive. Drop the cache again to exercise the
+            //    download-and-cache branch inside preserve.
+            let _ = std::fs::remove_dir_all(harness.conf.workdir.join("initdb_template_cache"));
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let span = tracing::info_span!(
+                "preserve_initdb_archive_test",
+                tenant_id = %first.tenant_shard_id.tenant_id,
+                shard_id = %first.tenant_shard_id.shard_slug(),
+                timeline_id = %first_id
+            );
+            tracing::Instrument::instrument(
+                first.remote_client.preserve_initdb_archive(
+                    harness.conf,
+                    &first.tenant_shard_id.tenant_id,
+                    &first_id,
+                    &cancel,
+                ),
+                span,
+            )
+            .await?;
+            Ok(())
+        }
+        .await;
+        unsafe { std::env::remove_var("PAGESERVER_INITDB_TEMPLATE_ENABLED"); }
+        *super::harness::TEST_PG_DISTRIB_DIR.lock().unwrap() = None;
+        *SYNTHETIC_PGDATA.lock().unwrap() = None;
+        SKIP_IMPORT_PGDATADIR.store(false, std::sync::atomic::Ordering::Relaxed);
+        result
     }
 }

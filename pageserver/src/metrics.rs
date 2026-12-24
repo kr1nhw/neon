@@ -238,6 +238,15 @@ pub(crate) static INITDB_RUN_TIME: Lazy<Histogram> = Lazy::new(|| {
     .expect("failed to define metric")
 });
 
+pub(crate) static INITDB_TEMPLATE_LOAD: Lazy<IntCounterVec> = Lazy::new(|| {
+    register_int_counter_vec!(
+        "pageserver_initdb_template_load_total",
+        "Initdb template load results",
+        &["result"]
+    )
+    .expect("failed to define metric")
+});
+
 pub(crate) struct GetVectoredLatency {
     map: EnumMap<TaskKind, Option<Histogram>>,
 }

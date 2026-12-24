@@ -71,6 +71,19 @@ ENV BUILD_TYPE=release
 RUN set -e \
     && make -j ${BUILD_JOBS} -s postgres
 
+# Build pgvector into the v17 install, so the pageserver's run_initdb can
+# `CREATE EXTENSION vector` in template1. New databases inherit it, and the
+# jobserver can then skip enableDefaultExtensions. `code/pgvector` is checked
+# out by the build pipeline (same as compute-node.Dockerfile).
+COPY --chown=nonroot compute/patches/pgvector.patch /tmp/pgvector.patch
+COPY --chown=nonroot code/pgvector /tmp/pgvector-src
+RUN set -e \
+    && cd /tmp/pgvector-src \
+    && patch -p1 < /tmp/pgvector.patch \
+    && make -j ${BUILD_JOBS} OPTFLAGS="" PG_CONFIG=/home/nonroot/pg_install/v17/bin/pg_config \
+    && make install PG_CONFIG=/home/nonroot/pg_install/v17/bin/pg_config \
+    && echo 'trusted = true' >> /home/nonroot/pg_install/v17/share/postgresql/extension/vector.control
+
 # 2. Prepare cargo-chef recipe
 FROM ${BUILD_TOOLS_IMAGE} AS plan
 WORKDIR /home/nonroot

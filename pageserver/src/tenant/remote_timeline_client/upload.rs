@@ -21,8 +21,9 @@ use super::Generation;
 use super::index::IndexPart;
 use super::manifest::TenantManifest;
 use crate::tenant::remote_timeline_client::{
-    remote_index_path, remote_initdb_archive_path, remote_initdb_preserved_archive_path,
-    remote_tenant_manifest_path,
+    remote_index_path, remote_initdb_archive_path, remote_initdb_delta_path,
+    remote_initdb_manifest_path, remote_initdb_preserved_archive_path,
+    remote_initdb_template_base_path, remote_tenant_manifest_path,
 };
 
 /// Serializes and uploads the given index part data to the remote storage.
@@ -209,6 +210,80 @@ pub(crate) async fn upload_initdb_dir(
         .upload_storage_object(file, size as usize, &remote_path, cancel)
         .await
         .with_context(|| format!("upload initdb dir for '{tenant_id} / {timeline_id}'"))
+}
+
+/// Uploads the per-tenant initdb delta (`global/pg_control` + `pg_wal/`).
+pub(crate) async fn upload_initdb_delta_dir(
+    storage: &GenericRemoteStorage,
+    tenant_id: &TenantId,
+    timeline_id: &TimelineId,
+    mut delta_tar_zst: File,
+    size: u64,
+    cancel: &CancellationToken,
+) -> anyhow::Result<()> {
+    delta_tar_zst.seek(SeekFrom::Start(0)).await?;
+    let file = tokio_util::io::ReaderStream::with_capacity(delta_tar_zst, super::BUFFER_SIZE);
+    let remote_path = remote_initdb_delta_path(tenant_id, timeline_id);
+    storage
+        .upload_storage_object(file, size as usize, &remote_path, cancel)
+        .await
+        .with_context(|| format!("upload initdb delta for '{tenant_id} / {timeline_id}'"))
+}
+
+/// Uploads the initdb manifest (base fingerprint + tenant sysid).
+pub(crate) async fn upload_initdb_manifest(
+    storage: &GenericRemoteStorage,
+    tenant_id: &TenantId,
+    timeline_id: &TimelineId,
+    manifest: String,
+    cancel: &CancellationToken,
+) -> anyhow::Result<()> {
+    let bytes = Bytes::from(manifest);
+    let size = bytes.len();
+    let stream = futures::stream::iter(std::iter::once(Ok::<_, std::io::Error>(bytes)));
+    let remote_path = remote_initdb_manifest_path(tenant_id, timeline_id);
+    storage
+        .upload_storage_object(stream, size, &remote_path, cancel)
+        .await
+        .with_context(|| format!("upload initdb manifest for '{tenant_id} / {timeline_id}'"))
+}
+
+/// Upload the shared, tenant-independent base template (once per template build).
+pub(crate) async fn upload_initdb_template_base(
+    storage: &GenericRemoteStorage,
+    fingerprint: &str,
+    mut base_tar_zst: File,
+    size: u64,
+    cancel: &CancellationToken,
+) -> anyhow::Result<()> {
+    base_tar_zst.seek(SeekFrom::Start(0)).await?;
+    let file = tokio_util::io::ReaderStream::with_capacity(base_tar_zst, super::BUFFER_SIZE);
+    let remote_path = remote_initdb_template_base_path(fingerprint);
+    storage
+        .upload_storage_object(file, size as usize, &remote_path, cancel)
+        .await
+        .with_context(|| format!("upload initdb template base for '{fingerprint}'"))
+}
+
+/// Upload a full initdb tar to the preserved path (used when a split tenant
+/// has no `initdb.tar.zst` to copy).
+pub(crate) async fn upload_initdb_preserved_archive(
+    storage: &GenericRemoteStorage,
+    tenant_id: &TenantId,
+    timeline_id: &TimelineId,
+    mut tar_zst: File,
+    size: u64,
+    cancel: &CancellationToken,
+) -> anyhow::Result<()> {
+    tar_zst.seek(SeekFrom::Start(0)).await?;
+    let file = tokio_util::io::ReaderStream::with_capacity(tar_zst, super::BUFFER_SIZE);
+    let remote_path = remote_initdb_preserved_archive_path(tenant_id, timeline_id);
+    storage
+        .upload_storage_object(file, size as usize, &remote_path, cancel)
+        .await
+        .with_context(|| {
+            format!("upload preserved initdb archive for '{tenant_id} / {timeline_id}'")
+        })
 }
 
 pub(crate) async fn preserve_initdb_archive(

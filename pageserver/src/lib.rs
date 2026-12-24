@@ -14,6 +14,7 @@ pub mod encryption;
 pub mod feature_resolver;
 pub mod http;
 pub mod import_datadir;
+pub mod initdb_template;
 pub mod l0_flush;
 
 extern crate hyper0 as hyper;
