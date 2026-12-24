@@ -9,21 +9,21 @@ use compute_api::spec::{
     ComputeAudit, ComputeFeature, ComputeMode, ComputeSpec, ExtVersion, GenericOption,
     PageserverConnectionInfo, PageserverProtocol, PgIdent, Role,
 };
-use futures::StreamExt;
 use futures::future::join_all;
 use futures::stream::FuturesUnordered;
+use futures::StreamExt;
 use itertools::Itertools;
-use nix::sys::signal::{Signal, kill};
+use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
 use once_cell::sync::Lazy;
 use pageserver_page_api::{self as page_api, BaseBackupCompression};
 use postgres;
-use postgres::NoTls;
 use postgres::error::SqlState;
+use postgres::NoTls;
 use remote_storage::{DownloadError, RemotePath};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::str::FromStr;
@@ -33,10 +33,10 @@ use std::time::{Duration, Instant};
 use std::{env, fs};
 use tokio::{spawn, sync::watch, task::JoinHandle, time};
 use tokio_util::sync::CancellationToken;
-use tracing::{Instrument, debug, error, info, instrument, warn};
+use tracing::{debug, error, info, instrument, warn, Instrument};
 use url::Url;
 use utils::backoff::{
-    DEFAULT_BASE_BACKOFF_SECONDS, DEFAULT_MAX_BACKOFF_SECONDS, exponential_backoff_duration,
+    exponential_backoff_duration, DEFAULT_BASE_BACKOFF_SECONDS, DEFAULT_MAX_BACKOFF_SECONDS,
 };
 use utils::id::{TenantId, TimelineId};
 use utils::lsn::Lsn;
@@ -54,8 +54,8 @@ use crate::metrics::COMPUTE_CTL_UP;
 use crate::monitor::launch_monitor;
 use crate::pg_helpers::*;
 use crate::rsyslog::{
-    PostgresLogsRsyslogConfig, configure_audit_rsyslog, configure_postgres_logs_export,
-    launch_pgaudit_gc,
+    configure_audit_rsyslog, configure_postgres_logs_export, launch_pgaudit_gc,
+    PostgresLogsRsyslogConfig,
 };
 use crate::spec::*;
 use crate::swap::resize_swap;
@@ -2023,6 +2023,19 @@ impl ComputeNode {
         // 不匹配或表不存在则走正常 apply_spec_sql 流程。
         if self.check_and_skip_apply_spec_sql(&spec, &conf)? {
             info!("spec ddl_hash matches neon.last_applied_spec, skipping apply_spec_sql");
+        } else if self.check_and_skip_static_spec_sql(&spec, &conf)? {
+            // 模板已预应用静态 DDL：只跑动态 delta（rename/role/owner/grant）。
+            info!(
+                "spec ddl_hash_static matches neon.last_applied_spec, applying dynamic delta only"
+            );
+            self.apply_spec_sql_dynamic(spec.clone(), conf.clone(), max_concurrent_connections)?;
+
+            // 动态 delta 完成后记录完整 hash，下次启动可直接跳过全部 apply。
+            if let Some(ref ddl_hash) = spec.ddl_hash {
+                if let Err(e) = self.record_applied_spec_hash(&conf, ddl_hash) {
+                    warn!("failed to record ddl_hash in neon.last_applied_spec: {}", e);
+                }
+            }
         } else {
             // Merge-apply spec & changes to PostgreSQL state.
             self.apply_spec_sql(spec.clone(), conf.clone(), max_concurrent_connections)?;
@@ -2031,6 +2044,17 @@ impl ComputeNode {
             if let Some(ref ddl_hash) = spec.ddl_hash {
                 if let Err(e) = self.record_applied_spec_hash(&conf, ddl_hash) {
                     warn!("failed to record ddl_hash in neon.last_applied_spec: {}", e);
+                }
+            }
+            // 静态 hash 也记录，后续从该模板克隆/唤醒的库可只跑动态 delta。
+            if let Some(ref static_hash) = spec.ddl_hash_static {
+                if let Err(e) =
+                    self.record_applied_spec_hash(&conf, &format!("static:{static_hash}"))
+                {
+                    warn!(
+                        "failed to record static ddl_hash in neon.last_applied_spec: {}",
+                        e
+                    );
                 }
             }
         }
@@ -2081,11 +2105,73 @@ impl ComputeNode {
         spec: &ComputeSpec,
         conf: &tokio_postgres::Config,
     ) -> Result<bool> {
-        let ddl_hash = match &spec.ddl_hash {
-            Some(h) => h,
-            None => return Ok(false), // 旧 LakeBase 不传 ddl_hash，走正常流程
-        };
+        match &spec.ddl_hash {
+            Some(hash) => self.check_applied_spec_hash(conf, hash),
+            None => Ok(false), // 旧 LakeBase 不传 ddl_hash，走正常流程
+        }
+    }
 
+    /// 静态 DDL hash 命中时返回 true：只执行动态 delta（rename/role/owner/grant），
+    /// 跳过 cloud_admin/neon schema/extension/health_check/default grants 等静态 phase。
+    fn check_and_skip_static_spec_sql(
+        &self,
+        spec: &ComputeSpec,
+        conf: &tokio_postgres::Config,
+    ) -> Result<bool> {
+        match &spec.ddl_hash_static {
+            Some(hash) => {
+                if !self.check_applied_spec_hash(conf, &format!("static:{hash}"))? {
+                    return Ok(false);
+                }
+                // hash 命中后仍校验核心静态对象，防止模板损坏/半成品导致只跑动态 delta。
+                self.static_objects_present(conf)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// 校验模板里核心静态对象是否存在；任一缺失则回退完整 apply_spec_sql。
+    fn static_objects_present(&self, conf: &tokio_postgres::Config) -> Result<bool> {
+        let rt = tokio::runtime::Handle::current();
+        rt.block_on(async {
+            let (client, connection) = match conf.connect(NoTls).await {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!("static ddl check: failed to connect to PG: {}, falling back to full apply", e);
+                    return Ok(false);
+                }
+            };
+            tokio::spawn(async move {
+                if let Err(e) = connection.await {
+                    eprintln!("static ddl check: connection error: {e}");
+                }
+            });
+
+            let result = client
+                .query_one(
+                    "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'cloud_admin') \
+                            AND EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'neon') \
+                            AND EXISTS(SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'neon') \
+                            AND pg_catalog.to_regclass('public.health_check') IS NOT NULL",
+                    &[],
+                )
+                .await;
+            match result {
+                Ok(row) => Ok(row.get::<_, bool>(0)),
+                Err(e) => {
+                    debug!("static ddl check: query failed: {}, falling back to full apply", e);
+                    Ok(false)
+                }
+            }
+        })
+    }
+
+    /// 查询 `neon.last_applied_spec` 是否已有指定 hash；表不存在/查询失败一律返回 false（安全 fallback）。
+    fn check_applied_spec_hash(
+        &self,
+        conf: &tokio_postgres::Config,
+        spec_hash: &str,
+    ) -> Result<bool> {
         let rt = tokio::runtime::Handle::current();
         rt.block_on(async {
             let (client, connection) = match conf.connect(NoTls).await {
@@ -2105,7 +2191,7 @@ impl ComputeNode {
             let result = client
                 .simple_query(&format!(
                     "SELECT 1 FROM neon.last_applied_spec WHERE spec_hash = '{}'",
-                    ddl_hash.replace('\'', "''")
+                    spec_hash.replace('\'', "''")
                 ))
                 .await;
 
@@ -3061,267 +3147,11 @@ impl<T: 'static> JoinSetExt<T> for tokio::task::JoinSet<T> {
 
 /// A tiny stand-in for Postgres that speaks just enough of the frontend/backend
 /// protocol for the `ddl_hash` bookkeeping helpers. It lets their tests run
-/// without a Postgres cluster, exactly like a loopback HTTP fixture would.
-#[cfg(test)]
-pub(crate) mod fake_pg {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::os::unix::net::UnixListener;
-    use std::path::{Path, PathBuf};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::thread::{self, JoinHandle};
-    use std::time::Duration;
-
-    /// The body of an `SSLRequest` packet, i.e. the request magic without its
-    /// length prefix.
-    const SSL_REQUEST: [u8; 4] = [0x04, 0xd2, 0x16, 0x2f];
-
-    /// How the stand-in answers a simple query.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(crate) enum QueryReply {
-        /// One row, like a `SELECT` that matched.
-        OneRow,
-        /// No rows, like a `SELECT` that matched nothing, or any DDL.
-        NoRows,
-        /// An `ErrorResponse`, like a query against a missing table.
-        Error,
-        /// A successful answer for the first query of a connection and an error
-        /// for every query after it.
-        ErrorOnLaterQueries,
-        /// A successful answer for the first query of a connection, after which
-        /// the connection is hung up, like a server that goes away mid-session.
-        CloseAfterFirstQuery,
-    }
-
-    /// A loopback Postgres stand-in, stopped and cleaned up on drop.
-    pub(crate) struct FakePostgres {
-        port: u16,
-        stop: Arc<AtomicBool>,
-        thread: Option<JoinHandle<()>>,
-        socket_path: Option<PathBuf>,
-    }
-
-    impl FakePostgres {
-        /// Start listening on an ephemeral loopback TCP port.
-        pub(crate) fn start(reply: QueryReply) -> Self {
-            Self::start_on_port(0, reply).expect("failed to bind the fake postgres listener")
-        }
-
-        /// Start listening on the loopback TCP `port` (`0` picks an ephemeral one).
-        ///
-        /// A fixed port is needed for clients whose port is not configurable, e.g.
-        /// the PgBouncer admin console on 6432.
-        pub(crate) fn start_on_port(port: u16, reply: QueryReply) -> std::io::Result<Self> {
-            let listener = TcpListener::bind(("127.0.0.1", port))?;
-            listener.set_nonblocking(true)?;
-            let port = listener.local_addr()?.port();
-
-            let stop = Arc::new(AtomicBool::new(false));
-            let stop_for_thread = Arc::clone(&stop);
-            let thread = thread::spawn(move || {
-                while !stop_for_thread.load(Ordering::SeqCst) {
-                    match listener.accept() {
-                        Ok((stream, _)) => {
-                            // One connection at a time is enough for the tests
-                            // below; the handler exits on EOF or on the first
-                            // protocol error.
-                            let _ = handle_connection(stream, reply);
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
-
-            Ok(Self {
-                port,
-                stop,
-                thread: Some(thread),
-                socket_path: None,
-            })
-        }
-
-        /// Start listening on the unix socket `<dir>/.s.PGSQL.6432`, which is
-        /// where a client connecting to `host=<dir> port=6432` looks for it.
-        pub(crate) fn start_on_unix_socket(dir: &Path, reply: QueryReply) -> std::io::Result<Self> {
-            let socket_path = dir.join(".s.PGSQL.6432");
-            let listener = UnixListener::bind(&socket_path)?;
-            listener.set_nonblocking(true)?;
-
-            let stop = Arc::new(AtomicBool::new(false));
-            let stop_for_thread = Arc::clone(&stop);
-            let thread = thread::spawn(move || {
-                while !stop_for_thread.load(Ordering::SeqCst) {
-                    match listener.accept() {
-                        Ok((stream, _)) => {
-                            let _ = handle_connection(stream, reply);
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
-
-            Ok(Self {
-                port: 6432,
-                stop,
-                thread: Some(thread),
-                socket_path: Some(socket_path),
-            })
-        }
-
-        /// The TCP port the stand-in listens on (`6432` for the unix socket one).
-        pub(crate) fn port(&self) -> u16 {
-            self.port
-        }
-    }
-
-    impl Drop for FakePostgres {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::SeqCst);
-            if let Some(thread) = self.thread.take() {
-                let _ = thread.join();
-            }
-            if let Some(socket_path) = self.socket_path.take() {
-                let _ = std::fs::remove_file(socket_path);
-            }
-        }
-    }
-
-    /// Answer the startup handshake and then one response per simple query.
-    fn handle_connection<S: Read + Write>(mut stream: S, reply: QueryReply) -> std::io::Result<()> {
-        let mut startup = read_packet(&mut stream)?;
-        if startup == SSL_REQUEST {
-            // Refuse TLS, so that the client continues in plaintext.
-            stream.write_all(b"N")?;
-            stream.flush()?;
-            startup = read_packet(&mut stream)?;
-        }
-        if startup.is_empty() {
-            return Ok(());
-        }
-
-        // AuthenticationOk, server_version, BackendKeyData, ReadyForQuery.
-        let mut greeting = message(b'R', &0i32.to_be_bytes());
-        let mut params = Vec::new();
-        params.extend_from_slice(b"server_version\0");
-        params.extend_from_slice(b"17.0\0");
-        greeting.extend_from_slice(&message(b'S', &params));
-        greeting.extend_from_slice(&message(b'K', &[0, 0, 0, 1, 0, 0, 0, 2]));
-        greeting.extend_from_slice(&message(b'Z', b"I"));
-        stream.write_all(&greeting)?;
-        stream.flush()?;
-
-        let mut queries = 0u32;
-        loop {
-            let mut tag = [0u8; 1];
-            match stream.read_exact(&mut tag) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
-                Err(err) => return Err(err),
-            }
-            // The request body (the SQL text for a simple query) is not needed.
-            let _ = read_packet(&mut stream)?;
-            queries += 1;
-
-            let response = match reply {
-                QueryReply::OneRow => row_reply(),
-                QueryReply::NoRows => empty_reply(),
-                QueryReply::Error => error_reply(),
-                QueryReply::ErrorOnLaterQueries => {
-                    if queries == 1 {
-                        empty_reply()
-                    } else {
-                        error_reply()
-                    }
-                }
-                // Answered like a DDL, then the connection is hung up below.
-                QueryReply::CloseAfterFirstQuery => empty_reply(),
-            };
-            stream.write_all(&response)?;
-            stream.flush()?;
-
-            if reply == QueryReply::CloseAfterFirstQuery {
-                // Dropping the stream half-closes the socket, which the client
-                // reports as a connection error on its connection future.
-                return Ok(());
-            }
-        }
-    }
-
-    /// Read one length-prefixed packet and return its body.
-    fn read_packet(stream: &mut impl Read) -> std::io::Result<Vec<u8>> {
-        let mut len_bytes = [0u8; 4];
-        stream.read_exact(&mut len_bytes)?;
-        let len = i32::from_be_bytes(len_bytes);
-        let body_len = if len > 4 { (len - 4) as usize } else { 0 };
-        if body_len > 64 * 1024 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "the fake postgres cannot handle huge packets",
-            ));
-        }
-        let mut body = vec![0u8; body_len];
-        stream.read_exact(&mut body)?;
-        Ok(body)
-    }
-
-    /// Frame a message body with its type byte and length prefix.
-    fn message(tag: u8, body: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.push(tag);
-        out.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
-        out.extend_from_slice(body);
-        out
-    }
-
-    /// A `CommandComplete` followed by `ReadyForQuery`.
-    fn empty_reply() -> Vec<u8> {
-        let mut out = message(b'C', b"SELECT 1\0");
-        out.extend_from_slice(&message(b'Z', b"I"));
-        out
-    }
-
-    /// A `RowDescription` with a single `int4` column, one `DataRow` holding
-    /// `1`, a `CommandComplete`, and `ReadyForQuery`.
-    fn row_reply() -> Vec<u8> {
-        let mut description = Vec::new();
-        description.extend_from_slice(&1i16.to_be_bytes()); // one column
-        description.extend_from_slice(b"spec_hash\0");
-        description.extend_from_slice(&0i32.to_be_bytes()); // table oid
-        description.extend_from_slice(&0i16.to_be_bytes()); // column number
-        description.extend_from_slice(&23i32.to_be_bytes()); // int4
-        description.extend_from_slice(&4i16.to_be_bytes()); // type size
-        description.extend_from_slice(&(-1i32).to_be_bytes()); // type modifier
-        description.extend_from_slice(&0i16.to_be_bytes()); // text format
-
-        let mut data = Vec::new();
-        data.extend_from_slice(&1i16.to_be_bytes()); // one column
-        data.extend_from_slice(&1i32.to_be_bytes()); // one byte of value
-        data.extend_from_slice(b"1");
-
-        let mut out = message(b'T', &description);
-        out.extend_from_slice(&message(b'D', &data));
-        out.extend_from_slice(&message(b'C', b"SELECT 1\0"));
-        out.extend_from_slice(&message(b'Z', b"I"));
-        out
-    }
-
-    /// An `ErrorResponse` for a missing table, followed by `ReadyForQuery`.
-    fn error_reply() -> Vec<u8> {
-        let mut out = message(b'E', b"SERROR\0C42P01\0Mrelation does not exist\0\0");
-        out.extend_from_slice(&message(b'Z', b"I"));
-        out
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
+    #[cfg(test)]
+    pub(crate) mod fake_pg;
+
     use std::fs::File;
 
     use compute_api::spec::{DatabricksSettings, PgComputeTlsSettings};
@@ -3335,10 +3165,9 @@ pub(crate) mod tests {
 
         match ParsedSpec::try_from(spec.clone()) {
             Ok(_p) => panic!("Failed to detect duplicate entry"),
-            Err(e) => assert!(
-                e.to_string()
-                    .starts_with("duplicate entry in safekeeper_connstrings:")
-            ),
+            Err(e) => assert!(e
+                .to_string()
+                .starts_with("duplicate entry in safekeeper_connstrings:")),
         };
     }
 
@@ -3684,6 +3513,12 @@ pub(crate) mod tests {
         spec
     }
 
+    fn spec_with_ddl_hash_static(static_hash: &str) -> ComputeSpec {
+        let mut spec = ComputeSpec::default();
+        spec.ddl_hash_static = Some(static_hash.to_string());
+        spec
+    }
+
     fn parsed_spec(spec: ComputeSpec) -> ParsedSpec {
         ParsedSpec {
             spec,
@@ -3784,130 +3619,8 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn record_applied_spec_hash_writes_the_hash() {
-        let server = fake_pg::FakePostgres::start(fake_pg::QueryReply::NoRows);
-        let node = test_node(test_params_with_port(server.port()));
-        let runtime = test_runtime();
-        let _entered = runtime.enter();
 
-        node.record_applied_spec_hash(&tokio_conn_conf(server.port()), "abc'123")
-            .expect("recording the hash must succeed");
-    }
-
-    #[test]
-    fn record_applied_spec_hash_fails_when_the_insert_fails() {
-        let server = fake_pg::FakePostgres::start(fake_pg::QueryReply::ErrorOnLaterQueries);
-        let node = test_node(test_params_with_port(server.port()));
-        let runtime = test_runtime();
-        let _entered = runtime.enter();
-
-        let err = node
-            .record_applied_spec_hash(&tokio_conn_conf(server.port()), "abc")
-            .expect_err("a failing insert must be reported");
-
-        assert!(
-            format!("{err:#}").contains("failed to insert ddl_hash"),
-            "unexpected error: {err:#}"
-        );
-    }
-
-    #[test]
-    fn record_applied_spec_hash_fails_when_postgres_is_unreachable() {
-        let node = test_node(test_params());
-        let runtime = test_runtime();
-        let _entered = runtime.enter();
-
-        node.record_applied_spec_hash(&tokio_conn_conf(1), "abc")
-            .expect_err("an unreachable Postgres must be reported");
-    }
-
-    /// Lets the runtime poll the connection task that the ddl_hash helpers spawn,
-    /// so that it observes the dropped connection before the runtime is dropped.
-    fn wait_for_spawned_connection_tasks(runtime: &tokio::runtime::Runtime) {
-        runtime.block_on(async {
-            for _ in 0..10 {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        });
-    }
-
-    #[test]
-    fn check_and_skip_apply_spec_sql_survives_a_hung_up_connection() {
-        let server = fake_pg::FakePostgres::start(fake_pg::QueryReply::CloseAfterFirstQuery);
-        let node = test_node(test_params_with_port(server.port()));
-        let runtime = test_runtime();
-        let _entered = runtime.enter();
-
-        // The query is answered before the server hangs up, so the check still
-        // reports "not recorded" instead of failing.
-        let skipped = node
-            .check_and_skip_apply_spec_sql(
-                &spec_with_ddl_hash("abc"),
-                &tokio_conn_conf(server.port()),
-            )
-            .expect("a check must not fail when the connection is dropped afterwards");
-
-        assert!(!skipped, "an unanswered check must not skip apply_spec_sql");
-
-        wait_for_spawned_connection_tasks(&runtime);
-    }
-
-    #[test]
-    fn record_applied_spec_hash_reports_a_hung_up_connection() {
-        let server = fake_pg::FakePostgres::start(fake_pg::QueryReply::CloseAfterFirstQuery);
-        let node = test_node(test_params_with_port(server.port()));
-        let runtime = test_runtime();
-        let _entered = runtime.enter();
-
-        // The server answers the first statement and then hangs up, so the second
-        // one fails instead of recording the hash.
-        let err = node
-            .record_applied_spec_hash(&tokio_conn_conf(server.port()), "abc")
-            .expect_err("recording the hash must fail once the connection is gone");
-
-        assert!(
-            format!("{err:#}").contains("failed to insert ddl_hash"),
-            "unexpected error: {err:#}"
-        );
-
-        wait_for_spawned_connection_tasks(&runtime);
-    }
-
-    #[test]
-    fn reconfigure_reports_an_error_when_pgdata_is_missing() {
-        // A non-existent `pgdata` makes writing `postgresql.conf` fail, so
-        // `reconfigure()` returns an error before it would need `pg_ctl` or a
-        // running Postgres. The runtime polls the pooler reconcile task that
-        // `reconfigure()` spawns before it fails, so the whole unit is exercised.
-        let runtime = test_runtime();
-        let _entered = runtime.enter();
-
-        let pgdata = format!(
-            "/tmp/compute-tools-test-{}/missing-pgdata",
-            std::process::id()
-        );
-        let mut params = test_params();
-        params.pgdata = pgdata.clone();
-        let node = test_node(params);
-        node.state.lock().unwrap().pspec = Some(parsed_spec(ComputeSpec::default()));
-
-        let err = node
-            .reconfigure()
-            .expect_err("reconfigure must fail when pgdata does not exist");
-
-        assert!(!Path::new(&pgdata).exists());
-        assert!(
-            format!("{err:#}").contains("No such file or directory"),
-            "unexpected error: {err:#}"
-        );
-
-        // Give the worker thread time to run the spawned reconcile task before
-        // the runtime is dropped (dropping it would cancel the task unpolled).
-        runtime.block_on(async {
-            for _ in 0..10 {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        });
-    }
+    #[cfg(test)]
+    #[path = "compute_static_ddl_tests.rs"]
+    mod static_ddl_tests;
 }

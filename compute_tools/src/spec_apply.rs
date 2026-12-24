@@ -9,25 +9,40 @@ use compute_api::responses::ComputeStatus;
 use compute_api::spec::{ComputeAudit, ComputeSpec, Database, PgIdent, Role};
 use futures::future::join_all;
 use tokio::sync::RwLock;
-use tokio_postgres::Client;
 use tokio_postgres::error::SqlState;
-use tracing::{Instrument, debug, error, info, info_span, instrument, warn};
+use tokio_postgres::Client;
+use tracing::{debug, error, info, info_span, instrument, warn, Instrument};
 
-use crate::compute::{ComputeNode, ComputeNodeParams, ComputeState, create_databricks_roles};
+use crate::compute::{create_databricks_roles, ComputeNode, ComputeNodeParams, ComputeState};
 use crate::hadron_metrics::COMPUTE_CONFIGURE_STATEMENT_TIMEOUT_ERRORS;
 use crate::pg_helpers::{
-    DatabaseExt, Escaping, GenericOptionsSearch, RoleExt, get_existing_dbs_async,
-    get_existing_roles_async,
+    get_existing_dbs_async, get_existing_roles_async, DatabaseExt, Escaping, GenericOptionsSearch,
+    RoleExt,
 };
 use crate::spec_apply::ApplySpecPhase::{
-    AddDatabricksGrants, AlterDatabricksRoles, CreateAndAlterDatabases, CreateAndAlterRoles,
-    CreateAvailabilityCheck, CreateDatabricksMisc, CreateDatabricksRoles, CreatePgauditExtension,
-    CreatePgauditlogtofileExtension, CreatePrivilegedRole, CreateSchemaNeon,
-    DisablePostgresDBPgAudit, DropInvalidDatabases, DropRoles, FinalizeDropLogicalSubscriptions,
-    HandleDatabricksAuthExtension, HandleNeonExtension, HandleOtherExtensions,
-    RenameAndDeleteDatabases, RenameRoles, RunInEachDatabase,
     // 方案A merged phases
-    CreateAndAlterAllRoles, SetupDatabasesAndSchema, SetupExtensionsGrantsMisc,
+    CreateAndAlterAllRoles,
+    CreateAndAlterDatabases,
+    // 静态/动态拆分：只跑动态 delta
+    CreateAndAlterDynamicRoles,
+    CreateAndAlterRoles,
+    CreateAvailabilityCheck,
+    CreatePgauditExtension,
+    CreatePgauditlogtofileExtension,
+    CreatePrivilegedRole,
+    CreateSchemaNeon,
+    DisablePostgresDBPgAudit,
+    DropInvalidDatabases,
+    DropRoles,
+    FinalizeDropLogicalSubscriptions,
+    HandleNeonExtension,
+    HandleOtherExtensions,
+    RenameAndDeleteDatabases,
+    RenameRoles,
+    RunInEachDatabase,
+    SetupDatabasesAndSchema,
+    SetupDatabasesOnly,
+    SetupExtensionsGrantsMisc,
 };
 use crate::spec_apply::PerDatabasePhase::{
     ChangeSchemaPerms, DeleteDBRoleReferences, DropLogicalSubscriptions,
@@ -45,7 +60,33 @@ impl ComputeNode {
         conf: Arc<tokio_postgres::Config>,
         concurrency: usize,
     ) -> Result<()> {
-        info!("Applying config with max {} concurrency", concurrency);
+        self.apply_spec_sql_inner(spec, conf, concurrency, false)
+    }
+
+    /// 只执行动态 DDL delta：rename bootstrap DB、用户角色/密码、owner、grant、
+    /// public schema owner。静态 DDL（cloud_admin/neon schema/extension/health_check/
+    /// default grants 等）必须已由模板 compute 预应用。
+    #[instrument(skip_all)]
+    pub fn apply_spec_sql_dynamic(
+        &self,
+        spec: Arc<ComputeSpec>,
+        conf: Arc<tokio_postgres::Config>,
+        concurrency: usize,
+    ) -> Result<()> {
+        self.apply_spec_sql_inner(spec, conf, concurrency, true)
+    }
+
+    fn apply_spec_sql_inner(
+        &self,
+        spec: Arc<ComputeSpec>,
+        conf: Arc<tokio_postgres::Config>,
+        concurrency: usize,
+        dynamic_only: bool,
+    ) -> Result<()> {
+        info!(
+            "Applying config with max {} concurrency (dynamic_only={})",
+            concurrency, dynamic_only
+        );
         debug!("Config: {:?}", spec);
 
         let rt = tokio::runtime::Handle::current();
@@ -78,7 +119,7 @@ impl ComputeNode {
             //
             let mut drop_subscriptions_done = false;
 
-            if spec.drop_subscriptions_before_start {
+            if !dynamic_only && spec.drop_subscriptions_before_start {
                 let timeline_id = self.get_timeline_id().context("timeline_id must be set")?;
 
                 info!("Checking if drop subscription operation was already performed for timeline_id: {}", timeline_id);
@@ -191,23 +232,33 @@ impl ComputeNode {
                 };
             }
 
-            let phases = if self.params.lakebase_mode {
+            let phases = if dynamic_only {
+                // 静态 phase 已由模板预应用；与 lakebase_mode 无关，始终只跑动态 delta。
+                // CreatePrivilegedRole 必须保留：模板只建了 initdb superuser，
+                // neon_superuser/databricks_superuser 仍要由 compute 按运行时角色名创建，
+                // 否则 CreateAndAlterDynamicRoles 会报 role does not exist。该 phase 幂等。
                 vec![
-                // 方案A：合并 phase——9 个连续 phase 合并为 2 个 composite phase
-                // 减少 apply_operations 调用次数（get_operations + join_all + debug per phase）
-                CreateAndAlterAllRoles,
-                SetupDatabasesAndSchema,
-            ]
+                    CreatePrivilegedRole,
+                    CreateAndAlterDynamicRoles,
+                    SetupDatabasesOnly,
+                ]
+            } else if self.params.lakebase_mode {
+                vec![
+                    // 方案A：合并 phase——9 个连续 phase 合并为 2 个 composite phase
+                    // 减少 apply_operations 调用次数（get_operations + join_all + debug per phase）
+                    CreateAndAlterAllRoles,
+                    SetupDatabasesAndSchema,
+                ]
             } else {
                 vec![
                     CreatePrivilegedRole,
-                DropInvalidDatabases,
-                RenameRoles,
-                CreateAndAlterRoles,
-                RenameAndDeleteDatabases,
-                CreateAndAlterDatabases,
-                CreateSchemaNeon,
-            ]
+                    DropInvalidDatabases,
+                    RenameRoles,
+                    CreateAndAlterRoles,
+                    RenameAndDeleteDatabases,
+                    CreateAndAlterDatabases,
+                    CreateSchemaNeon,
+                ]
             };
 
             for phase in phases {
@@ -257,7 +308,7 @@ impl ComputeNode {
                         ChangeSchemaPerms,
                     ];
 
-                    if spec.drop_subscriptions_before_start && !drop_subscriptions_done {
+                    if !dynamic_only && spec.drop_subscriptions_before_start && !drop_subscriptions_done {
                         info!("Adding DropLogicalSubscriptions phase because drop_subscriptions_before_start is set");
                         phases.push(DropLogicalSubscriptions);
                     }
@@ -283,7 +334,11 @@ impl ComputeNode {
                 handle.await??;
             }
 
-            let mut phases = if self.params.lakebase_mode {
+            let mut phases = if dynamic_only {
+                // 模板预应用 neon/schema/health_check/default grants；pg_stat_statements
+                // 的 .so 只在 compute 镜像里，必须由动态 delta 创建。
+                vec![HandleOtherExtensions]
+            } else if self.params.lakebase_mode {
                 vec![
                 // 方案A：合并 phase——7 个连续 phase 合并为 1 个 composite phase
                 SetupExtensionsGrantsMisc,
@@ -298,25 +353,27 @@ impl ComputeNode {
             };
 
             // This step depends on CreateSchemaNeon
-            if spec.drop_subscriptions_before_start && !drop_subscriptions_done {
+            if !dynamic_only && spec.drop_subscriptions_before_start && !drop_subscriptions_done {
                 info!("Adding FinalizeDropLogicalSubscriptions phase because drop_subscriptions_before_start is set");
                 phases.push(FinalizeDropLogicalSubscriptions);
             }
 
             // Keep DisablePostgresDBPgAudit phase at the end,
             // so that all config operations are audit logged.
-            match spec.audit_log_level
-            {
-                ComputeAudit::Hipaa | ComputeAudit::Extended | ComputeAudit::Full => {
-                    phases.push(CreatePgauditExtension);
-                    phases.push(CreatePgauditlogtofileExtension);
-                    phases.push(DisablePostgresDBPgAudit);
+            if !dynamic_only {
+                match spec.audit_log_level
+                {
+                    ComputeAudit::Hipaa | ComputeAudit::Extended | ComputeAudit::Full => {
+                        phases.push(CreatePgauditExtension);
+                        phases.push(CreatePgauditlogtofileExtension);
+                        phases.push(DisablePostgresDBPgAudit);
+                    }
+                    ComputeAudit::Log | ComputeAudit::Base => {
+                        phases.push(CreatePgauditExtension);
+                        phases.push(DisablePostgresDBPgAudit);
+                    }
+                    ComputeAudit::Disabled => {}
                 }
-                ComputeAudit::Log | ComputeAudit::Base => {
-                    phases.push(CreatePgauditExtension);
-                    phases.push(DisablePostgresDBPgAudit);
-                }
-                ComputeAudit::Disabled => {}
             }
 
             for phase in phases {
@@ -533,9 +590,12 @@ pub enum ApplySpecPhase {
     FinalizeDropLogicalSubscriptions,
     // 方案A：合并 phase 变体——将多个连续 phase 的 operations 合并到单次 apply_operations 调用
     // 减少 phase 循环框架开销（get_operations + join_all + debug logging per phase）
-    CreateAndAlterAllRoles,        // = CreatePrivilegedRole + CreateDatabricksRoles + AlterDatabricksRoles + DropInvalidDatabases + RenameRoles + CreateAndAlterRoles
-    SetupDatabasesAndSchema,      // = RenameAndDeleteDatabases + CreateAndAlterDatabases + CreateSchemaNeon
-    SetupExtensionsGrantsMisc,    // = HandleOtherExtensions + HandleNeonExtension + HandleDatabricksAuthExtension + CreateAvailabilityCheck + DropRoles + AddDatabricksGrants + CreateDatabricksMisc
+    CreateAndAlterAllRoles, // = CreatePrivilegedRole + CreateDatabricksRoles + AlterDatabricksRoles + DropInvalidDatabases + RenameRoles + CreateAndAlterRoles
+    SetupDatabasesAndSchema, // = RenameAndDeleteDatabases + CreateAndAlterDatabases + CreateSchemaNeon
+    SetupExtensionsGrantsMisc, // = HandleOtherExtensions + HandleNeonExtension + HandleDatabricksAuthExtension + CreateAvailabilityCheck + DropRoles + AddDatabricksGrants + CreateDatabricksMisc
+    // 静态/动态拆分：只跑动态 delta
+    CreateAndAlterDynamicRoles, // = CreateAndAlterRoles（用户角色/密码；静态角色由模板预应用）
+    SetupDatabasesOnly, // = RenameAndDeleteDatabases + CreateAndAlterDatabases（不含 CreateSchemaNeon）
 }
 
 pub struct Operation {
@@ -944,6 +1004,45 @@ async fn get_operations<'a>(
                         } else {
                             None
                         }
+                    } else if databases.remove(utils::LAKEBASE_BOOTSTRAP_DB).is_some() {
+                        // The split initdb template ships an empty bootstrap DB.
+                        // Rename it instead of copying template1 (~7 MB of WAL).
+                        databases.insert(db.name.clone(), db.clone());
+
+                        Some(vec![
+                            Operation {
+                                query: format!(
+                                    "ALTER DATABASE {} RENAME TO {}",
+                                    utils::LAKEBASE_BOOTSTRAP_DB.to_string().pg_quote(),
+                                    db.name.pg_quote(),
+                                ),
+                                comment: Some(format!(
+                                    "renaming bootstrap database to {}",
+                                    db.name
+                                )),
+                            },
+                            Operation {
+                                query: format!(
+                                    "ALTER DATABASE {} OWNER TO {}",
+                                    db.name.pg_quote(),
+                                    db.owner.pg_quote()
+                                ),
+                                comment: Some(format!(
+                                    "changing database owner of database {} to {}",
+                                    db.name, db.owner
+                                )),
+                            },
+                            Operation {
+                                // ALL PRIVILEGES grants CREATE, CONNECT, and TEMPORARY on the database
+                                // (see https://www.postgresql.org/docs/current/ddl-priv.html)
+                                query: format!(
+                                    "GRANT ALL PRIVILEGES ON DATABASE {} TO {}",
+                                    db.name.pg_quote(),
+                                    params.privileged_role_name
+                                ),
+                                comment: None,
+                            },
+                        ])
                     } else {
                         databases.insert(db.name.clone(), db.clone());
 
@@ -1197,7 +1296,9 @@ async fn get_operations<'a>(
             let operations = vec![
                 Operation {
                     query: String::from("CREATE EXTENSION IF NOT EXISTS databricks_auth"),
-                    comment: Some(String::from("creating databricks_auth extension if not exists")),
+                    comment: Some(String::from(
+                        "creating databricks_auth extension if not exists",
+                    )),
                 },
                 Operation {
                     query: String::from("GRANT SELECT ON databricks_auth_metrics TO pg_monitor"),
@@ -1234,21 +1335,19 @@ async fn get_operations<'a>(
         // 方案F：将 5 条独立 GRANT 合并为单条多语句，减少 PG parse/plan/transaction 开销。
         // 实测逐条 5 条 GRANT = 13ms，合并为 1 条 = ~2ms。
         ApplySpecPhase::AddDatabricksGrants => {
-            let operations = vec![
-                Operation {
-                    query: String::from(
-                        "GRANT USAGE ON SCHEMA neon TO databricks_monitor; \
+            let operations = vec![Operation {
+                query: String::from(
+                    "GRANT USAGE ON SCHEMA neon TO databricks_monitor; \
                          GRANT SELECT, INSERT, UPDATE ON health_check TO databricks_monitor; \
                          GRANT EXECUTE ON FUNCTION pg_ls_dir(text) TO databricks_monitor; \
                          GRANT SELECT ON neon.neon_perf_counters TO databricks_monitor; \
                          GRANT EXECUTE ON FUNCTION neon.get_perf_counters() TO databricks_monitor",
-                    ),
-                    comment: Some(String::from(
-                        "Batch grants: neon schema usage, health_check probes, \
+                ),
+                comment: Some(String::from(
+                    "Batch grants: neon schema usage, health_check probes, \
                          pg_ls_dir, neon_perf_counters, get_perf_counters",
-                    )),
-                },
-            ]
+                )),
+            }]
             .into_iter();
 
             Ok(Box::new(operations))
@@ -1306,6 +1405,29 @@ async fn get_operations<'a>(
                 ApplySpecPhase::DropRoles,
                 ApplySpecPhase::AddDatabricksGrants,
                 ApplySpecPhase::CreateDatabricksMisc,
+            ] {
+                let ops = Box::pin(get_operations(params, spec, ctx, jwks_roles, &sub)).await?;
+                all_ops.extend(ops);
+            }
+            Ok(Box::new(all_ops.into_iter()))
+        }
+        ApplySpecPhase::CreateAndAlterDynamicRoles => {
+            // 静态角色（cloud_admin/databricks）由模板预应用；这里只建/改用户角色和密码。
+            Box::pin(get_operations(
+                params,
+                spec,
+                ctx,
+                jwks_roles,
+                &ApplySpecPhase::CreateAndAlterRoles,
+            ))
+            .await
+        }
+        ApplySpecPhase::SetupDatabasesOnly => {
+            // 不含 CreateSchemaNeon（静态）；只做 rename/owner/grant。
+            let mut all_ops = Vec::new();
+            for sub in [
+                ApplySpecPhase::RenameAndDeleteDatabases,
+                ApplySpecPhase::CreateAndAlterDatabases,
             ] {
                 let ops = Box::pin(get_operations(params, spec, ctx, jwks_roles, &sub)).await?;
                 all_ops.extend(ops);
@@ -1995,4 +2117,9 @@ mod tests {
             "DropLogicalSubscriptions"
         );
     }
+
+
+    #[cfg(test)]
+    #[path = "spec_apply_coverage_tests.rs"]
+    mod coverage_tests;
 }

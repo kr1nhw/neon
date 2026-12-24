@@ -664,7 +664,7 @@ mod tests {
     use compute_api::spec::PgComputeTlsSettings;
 
     use super::*;
-    use crate::compute::fake_pg;
+    use crate::compute::tests::fake_pg;
 
     fn option(name: &str, value: Option<&str>, vartype: &str) -> GenericOption {
         GenericOption {
