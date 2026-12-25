@@ -76,10 +76,27 @@ pub(crate) struct ProxyPassthrough<S> {
     pub(crate) _req: NumConnectionRequestsGuard<'static>,
     pub(crate) _conn: NumClientConnectionsGuard<'static>,
     pub(crate) _db_conn: NumDbConnectionsGuard<'static>,
+    /// 连接配额租约：随转发任务存活，撤销信号（epoch 变化/租约到期）时关闭前端连接。
+    pub(crate) conn_quota: Option<crate::admission::conn_quota::ConnQuotaLease>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> ProxyPassthrough<S> {
     pub(crate) async fn proxy_pass(self) -> Result<(), ErrorSource> {
-        proxy_pass(self.client, self.compute, self.aux, self.private_link_id).await
+        let lease = self.conn_quota;
+        let pass = proxy_pass(self.client, self.compute, self.aux, self.private_link_id);
+        match lease {
+            None => pass.await,
+            Some(lease) => {
+                let mut revoked = lease.revoked();
+                if *revoked.borrow() {
+                    return Ok(());
+                }
+                tokio::select! {
+                    result = pass => result,
+                    _ = revoked.changed() => Ok(()),
+                }
+            }
+        }
     }
 }
+

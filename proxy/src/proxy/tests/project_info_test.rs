@@ -42,6 +42,7 @@ fn cache_options(size: u64, max_roles: u64) -> ProjectInfoCacheOptions {
         max_roles,
         ttl: Duration::from_secs(60),
         gc_interval: Duration::from_secs(600),
+        auth_guard_ttl: None,
     }
 }
 
@@ -309,4 +310,35 @@ fn wire_auth_guard_and_project_id_reach_runtime_access_control() {
     };
     assert_eq!(cached.policies.auth_guard, Some(policy));
     assert_eq!(cached.project_id, Some(ProjectIdInt::from(&project)));
+}
+
+/// #47：`ProjectInfoCacheOptions::parse` 遇到未知键只告警并保留默认值，不让整串解析失败。
+///
+/// 回滚是配置类变更最需要的一次操作：部署侧显式传参或共用 values 会把新版本的选项串原样带到
+/// 回滚目标上，回滚目标的镜像不认识其中新增的键——整串解析失败会把启动和回滚一起挡掉。
+#[test]
+#[tracing_test::traced_test]
+fn unknown_cache_option_key_is_warned_and_keeps_defaults() {
+    let opts: ProjectInfoCacheOptions = "size=10,ttl=4m,max_roles=3,gc_interval=60m,future_knob=on"
+        .parse()
+        .expect("an unknown key must not fail the whole option string");
+
+    // 已识别的键照常生效。
+    assert_eq!(opts.size, 10);
+    assert_eq!(opts.ttl, Duration::from_secs(240));
+    assert_eq!(opts.max_roles, 3);
+    assert_eq!(opts.gc_interval, Duration::from_secs(3600));
+    // 未知键不影响其余键的默认值。
+    assert_eq!(opts.auth_guard_ttl, Some(Duration::from_secs(60)));
+
+    logs_assert(|lines: &[&str]| {
+        assert!(
+            lines.iter().any(
+                |line| line.contains("project_info_cache_options_unknown_key")
+                    && line.contains("key=\"future_knob\"")
+            ),
+            "the unknown key must be warned with its name: {lines:?}"
+        );
+        Ok(())
+    });
 }

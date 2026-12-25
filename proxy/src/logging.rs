@@ -1,5 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+#[cfg(test)]
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::{env, io};
 
@@ -163,20 +165,34 @@ where
     Some(file_layer)
 }
 
-/// 准入结构化事件：15 字段白名单，字段名与计划逐字一致。
+/// 准入结构化事件：20 字段白名单，字段名与计划逐字一致。
 ///
-/// 拒绝/降级/对账三类事件共用同一组字段；末尾的 `entry`（准入入口）与 `startup_role`
-/// （启动报文自报用户名，仅审计）为逐入口区分与排查追加的字段。`event` 取值见
-/// [`crate::admission::AdmissionEventKind`]。字段里不含口令、SQL 与连接串，
-/// `src_ip`/`role`/`startup_role` 只进日志、不进任何指标标签。
+/// 拒绝/降级/对账三类事件共用同一组字段；`entry`（准入入口）与 `startup_role`
+/// （启动报文自报用户名，仅审计）为逐入口区分与排查追加的字段，末尾的 `db_scope_known`
+/// （库实例是否已确定）与 `handshake_stage`（握手预算拒绝所在阶段）是可观测颗粒度的补充，
+/// 只进日志、不进指标标签。连接配额拒绝追加 `conn_quota_reason`/`queue_wait_ms`/`active_limit`
+/// 三列（非连接配额事件落 `-`）。`event` 取值见 [`crate::admission::AdmissionEventKind`]。
+/// 字段里不含口令、SQL 与连接串，`src_ip`/`role`/`startup_role` 只进日志、不进任何指标标签。
 pub(crate) fn log_admission_event(
-    gate: crate::admission::Gate,
+    stage: crate::admission::AdmissionStage,
+    event: crate::admission::AdmissionEvent,
+) {
+    log_admission_event_with_label(stage.as_str(), event);
+}
+
+/// 同上，但 `admission_stage` 列取调用方给的取值（连接配额拒绝用 `conn_quota`）。
+pub(crate) fn log_admission_event_with_label(
+    layer_label: &'static str,
     event: crate::admission::AdmissionEvent,
 ) {
     let ts = humantime::format_rfc3339_millis(std::time::SystemTime::now()).to_string();
-    // `render` 按值消费事件，`fields()` 取到的是补齐前的原事件（ts/gate 两列仍是空串），
+    // `render` 按值消费事件，`fields()` 取到的是补齐前的原事件（ts/admission_stage 两列仍是空串），
     // 所以这两列直接用本函数的取值落 trace，保证与 `rendered` 单串同源（的必填字段）。
-    let rendered = event.clone().render(gate, &ts);
+    let rendered = event
+        .clone()
+        .render_with_layer(layer_label, &ts);
+    #[cfg(test)]
+    record_admission_event_for_test(&rendered);
     let f = event.fields();
     tracing::info!(
         target: "admission",
@@ -186,7 +202,7 @@ pub(crate) fn log_admission_event(
         endpoint = %f[3].1,
         role = %f[4].1,
         src_ip = %f[5].1,
-        gate = %gate.as_str(),
+        admission_stage = %layer_label,
         reason = %f[7].1,
         active = %f[8].1,
         limit = %f[9].1,
@@ -195,6 +211,11 @@ pub(crate) fn log_admission_event(
         event = %f[12].1,
         entry = %f[13].1,
         startup_role = %f[14].1,
+        db_scope_known = %f[15].1,
+        handshake_stage = %f[16].1,
+        conn_quota_reason = %f[17].1,
+        queue_wait_ms = %f[18].1,
+        active_limit = %f[19].1,
         rendered = %rendered,
         "admission event"
     );
@@ -978,6 +999,39 @@ impl ExtractedSpanFields {
     }
 }
 
+/// 测试构建里记录最近渲染的准入事件行：结构化事件的 `target` 是 `"admission"`，
+/// `tracing_test` 的默认过滤器（只放行 crate 名下的目标）会把它丢掉，用例因此改为读这里记录的
+/// 同一份渲染结果——断言的就是生产路径真正落盘的行。
+#[cfg(test)]
+static ADMISSION_EVENTS: std::sync::Mutex<VecDeque<String>> =
+    std::sync::Mutex::new(VecDeque::new());
+
+/// 已渲染准入事件的保留条数：足够覆盖一个用例从驱动到读取之间其它用例产生的行。
+#[cfg(test)]
+const ADMISSION_EVENT_RETAINED: usize = 256;
+
+#[cfg(test)]
+fn record_admission_event_for_test(rendered: &str) {
+    let mut events = ADMISSION_EVENTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if events.len() >= ADMISSION_EVENT_RETAINED {
+        events.pop_front();
+    }
+    events.push_back(rendered.to_owned());
+}
+
+/// 最近渲染的准入事件行（仅测试构建；按 `request_id` 找到属于本用例的那一条）。
+#[cfg(test)]
+pub(crate) fn admission_events_for_test() -> Vec<String> {
+    ADMISSION_EVENTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex, MutexGuard};
@@ -1019,12 +1073,12 @@ mod tests {
         }
     }
 
-    /// 15 字段里的 `ts`/`gate` 由 `render` 补齐，落 trace 的取值不得是空串。
+    /// 20 字段里的 `ts`/`admission_stage` 由 `render` 补齐，落 trace 的取值不得是空串。
     ///
     /// 回归点：`log_admission_event` 先 `render`（消费 clone）再取原事件 `fields()` 时，
-    /// `ts` 与 `gate` 两列恒为空，按 `gate` 过滤/聚合的看板与告警失效。
+    /// `ts` 与 `admission_stage` 两列恒为空，按 `admission_stage` 过滤/聚合的看板与告警失效。
     #[test]
-    fn admission_event_logs_ts_and_gate() {
+    fn admission_event_logs_ts_and_admission_stage() {
         let clock = Arc::new(TestClock {
             current_time: Mutex::new(Utc::now()),
         });
@@ -1034,7 +1088,7 @@ mod tests {
         let registry = tracing_subscriber::Registry::default().with(log_layer);
         tracing::subscriber::with_default(registry, || {
             log_admission_event(
-                crate::admission::Gate::Unauth,
+                crate::admission::AdmissionStage::Unauth,
                 crate::admission::AdmissionEvent::reject(
                     "req-1",
                     "db-42",
@@ -1060,10 +1114,18 @@ mod tests {
         let fields = &actual["fields"];
 
         assert_eq!(
-            fields["gate"], "unauth",
-            "gate must be the backfilled value: {fields}"
+            fields["admission_stage"], "unauth",
+            "admission_stage must be the backfilled value: {fields}"
         );
         assert_eq!(fields["event"], "reject", "{fields}");
+        assert_eq!(
+            fields["db_scope_known"], "false",
+            "the label-less db-scope flag must reach the trace: {fields}"
+        );
+        assert_eq!(
+            fields["handshake_stage"], "-",
+            "non-handshake rejections keep the stage placeholder: {fields}"
+        );
         let ts = fields["ts"].as_str().expect("ts is a string field");
         assert!(!ts.is_empty(), "ts must not be empty: {fields}");
         humantime::parse_rfc3339(ts).expect("ts must be an rfc3339 timestamp");
@@ -1071,7 +1133,7 @@ mod tests {
             fields["rendered"]
                 .as_str()
                 .expect("rendered is a string field")
-                .contains("gate=unauth"),
+                .contains("admission_stage=unauth"),
             "{fields}"
         );
     }

@@ -153,6 +153,8 @@ pub(crate) async fn serve_websocket(
         endpoint_rate_limiter,
         conn_gauge,
         cancellations,
+        // websocket 连接在建连时已由 HTTP 侧完成鉴权，不占进程级未认证并发额度。
+        None,
     ))
     .await;
 

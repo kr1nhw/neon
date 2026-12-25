@@ -3,8 +3,13 @@
 
 mod admission_entry_test;
 mod admission_gates_test;
+mod admission_runtime_tuning_test;
+mod auth_guard_snapshot_test;
 mod auth_stage_budget_test;
 mod console_redirect_failure_test;
+mod conn_quota_entry_test;
+mod conn_quota_receipt_test;
+mod contract_fixture_hash_test;
 mod contract_fixture_test;
 mod handshake_budget_test;
 mod handshake_reject_budget_test;
@@ -13,6 +18,7 @@ mod project_info_test;
 mod read_only_test;
 mod redis_cluster_test;
 mod tls_resumption_test;
+mod unauth_global_test;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -624,6 +630,67 @@ async fn wake_compute_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
     static LOCK: once_cell::sync::Lazy<tokio::sync::Mutex<()>> =
         once_cell::sync::Lazy::new(|| tokio::sync::Mutex::new(()));
     LOCK.lock().await
+}
+
+/// `admission_short_circuit_enabled{scopes="1"|"2"}` 的用例串行锁（全二进制一把）。
+///
+/// 这对 gauge 是进程级单例，写它的是「落一次运行参数快照」的路径（含 1s 轮询循环），读它的是
+/// 短路开关的断言。读写方都先取这把锁，断言才只可能由被测代码满足——否则一个并发用例在断言
+/// 之间把开关写成 0/1，用例会随机变红。锁放在父模块里，同一测试二进制的各用例文件共用一把。
+pub(super) async fn short_circuit_gauge_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: once_cell::sync::Lazy<tokio::sync::Mutex<()>> =
+        once_cell::sync::Lazy::new(|| tokio::sync::Mutex::new(()));
+    LOCK.lock().await
+}
+
+/// 测试用 `NeonControlPlaneClient`：`locks` 与 `wake_compute` 限速器只是构造所需（访问控制查询
+/// 与 console 入口都不经它们），这里给一份不与其它用例共享的配置。
+///
+/// `api_url` 指向用例自己的控制面替身或一个不可达端口；HTTP 客户端没有重试放大，不可达时
+/// 一次请求就失败，用例不会停在重试等待上。
+pub(super) fn leaked_control_plane_client(
+    caches: &'static crate::control_plane::caches::ApiCaches,
+    api_url: crate::url::ApiUrl,
+) -> crate::control_plane::client::cplane_proxy_v1::NeonControlPlaneClient {
+    use crate::control_plane::locks::ApiLocks;
+    use crate::http::Endpoint;
+    use crate::rate_limiter::{
+        RateBucketInfo, RateLimitAlgorithm, RateLimiterConfig, WakeComputeRateLimiter,
+    };
+    use crate::types::EndpointCacheKey;
+
+    let locks: &'static ApiLocks<EndpointCacheKey> = Box::leak(Box::new(ApiLocks::new(
+        "test_control_plane_api_lock",
+        RateLimiterConfig {
+            algorithm: RateLimitAlgorithm::Fixed,
+            initial_limit: 1024,
+        },
+        2,
+        Duration::from_secs(1),
+        Duration::from_secs(60),
+        &crate::metrics::Metrics::get().wake_compute_lock,
+    )));
+    // 显式绕开代理与重试：用例的目标是 127.0.0.1（替身或不可达端口），环境里的
+    // `HTTP(S)_PROXY` 不能把请求转走，失败也必须一次就到。
+    let http = reqwest_middleware::ClientBuilder::new(
+        reqwest::ClientBuilder::new()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("the test http client must build"),
+    )
+    .build();
+    let endpoint = Endpoint::new(api_url.clone(), http);
+    crate::control_plane::client::cplane_proxy_v1::NeonControlPlaneClient::new(
+        endpoint.clone(),
+        endpoint,
+        Arc::<str>::from("test-control-plane-token"),
+        caches,
+        locks,
+        Arc::new(WakeComputeRateLimiter::new(
+            RateBucketInfo::DEFAULT_SET.to_vec(),
+        )),
+    )
 }
 
 fn admission_config(

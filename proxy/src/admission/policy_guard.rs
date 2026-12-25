@@ -13,13 +13,16 @@ use crate::admission::AuthGuardConfig;
 use crate::control_plane::messages::AuthGuardPolicy;
 
 /// 七个字段的允许区间（与配置中心键的区间一致，单位见字段名）。
-const PER_IP_RANGE: (u64, u64) = (1, 100);
-const PER_DB_USER_RANGE: (u64, u64) = (1, 200);
-const PER_DB_RANGE: (u64, u64) = (10, 5000);
-const BACKOFF_BASE_RANGE: (u64, u64) = (10, 1000);
-const BACKOFF_MAX_RANGE: (u64, u64) = (100, 10_000);
-const BACKOFF_THRESHOLD_RANGE: (u64, u64) = (1, 100);
-const FAIL_DELAY_RANGE: (u64, u64) = (0, 10_000);
+///
+/// 进程入口的 `--admission-*` 参数复用同一组区间（见 `binary/admission_args.rs`）：进程默认值与
+/// 控制面下发的值共用一个边界，运维从 CLI 调紧或放宽时不会碰上比下发更松的口子。
+pub(crate) const PER_IP_RANGE: (u64, u64) = (1, 100);
+pub(crate) const PER_DB_USER_RANGE: (u64, u64) = (1, 200);
+pub(crate) const PER_DB_RANGE: (u64, u64) = (10, 5000);
+pub(crate) const BACKOFF_BASE_RANGE: (u64, u64) = (10, 1000);
+pub(crate) const BACKOFF_MAX_RANGE: (u64, u64) = (100, 10_000);
+pub(crate) const BACKOFF_THRESHOLD_RANGE: (u64, u64) = (1, 100);
+pub(crate) const FAIL_DELAY_RANGE: (u64, u64) = (0, 10_000);
 
 /// 把一次下发段收口成生效配置：越界项回退默认值，倒置的成对字段整对回退。
 ///

@@ -13,7 +13,7 @@
 //! 本模块只负责「命中后不拒绝」的收尾。
 
 use crate::admission::runtime::AdmissionRuntime;
-use crate::admission::{AdmissionEvent, Gate};
+use crate::admission::{AdmissionEvent, AdmissionStage};
 use crate::context::RequestContext;
 use crate::control_plane::messages::AuthGuardPolicy;
 
@@ -37,12 +37,13 @@ pub(crate) fn defer_console_auth_budget(
         return;
     };
     crate::logging::log_admission_event(
-        Gate::AuthFailBudget,
+        AdmissionStage::AuthFailBudget,
         AdmissionEvent::deferred(
             ctx,
             hit.active(),
             hit.limit(),
             &scope,
+            ctx.budget_scope_known(),
             confirmed_role,
             startup_role,
         ),

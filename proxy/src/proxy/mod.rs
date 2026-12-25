@@ -27,7 +27,9 @@ use tokio::sync::oneshot;
 use tracing::Instrument;
 
 use crate::admission::AdmissionEntry;
+use crate::admission::conn_quota::{ConnQuotaLease, QuotaDecision, QuotaReject};
 use crate::admission::runtime::AdmissionRuntime;
+use crate::admission::unauth_global::UnauthGlobalGuard;
 use crate::cancellation::{CancelClosure, CancellationHandler};
 use crate::compute::{ComputeConnection, PostgresError, RustlsStream};
 use crate::config::ProxyConfig;
@@ -92,13 +94,14 @@ pub(crate) async fn auth_budget_gate<S: AsyncRead + AsyncWrite + Unpin>(
         return Ok(());
     };
     crate::logging::log_admission_event(
-        crate::admission::Gate::AuthFailBudget,
+        crate::admission::AdmissionStage::AuthFailBudget,
         crate::admission::AdmissionEvent::from_context_with(
             ctx,
             crate::admission::RejectReason::AuthFailed,
             hit.active(),
             hit.limit(),
             &scope,
+            ctx.budget_scope_known(),
             role,
             entry,
         ),
@@ -178,6 +181,39 @@ pub(crate) async fn pre_auth_budget_gate<'a, S: AsyncRead + AsyncWrite + Unpin>(
     Ok(user_info)
 }
 
+/// 认证成功后的连接配额判定：关闭/放通保持现网行为；屏障与配额拒绝写回客户端；放行返回租约。
+///
+/// TCP 入口（[`handle_client`]）与 console-redirect 入口
+/// （[`crate::console_redirect_proxy::handle_client`]）共用本函数：判定条件、拒绝文案与结构化
+/// 事件的 `admission_stage` 取值因此一致。调用点必须在认证成功之后、建库连接/唤醒之前。
+/// 运维放通开关置位时在入口直接放行，不进入预热/判定；其余请求先 `ConnQuota::prepare`
+/// 同步预热（首个可能启用的请求登记库并读一次 epoch 与覆盖键），再 `ConnQuota::resolve`
+/// 判定；未配置/库未解析时两条路径零额外 Redis 往返。
+pub(crate) async fn apply_conn_quota<S: AsyncRead + AsyncWrite + Unpin>(
+    config: &'static ProxyConfig,
+    ctx: &RequestContext,
+    client: &mut PqStream<Stream<S>>,
+    role: &str,
+    entry: AdmissionEntry,
+) -> Result<Option<ConnQuotaLease>, ClientRequestError> {
+    let quota = config.admission.conn_quota();
+    if quota.short_circuit() {
+        return Ok(None);
+    }
+    quota.prepare(ctx).await;
+    match quota.resolve(ctx) {
+        QuotaDecision::Disabled | QuotaDecision::Bypassed => Ok(None),
+        QuotaDecision::Barrier(enforced) => {
+            let err = quota.reject_barrier(ctx, &enforced, role, QuotaReject::Barrier, entry);
+            Err(client.throw_error(err, Some(ctx)).await)?
+        }
+        QuotaDecision::Enforced(enforced) => match quota.admit(ctx, &enforced, role, entry).await {
+            Ok(lease) => Ok(Some(lease)),
+            Err(err) => Err(client.throw_error(err, Some(ctx)).await)?,
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
     config: &'static ProxyConfig,
@@ -190,7 +226,16 @@ pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
     common_names: Option<&HashSet<String>>,
     params: &StartupMessageParams,
     unauth_guard: UnauthGuard,
-) -> Result<(ComputeConnection, oneshot::Sender<Infallible>), ClientRequestError> {
+    // 进程级未认证并发额度：由 accept 侧在 spawn 之前取得，与本函数的未认证占位同时归还。
+    unauth_global: Option<UnauthGlobalGuard>,
+) -> Result<
+    (
+        ComputeConnection,
+        oneshot::Sender<Infallible>,
+        Option<ConnQuotaLease>,
+    ),
+    ClientRequestError,
+> {
     // 握手完成、进入认证阶段（auth_done）；认证结束或任一提前返回（认证失败预算拒绝、
     // 认证失败、建连出错）都由 Drop 归还，不再在成功分支手工 -1。
     let auth_state = LinkStateGuard::enter(crate::metrics::LinkState::AuthDone);
@@ -225,7 +270,19 @@ pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
     };
 
     // 方案L：提前启动 wake_compute，与 SCRAM 认证并行执行（tokio::join! 并发轮询）
+    //
+    // 连接配额在进程级配置时接管唤醒：唤醒令牌桶按库计，而库实例（控制面 `project_id`）要等
+    // 认证里的访问控制响应才解析出来。此时预取让位给配额判定——认证成功后再取唤醒令牌、过配额，
+    // 由建连链路触发唤醒；否则排队期间就会触发唤醒、配额拒绝的连接也会白唤醒一次。
+    // 用 `may_enforce` 而不是 `configured`：上限也可以只由控制面 `quota` 段派生（进程参数保持 0），
+    // 那种部署下首个请求认证成功后由 `apply_conn_quota` 的 `prepare` 登记库，此后本进程的
+    // `may_enforce` 为真、后续连接的预取让位给配额判定。这里位于认证之前，`ctx` 里还没有控制面
+    // 策略段，无法按请求判断首个请求是否会被配额接管。
+    let quota_owns_wake = config.admission.conn_quota().may_enforce();
     let early_wake_fut = async {
+        if quota_owns_wake {
+            return None;
+        }
         match early_wake_info {
             Some((api, ci)) => {
                 let backend = auth::Backend::ControlPlane(api, ci);
@@ -264,6 +321,8 @@ pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
     // 未认证并发上限的槽位只在「未认证」期间占用：认证一结束（成功或失败）就归还，否则已认证的
     // 会话会把同 IP 的未认证并发额度一直占满，未认证并发上限退化成「同 IP 并发连接总数」。
     drop(unauth_guard);
+    // 进程级额度与按 IP 的槽位同一时刻归还：已认证会话不占进程级未认证并发额度。
+    drop(unauth_global);
 
     let user_info = match auth_result {
         Ok(auth_result) => auth_result,
@@ -275,13 +334,16 @@ pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
             // `record_handshake_rejection`（只有「预算真的耗尽」才计拒绝计数），不当作认证失败记账。
             if let Some(budget_err) = e.handshake_budget() {
                 // 阶段超时与阶段失败对客都归 handshake_budget，但日志保留真实原因与阶段。
+                // 库实例标识只有已确定时才当真值传（否则 `db_scope_known` 会把 `-` 当成
+                // 「已确定但为空」）；指标标签仍按 `-` 落，取值域不变。
                 let scope = ctx.budget_scope();
+                let db_id = ctx.budget_scope_known().then_some(scope.as_str());
                 record_handshake_rejection(
                     &config.admission,
                     AdmissionEntry::Tcp,
                     ctx,
                     budget_err,
-                    Some(&scope),
+                    db_id,
                     Some(&user),
                 );
                 return Err(client
@@ -305,8 +367,15 @@ pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
         }
     };
 
-    // 三层准入限制（未认证并发上限在 pglb、握手预算的 Auth 段与认证失败预算都在认证内）全部通过，
-    // 一次准入的最终结果记 `granted`；被任一闸门拒绝的连接只记 `rejected`，互斥标签只落一个。
+    // 连接配额（认证后活跃会话配额）：认证成功之后、建连/唤醒之前。
+    //
+    // 关闭（进程未配置/库级灰度未启用/库未解析）与运维放通都保持现网行为、零额外 Redis 往返；
+    // epoch 恢复屏障或 Redis 不可用时拒新且不排队；正常判定含「唤醒令牌 → 占用/排队 → 租约」。
+    let conn_quota_lease =
+        apply_conn_quota(config, ctx, client, &user, AdmissionEntry::Tcp).await?;
+
+    // 四层准入全部通过，一次准入的最终结果记 `granted`；被任一闸门拒绝的连接只记 `rejected`，
+    // 互斥标签只落一个。
     config.admission.record_admission_granted();
 
     let (cplane, creds) = match user_info {
@@ -413,7 +482,7 @@ pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
             .await;
     });
 
-    Ok((node, cancel_on_shutdown))
+    Ok((node, cancel_on_shutdown, conn_quota_lease))
 }
 
 /// Greet the client with any useful information.

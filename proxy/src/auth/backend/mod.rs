@@ -254,6 +254,18 @@ async fn auth_quirks(
 
     access_controls.connection_attempt_rate_limit(ctx, &info.endpoint, &endpoint_rate_limiter)?;
 
+    // 连接配额段（`quota`）随访问控制一起下发：配额判定发生在认证成功之后（库实例已解析），
+    // 这里按请求暂存，供 `proxy::handle_client` 合并生效参数；缺段时保持「未启用」。
+    ctx.set_conn_quota_policy(access_controls.policies.conn_quota.clone());
+
+    // 库实例（控制面 `project_id`）随同一份响应落进上下文：连接配额按库分桶，判定在认证成功
+    // 之后，缺这一笔就按「库实例未解析」静默关闭（不拒绝、不记事件）。真实客户端在
+    // `get_endpoint_access_control` 内已写过同一值，这里对其它客户端（含测试替身）补齐，两处
+    // 写入同值，重复写不影响判定。
+    if let Some(project_id) = access_controls.project_id {
+        ctx.set_project_id(project_id);
+    }
+
     // 认证失败预算的第二次判定：端点/库此刻才确定，控制面下发的 `auth_guard` 段（认证失败预算
     // 与退避）只有到这里才可用；缺段时退回进程预算。命中即按该预算的退避拒绝，对客文案
     // 与既有认证失败一致，且不进入 SCRAM 校验。失败记账仍由 `proxy::handle_client` 的统一
@@ -268,13 +280,14 @@ async fn auth_quirks(
         &info.user,
     ) {
         crate::logging::log_admission_event(
-            crate::admission::Gate::AuthFailBudget,
+            crate::admission::AdmissionStage::AuthFailBudget,
             crate::admission::AdmissionEvent::from_context_with(
                 ctx,
                 crate::admission::RejectReason::AuthFailed,
                 hit.active(),
                 hit.limit(),
                 &scope,
+                ctx.budget_scope_known(),
                 &info.user,
                 crate::admission::AdmissionEntry::Tcp,
             ),

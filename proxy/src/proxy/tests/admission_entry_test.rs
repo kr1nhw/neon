@@ -27,7 +27,11 @@ use crate::stream::{PqStream, Stream};
 
 /// 入口用例用的 `&'static ProxyConfig`：只装配 `handle_client` 认证前段读取的字段，
 /// 其余取进程默认值（用例不触达建连与转发，也不起后台任务）。
-fn leaked_proxy_config(admission: Arc<AdmissionRuntime>) -> &'static crate::config::ProxyConfig {
+///
+/// 同级的 `unauth_global_test` 也从生产 accept 循环（`pglb::task_main`）驱动入口，共用这份装配。
+pub(super) fn leaked_proxy_config(
+    admission: Arc<AdmissionRuntime>,
+) -> &'static crate::config::ProxyConfig {
     use crate::config::{AuthenticationConfig, ComputeConfig, HttpConfig, ProxyConfig, RetryConfig};
     use crate::control_plane::locks::ApiLocks;
     use crate::rate_limiter::{RateLimitAlgorithm, RateLimiterConfig};
@@ -151,6 +155,7 @@ async fn serve_via_entry(
         None,
         params,
         guard,
+        None,
     )
     .await
     .map(|_| ())

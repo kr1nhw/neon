@@ -78,7 +78,7 @@ fn rust_deserializes_java_fixture_and_values_match() {
         Some(&["10.0.0.0/8".parse().unwrap()][..])
     );
     // `legacy_three_keys` 不下发 `auth_guard` 段。
-    assert!(parsed.auth_guard.is_none());
+    assert!(parsed.auth_guard.into_policy().is_none());
 }
 
 /// I-1：`empty_allowed_ips` 的空白名单按空列表解析（不误判为未下发）。
@@ -93,14 +93,27 @@ fn empty_allowed_ips_parses_as_empty_list() {
 }
 
 /// I-1：控制面多下发未知字段（未来新增的段）时按未知字段忽略。
+///
+/// 未知字段在用例里就地注入，fixture 本身与 admin 侧真源逐字一致、不含该段。
 #[test]
 fn unknown_fields_are_ignored() {
     let fixture = fixture();
-    let parsed = parse_case(&fixture, "legacy_three_keys_with_unknown_fields");
+    let (_, response) = cases(&fixture)
+        .find(|(candidate, _)| *candidate == "legacy_three_keys")
+        .expect("fixture must contain case=legacy_three_keys");
+
+    let mut with_unknown = response.clone();
+    with_unknown["future_segment"] = serde_json::json!({ "whatever": true });
+
+    let parsed: GetEndpointAccessControl =
+        serde_json::from_value(with_unknown).expect("a future top-level segment must be ignored");
 
     assert_eq!(&*parsed.role_secret, "SCRAM-SHA-256$4096:fixture");
     assert!(parsed.project_id.is_some());
-    assert!(parsed.allowed_ips.unwrap_or_default().is_empty());
+    assert_eq!(
+        parsed.allowed_ips.as_deref(),
+        Some(&["10.0.0.0/8".parse().unwrap()][..])
+    );
 }
 
 /// I-1：`auth_guard` 段（端点/库确定后才可用的认证失败预算与退避）逐字段落值。
@@ -111,6 +124,7 @@ fn auth_guard_case_parses_into_policy() {
 
     let policy = parsed
         .auth_guard
+        .into_policy()
         .expect("case=four_keys_with_auth_guard must carry the auth_guard segment");
     assert_eq!(policy.per_ip_failures_per_min, 10);
     assert_eq!(policy.per_db_user_failures_per_min, 20);
@@ -134,5 +148,5 @@ fn missing_auth_guard_parses_as_none() {
     let fixture = fixture();
     let parsed = parse_case(&fixture, "legacy_three_keys");
 
-    assert!(parsed.auth_guard.is_none());
+    assert!(parsed.auth_guard.into_policy().is_none());
 }

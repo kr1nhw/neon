@@ -66,6 +66,8 @@ struct RequestContextInner {
     /// 按请求保存而不是进程级单值：端点 A（收紧退避）与端点 B（无段）并发时，B 的判定
     /// 不能把 A 的失败响应参数刷回进程默认值。
     auth_guard: Option<crate::admission::AuthGuardConfig>,
+    /// 端点/库确定后控制面下发的连接配额段（`quota`），未下发时为 `None`。
+    conn_quota: Option<crate::control_plane::messages::ConnQuotaPolicy>,
     /// 握手当前所处的阶段：握手预算在各阶段入口处写入，外层握手总超时按它归因。
     handshake_stage: crate::proxy::handshake_guard::HandshakeStage,
 
@@ -113,6 +115,7 @@ impl Clone for RequestContext {
             pg_options: inner.pg_options.clone(),
             testodrome_query_id: inner.testodrome_query_id.clone(),
             auth_guard: inner.auth_guard,
+            conn_quota: inner.conn_quota.clone(),
             handshake_stage: inner.handshake_stage,
 
             sender: None,
@@ -159,6 +162,7 @@ impl RequestContext {
             pg_options: None,
             testodrome_query_id: None,
             auth_guard: None,
+            conn_quota: None,
             handshake_stage: crate::proxy::handshake_guard::HandshakeStage::Startup,
 
             sender: LOG_CHAN.get().and_then(|tx| tx.upgrade()),
@@ -252,6 +256,14 @@ impl RequestContext {
         }
     }
 
+    /// 库实例作用域是否已确定：`false` 表示 [`Self::budget_scope`] 的 `-` 是「库未确定」，
+    /// `true` 时 `-` 只表示「已确定但标识取值为空」。
+    ///
+    /// 只用于结构化拒绝事件的 `db_scope_known` 字段（指标标签取值域不变）。
+    pub(crate) fn budget_scope_known(&self) -> bool {
+        self.get_project_id().is_some()
+    }
+
     pub(crate) fn set_endpoint_id(&self, endpoint_id: EndpointId) {
         self.0
             .try_lock()
@@ -319,6 +331,27 @@ impl RequestContext {
     /// 本次请求生效的认证失败预算/退避参数；未做过策略判定时为 `None`（调用方退回进程配置）。
     pub(crate) fn auth_guard_config(&self) -> Option<crate::admission::AuthGuardConfig> {
         self.0.try_lock().expect("should not deadlock").auth_guard
+    }
+
+    /// 记录端点/库确定后控制面下发的连接配额段（`quota`）；缺段时为 `None`。
+    ///
+    /// 配额判定在认证成功之后，控制面响应只在认证过程中可得，因此在这里按请求暂存，
+    /// 避免把每个库的配额参数做成进程级单值（并发请求会互相覆盖）。
+    pub(crate) fn set_conn_quota_policy(
+        &self,
+        policy: Option<crate::control_plane::messages::ConnQuotaPolicy>,
+    ) {
+        let mut this = self.0.try_lock().expect("should not deadlock");
+        this.conn_quota = policy;
+    }
+
+    /// 本次请求的连接配额段；未下发时为 `None`（连接配额按未启用处理）。
+    pub(crate) fn conn_quota_policy(&self) -> Option<crate::control_plane::messages::ConnQuotaPolicy> {
+        self.0
+            .try_lock()
+            .expect("should not deadlock")
+            .conn_quota
+            .clone()
     }
 
     pub fn has_private_peer_addr(&self) -> bool {

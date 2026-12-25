@@ -268,7 +268,93 @@ pub(crate) struct GetEndpointAccessControl {
     ///
     /// 缺该键、字段不完整或类型不符时为 `None`：视为控制面未下发，判定退回进程配置。
     #[serde(default, deserialize_with = "optional_auth_guard_policy")]
-    pub(crate) auth_guard: Option<AuthGuardPolicy>,
+    pub(crate) auth_guard: OptionalPolicySegment<AuthGuardPolicy>,
+
+    /// 连接配额段：按库实例规格派生的活跃上限、令牌桶参数与启用开关。
+    ///
+    /// 缺该键、字段不完整或类型不符时 `into_policy()` 返回 `None`：视为控制面未下发，
+    /// 连接配额按「未启用」处理。
+    #[serde(default, deserialize_with = "optional_conn_quota_policy")]
+    pub(crate) quota: OptionalPolicySegment<ConnQuotaPolicy>,
+}
+
+/// 可选策略段的宽容解析结果：反序列化阶段只记录失败原因，不产生日志副作用；
+/// 业务层调用 `into_policy()` 消费时统一记 WARN。
+#[derive(Clone, Debug)]
+pub(crate) struct OptionalPolicySegment<T> {
+    policy: Option<T>,
+    malformed_error: Option<String>,
+}
+
+impl<T> Default for OptionalPolicySegment<T> {
+    fn default() -> Self {
+        Self {
+            policy: None,
+            malformed_error: None,
+        }
+    }
+}
+
+impl<T> OptionalPolicySegment<T> {
+    fn log_malformed_warning(&self, warning: &'static str) {
+        if let Some(err) = &self.malformed_error {
+            tracing::warn!(error = %err, "{warning}");
+        }
+    }
+}
+
+impl OptionalPolicySegment<ConnQuotaPolicy> {
+    /// 取出连接配额策略；解析失败时先留 WARN，再按「未下发」返回 `None`。
+    pub(crate) fn into_policy(self) -> Option<ConnQuotaPolicy> {
+        self.log_malformed_warning(
+            "quota segment is malformed; treating the connection quota as not enabled",
+        );
+        self.policy
+    }
+}
+
+impl OptionalPolicySegment<AuthGuardPolicy> {
+    /// 取出认证失败预算策略；解析失败时先留 WARN，再按「未下发」返回 `None`。
+    pub(crate) fn into_policy(self) -> Option<AuthGuardPolicy> {
+        self.log_malformed_warning(
+            "auth_guard segment is malformed; falling back to process auth budget",
+        );
+        self.policy
+    }
+}
+
+/// 连接配额段（`quota`，9 字段）：控制面按 compute 规格派生的活跃上限与令牌桶参数，
+/// 以及按库启用开关 `enabled`。
+///
+/// 字段名与控制面 `EndpointAccessControlResult.ConnQuotaPolicy.toWireMap` 的 snake_case 键一致；
+/// `flavor` 是派生所用规格标识，可缺省（缺省为空串，不参与判定）；`enabled` 追加在末尾，
+/// 可缺省或为 `null`（视为 `None`：老控制面，回落到 Redis 应急覆盖键/默认关闭），
+/// `true`/`false` 表示管理面明确开/关。
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct ConnQuotaPolicy {
+    pub active_limit: u32,
+    pub connection_rate: u32,
+    pub connection_burst: u32,
+    pub max_queued: u32,
+    pub queue_timeout_ms: u64,
+    pub wake_rate: u32,
+    pub wake_burst: u32,
+    #[serde(default)]
+    pub flavor: String,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+/// `quota` 段的宽容解析：整段解析失败（缺字段、类型不符，含 `enabled` 非布尔）退化为「未下发」，
+/// 即控制面启用策略 `P` 视为 `None`；判定仍可能按进程默认/运行快照参数与 Redis 覆盖键生效。
+/// 解析器只记录失败原因，WARN 由 [`OptionalPolicySegment::into_policy`] 在上层消费时记录。
+fn optional_conn_quota_policy<'de, D>(
+    deserializer: D,
+) -> Result<OptionalPolicySegment<ConnQuotaPolicy>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    lenient_policy_segment(deserializer)
 }
 
 /// 认证失败预算与退避：控制面在 `get_endpoint_access_control` 响应里按需下发的
@@ -294,23 +380,37 @@ pub struct AuthGuardPolicy {
 }
 
 /// `auth_guard` 段的宽容解析：整段解析失败（缺字段、类型不符）退化为「未下发」，
-/// 不让一个可选段的形状问题打挂整条访问控制响应；但丢弃必须留 WARN（含原因），
+/// 不让一个可选段的形状问题打挂整条访问控制响应；丢弃原因由上层消费时留 WARN（含原因），
 /// 否则控制面下发的收紧预算会被静默回退到更宽松的进程配置。
-fn optional_auth_guard_policy<'de, D>(deserializer: D) -> Result<Option<AuthGuardPolicy>, D::Error>
+fn optional_auth_guard_policy<'de, D>(
+    deserializer: D,
+) -> Result<OptionalPolicySegment<AuthGuardPolicy>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
+    lenient_policy_segment(deserializer)
+}
+
+/// 无副作用的宽容段解析：解析失败时保留错误文本，不在此处打日志。
+fn lenient_policy_segment<'de, D, T>(deserializer: D) -> Result<OptionalPolicySegment<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
     let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(raw.and_then(|value| match serde_json::from_value(value) {
-        Ok(policy) => Some(policy),
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                "auth_guard segment is malformed; falling back to process auth budget"
-            );
-            None
-        }
-    }))
+    Ok(match raw {
+        Some(value) => match serde_json::from_value::<T>(value) {
+            Ok(policy) => OptionalPolicySegment {
+                policy: Some(policy),
+                malformed_error: None,
+            },
+            Err(err) => OptionalPolicySegment {
+                policy: None,
+                malformed_error: Some(err.to_string()),
+            },
+        },
+        None => OptionalPolicySegment::default(),
+    })
 }
 
 #[derive(Copy, Clone, Deserialize, Default, Debug)]
@@ -701,7 +801,7 @@ mod tests {
         assert!(parsed.project_id.is_some());
         assert!(parsed.allowed_ips.unwrap_or_default().is_empty());
         // 不带 `auth_guard` 键 → 未下发，Proxy 退回进程配置。
-        assert!(parsed.auth_guard.is_none());
+        assert!(parsed.auth_guard.into_policy().is_none());
     }
 
     #[test]
@@ -725,6 +825,7 @@ mod tests {
         let parsed: super::GetEndpointAccessControl = serde_json::from_str(body).unwrap();
         let policy = parsed
             .auth_guard
+            .into_policy()
             .expect("auth_guard segment must be parsed");
         assert_eq!(policy.per_ip_failures_per_min, 2);
         assert_eq!(policy.per_db_user_failures_per_min, 5);
@@ -750,21 +851,132 @@ mod tests {
             let body = format!(r#"{{"role_secret":"s","allowed_ips":[],"auth_guard":{segment}}}"#);
             let parsed: super::GetEndpointAccessControl = serde_json::from_str(&body).unwrap();
             assert!(
-                parsed.auth_guard.is_none(),
+                parsed.auth_guard.into_policy().is_none(),
                 "incomplete segment must degrade to None: {segment}"
             );
         }
     }
 
-    /// R18：段被丢弃时必须留 WARN（含原因），不能静默回退到更宽松的进程预算。
+    /// R18：段被丢弃时必须留 WARN（含原因），不能静默回退到更宽松的进程预算；
+    /// 反序列化本身无日志副作用，WARN 在业务层消费策略段时产生。
     #[tracing_test::traced_test]
     #[test]
     fn malformed_auth_guard_segment_is_logged() {
         let body = r#"{"role_secret":"s","allowed_ips":[],
           "auth_guard":{"per_ip_failures_per_min":"2"}}"#;
         let parsed: super::GetEndpointAccessControl = serde_json::from_str(body).unwrap();
-        assert!(parsed.auth_guard.is_none());
+        assert!(
+            !logs_contain("auth_guard segment is malformed"),
+            "deserialization must not emit warning logs"
+        );
+        assert!(parsed.auth_guard.into_policy().is_none());
         assert!(logs_contain("auth_guard segment is malformed"));
+    }
+
+    /// 连接配额段（`quota`，9 字段）逐字段反序列化；缺 `flavor` 仍可解析（空串），
+    /// 缺 `enabled` 解析为 `None`。
+    #[test]
+    fn parse_access_control_with_quota_segment() {
+        let body = r#"{"role_secret":"s","allowed_ips":[],
+          "quota":{"active_limit":400,"connection_rate":40,"connection_burst":80,
+                   "max_queued":40,"queue_timeout_ms":3000,"wake_rate":200,
+                   "wake_burst":400,"flavor":"2cu"}}"#;
+        let parsed: super::GetEndpointAccessControl = serde_json::from_str(body).unwrap();
+        let quota = parsed
+            .quota
+            .into_policy()
+            .expect("the quota segment must be parsed");
+        assert_eq!(quota.active_limit, 400);
+        assert_eq!(quota.connection_rate, 40);
+        assert_eq!(quota.connection_burst, 80);
+        assert_eq!(quota.max_queued, 40);
+        assert_eq!(quota.queue_timeout_ms, 3_000);
+        assert_eq!(quota.wake_rate, 200);
+        assert_eq!(quota.wake_burst, 400);
+        assert_eq!(quota.flavor, "2cu");
+        assert_eq!(quota.enabled, None, "missing enabled keeps the legacy path");
+
+        let without_flavor: super::GetEndpointAccessControl = serde_json::from_str(
+            r#"{"role_secret":"s","allowed_ips":[],
+               "quota":{"active_limit":200,"connection_rate":20,"connection_burst":40,
+                        "max_queued":20,"queue_timeout_ms":3000,"wake_rate":200,
+                        "wake_burst":400}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            without_flavor
+                .quota
+                .into_policy()
+                .expect("flavor may be omitted")
+                .flavor,
+            ""
+        );
+    }
+
+    /// `enabled` 为第 9 字段：缺省/null → None，true/false → Some。
+    #[test]
+    fn quota_enabled_field_is_optional_tristate() {
+        let base = r#""active_limit":400,"connection_rate":40,"connection_burst":80,
+            "max_queued":40,"queue_timeout_ms":3000,"wake_rate":0,"wake_burst":0,"flavor":"2cu""#;
+        for (suffix, expected) in [
+            (String::new(), None),
+            (",\"enabled\":null".to_owned(), None),
+            (",\"enabled\":true".to_owned(), Some(true)),
+            (",\"enabled\":false".to_owned(), Some(false)),
+        ] {
+            let body =
+                format!(r#"{{"role_secret":"s","allowed_ips":[],"quota":{{{base}{suffix}}}}}"#);
+            let parsed: super::GetEndpointAccessControl = serde_json::from_str(&body).unwrap();
+            let quota = parsed
+                .quota
+                .into_policy()
+                .expect("the quota segment must be parsed");
+            assert_eq!(quota.enabled, expected, "suffix={suffix}");
+        }
+    }
+
+    /// `enabled` 类型错误（字符串/数字）导致整段解析失败：`quota` 退化为 `None` 并留 WARN。
+    #[tracing_test::traced_test]
+    #[test]
+    fn quota_enabled_wrong_type_drops_the_whole_segment() {
+        for bad in [r#""true""#, "1", "{}"] {
+            let body = format!(
+                r#"{{"role_secret":"s","allowed_ips":[],
+                  "quota":{{"active_limit":400,"connection_rate":40,"connection_burst":80,
+                           "max_queued":40,"queue_timeout_ms":3000,"wake_rate":0,
+                           "wake_burst":0,"flavor":"2cu","enabled":{bad}}}}}"#
+            );
+            let parsed: super::GetEndpointAccessControl = serde_json::from_str(&body).unwrap();
+            assert!(
+                parsed.quota.into_policy().is_none(),
+                "a non-boolean enabled must drop the whole segment: {bad}"
+            );
+        }
+        assert!(logs_contain("quota segment is malformed"));
+    }
+
+    /// 缺段（含整个 `quota` 键）时按「未启用」处理：`None`，不报错。
+    #[test]
+    fn missing_quota_segment_parses_as_none() {
+        let body = r#"{"role_secret":"s","allowed_ips":[]}"#;
+        let parsed: super::GetEndpointAccessControl = serde_json::from_str(body).unwrap();
+        assert!(parsed.quota.into_policy().is_none());
+    }
+
+    /// 段形状错误（缺字段/类型不符）退化为「未下发」并留 WARN；
+    /// 反序列化本身无日志副作用，WARN 在业务层消费策略段时产生。
+    #[tracing_test::traced_test]
+    #[test]
+    fn malformed_quota_segment_is_treated_as_not_delivered() {
+        let body = r#"{"role_secret":"s","allowed_ips":[],
+          "quota":{"active_limit":400,"connection_rate":40}}"#;
+        let parsed: super::GetEndpointAccessControl = serde_json::from_str(body).unwrap();
+        assert!(
+            !logs_contain("quota segment is malformed"),
+            "deserialization must not emit warning logs"
+        );
+        assert!(parsed.quota.into_policy().is_none());
+        assert!(logs_contain("quota segment is malformed"));
     }
 
     #[test]

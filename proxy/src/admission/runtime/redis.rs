@@ -9,6 +9,7 @@ use std::sync::Arc;
 use super::AdmissionRuntime;
 use super::background::StopKeyReader;
 use crate::admission::AdmissionConfig;
+use crate::admission::runtime_snapshot::RuntimeSnapshotReader;
 use crate::admission::shared_redis::{RedisAuthFailWriter, RedisIpCounter, SharedRedis};
 use crate::metrics::RedisFailureReason;
 
@@ -20,12 +21,20 @@ impl AdmissionRuntime {
         let counter = RedisIpCounter::new(Arc::clone(&shared), config.unauth.ip_counter_ttl);
         // 停机开关的读取端口复用同一个句柄：1s 循环据此刷新未认证并发上限与认证失败预算的放通状态。
         let stop_reader: Arc<dyn StopKeyReader> = Arc::clone(&shared) as Arc<dyn StopKeyReader>;
+        // 运行参数快照的读取端口同样复用该句柄：1s 循环据此热调闸门 1/2 参数与 console 阈值。
+        let runtime_reader: Arc<dyn RuntimeSnapshotReader> =
+            Arc::clone(&shared) as Arc<dyn RuntimeSnapshotReader>;
         let mut runtime = Self::new(config, Some(counter));
+        // 连接配额复用同一个共享 Redis：租约/队列/唤醒桶/epoch 都走它的 EVALSHA 脚本链路。
+        runtime
+            .conn_quota
+            .attach_store(crate::admission::conn_quota::redis_store_for(Arc::clone(&shared)));
         let auth_fail_writer = RedisAuthFailWriter::new(Arc::clone(&shared));
         runtime.auth_guard.set_writer(Arc::clone(&auth_fail_writer));
         // console 入口的独立维与口令失败维共用同一个写入器，只是键前缀不同。
         runtime.console_auth.set_writer(auth_fail_writer);
         runtime.stop_reader = Some(stop_reader);
+        runtime.runtime_reader = Some(runtime_reader);
         runtime.redis = Some(shared);
         runtime
     }

@@ -21,6 +21,7 @@ use super::super::messages::{
 use crate::auth::backend::ComputeUserInfo;
 use crate::auth::backend::jwt::AuthRule;
 use crate::cache::Cached;
+use crate::cache::auth_guard_cache::fresh_auth_guard;
 use crate::cache::node_info::CachedNodeInfo;
 use crate::context::RequestContext;
 use crate::control_plane::caches::ApiCaches;
@@ -56,7 +57,11 @@ pub(crate) fn endpoint_access_control_from(auth_info: AuthInfo) -> EndpointAcces
         flags: auth_info.access_blocker_flags,
         rate_limits: auth_info.rate_limits,
         // 响应里没有 `auth_guard` 段时等价于 `from_wire(None)`：判定退回进程配置。
-        policies: Arc::new(AdmissionPolicies::from_wire(auth_info.auth_guard)),
+        // 连接配额段（`quota`）同样随响应体带出，缺段时保持未启用。
+        policies: Arc::new(
+            AdmissionPolicies::from_wire(auth_info.auth_guard)
+                .with_conn_quota(auth_info.conn_quota),
+        ),
         project_id: auth_info.project_id,
     }
 }
@@ -68,6 +73,9 @@ pub(crate) fn endpoint_access_control_from(auth_info: AuthInfo) -> EndpointAcces
 pub(crate) fn auth_info_from_wire(
     body: GetEndpointAccessControl,
 ) -> Result<AuthInfo, GetAuthInfoError> {
+    // 先消费策略段：段格式异常时无论 role_secret 是否有效都要留下 WARN。
+    let auth_guard = body.auth_guard.into_policy();
+    let conn_quota = body.quota.into_policy();
     let secret = if body.role_secret.is_empty() {
         None
     } else {
@@ -99,7 +107,8 @@ pub(crate) fn auth_info_from_wire(
             vpc_access_blocked: block_vpc_connections,
         },
         rate_limits: body.rate_limits,
-        auth_guard: body.auth_guard,
+        auth_guard,
+        conn_quota,
     })
 }
 
@@ -518,7 +527,20 @@ impl super::ControlPlaneApi for NeonControlPlaneClient {
                 }
                 Ok(control) => {
                     debug!(key = &*key, "found cached endpoint access control");
-                    control
+                    // C4：`auth_guard` 段走独立短 TTL 快照（到期只重取该段，失败回落
+                    // 端点缓存里的段）；端点其余字段保持端点缓存的 4m。快照关闭时原样返回。
+                    match self.caches.project_info.auth_guard_snapshot() {
+                        Some(snapshot) => {
+                            fresh_auth_guard(
+                                snapshot,
+                                ((&key).into(), role.into()),
+                                control,
+                                || self.do_get_auth_req(ctx, endpoint, role),
+                            )
+                            .await
+                        }
+                        None => control,
+                    }
                 }
             }
         } else {
@@ -802,6 +824,55 @@ mod tests {
         assert_eq!(policy.backoff_max_ms, 900);
         assert_eq!(policy.backoff_threshold, 5);
         assert_eq!(policy.fail_delay_base_ms, 250);
+    }
+
+    /// 控制面 `quota` 段从 wire 到运行期策略的整跳：反序列化 → `AuthInfo` → `AdmissionPolicies`。
+    #[test]
+    fn quota_segment_reaches_the_runtime_policy() {
+        let body = parse_body::<GetEndpointAccessControl>(
+            StatusCode::OK,
+            Bytes::from_static(
+                br#"{"role_secret":"", "project_id":"db-42","allowed_ips":[],
+                    "quota":{"active_limit":400,"connection_rate":40,"connection_burst":80,
+                             "max_queued":40,"queue_timeout_ms":3000,"wake_rate":200,
+                             "wake_burst":400,"flavor":"2cu"}}"#,
+            ),
+        )
+        .expect("wire body must deserialize");
+
+        let info = auth_info_from_wire(body).expect("wire body must map to AuthInfo");
+        let control = endpoint_access_control_from(info);
+        let quota = control
+            .policies
+            .conn_quota
+            .clone()
+            .expect("the quota segment must reach the runtime policy");
+        assert_eq!(quota.active_limit, 400);
+        assert_eq!(quota.connection_rate, 40);
+        assert_eq!(quota.connection_burst, 80);
+        assert_eq!(quota.max_queued, 40);
+        assert_eq!(quota.queue_timeout_ms, 3_000);
+        assert_eq!(quota.wake_rate, 200);
+        assert_eq!(quota.wake_burst, 400);
+        assert_eq!(quota.flavor, "2cu");
+    }
+
+    #[tracing_test::traced_test]
+    #[test]
+    fn malformed_policy_segments_are_logged_before_bad_secret_is_rejected() {
+        let body: GetEndpointAccessControl = serde_json::from_str(
+            r#"{"role_secret":"not-a-valid-scram-secret","allowed_ips":[],
+                "auth_guard":{"per_ip_failures_per_min":"2"},
+                "quota":{"enabled":"true"}}"#,
+        )
+        .expect("wire body must deserialize");
+        let err = match auth_info_from_wire(body) {
+            Ok(_) => panic!("bad role secret must still fail"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, GetAuthInfoError::BadSecret));
+        assert!(logs_contain("auth_guard segment is malformed"));
+        assert!(logs_contain("quota segment is malformed"));
     }
 
     /// BUG2026111910939: an unparsable 5xx/429 body must be classified as retryable, otherwise the
@@ -1396,3 +1467,4 @@ mod tests {
         assert!(head.contains("authorization: bearer test-jwt"), "{head}");
     }
 }
+

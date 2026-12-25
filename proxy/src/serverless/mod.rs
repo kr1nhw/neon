@@ -14,7 +14,7 @@ mod local_conn_pool;
 #[cfg(feature = "rest_broker")]
 pub mod rest;
 mod sql_over_http;
-mod websocket;
+pub(crate) mod websocket;
 
 use std::net::{IpAddr, SocketAddr};
 use std::pin::{Pin, pin};

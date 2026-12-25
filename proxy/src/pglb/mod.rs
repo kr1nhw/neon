@@ -18,6 +18,7 @@ use tracing::{Instrument, debug, error, info, warn};
 
 use crate::admission::AdmissionEntry;
 use crate::admission::runtime::AdmissionRuntime;
+use crate::admission::unauth_global::UnauthGlobalGuard;
 use crate::auth;
 use crate::cancellation::{self, CancellationHandler};
 use crate::config::{ProxyConfig, ProxyProtocolV2, TlsConfig};
@@ -74,6 +75,13 @@ pub async fn task_main(
         run_until_cancelled(listener.accept(), &cancellation_token).await
     {
         let (socket, peer_addr) = accept_result?;
+
+        // 进程级未认证并发上限：在 accept 之后、spawn 任务与 TLS 计算之前取额度。
+        // 取不到就立即关闭 socket（`socket` 随本轮作用域 Drop），不分配任务、不读协议头，
+        // 与 lakeon 的同名上限行为一致；判定、拒绝日志与计数收口在 `try_admit_unauth_global`。
+        let Some(unauth_global) = config.admission.try_admit_unauth_global() else {
+            continue;
+        };
 
         let conn_gauge = Metrics::get()
             .proxy
@@ -136,6 +144,7 @@ pub async fn task_main(
                 endpoint_rate_limiter2,
                 conn_gauge,
                 cancellations,
+                Some(unauth_global),
             )
             .instrument(ctx.span())
             .boxed()
@@ -257,7 +266,7 @@ pub(crate) async fn admit_unauth_gate(
             // 拒绝计数与准入结果计数已由 `AdmissionRuntime::admit_unauth` 统一记账，这里只补结构化事件，
             // 避免同一拒绝被计两次；`active`/`limit` 取判定时的真实并发水位与阈值。
             crate::logging::log_admission_event(
-                crate::admission::Gate::Unauth,
+                crate::admission::AdmissionStage::Unauth,
                 crate::admission::AdmissionEvent::from_context(
                     ctx,
                     reject.reason(),
@@ -299,26 +308,12 @@ pub(crate) fn record_handshake_rejection(
         "handshake stage budget exceeded"
     );
     admission.record_handshake_budget_rejection(db_id.unwrap_or("-"));
-    let reason = crate::admission::RejectReason::HandshakeBudget;
-    let event = match (db_id, role) {
-        (Some(db_id), Some(role)) => crate::admission::AdmissionEvent::from_context_with(
-            ctx,
-            reason,
-            0,
-            budget_err.limit_hint(),
-            db_id,
-            role,
-            entry,
-        ),
-        _ => crate::admission::AdmissionEvent::from_context(
-            ctx,
-            reason,
-            0,
-            budget_err.limit_hint(),
-            entry,
-        ),
-    };
-    crate::logging::log_admission_event(crate::admission::Gate::Handshake, event);
+    // 事件组装（含 `db_scope_known`/`handshake_stage`）收敛在 `reject_event`：阶段取自本次判定
+    // 真正耗尽的阶段，库实例未解析出来时 `db_scope_known=false`。
+    let event = crate::admission::reject_event::handshake_reject_event(
+        ctx, entry, budget_err, db_id, role,
+    );
+    crate::logging::log_admission_event(crate::admission::AdmissionStage::Handshake, event);
 }
 
 /// 建连链路前半段的判定结果（未认证并发上限与握手预算已判定完毕）。
@@ -450,6 +445,8 @@ pub(crate) async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
     endpoint_rate_limiter: Arc<EndpointRateLimiter>,
     conn_gauge: NumClientConnectionsGuard<'static>,
     cancellations: tokio_util::task::task_tracker::TaskTracker,
+    // 进程级未认证并发额度：TCP accept 循环在 spawn 之前取到；websocket 入口不占进程级额度。
+    unauth_global: Option<UnauthGlobalGuard>,
 ) -> Result<Option<ProxyPassthrough<S>>, ClientRequestError> {
     debug!(
         protocol = %ctx.protocol(),
@@ -474,7 +471,7 @@ pub(crate) async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
         client,
         mode.handshake_tls(tls),
         record_handshake_error,
-        config.handshake_timeout,
+        config.admission.handshake_total_timeout(config.handshake_timeout),
     )
     .await?
     {
@@ -511,7 +508,7 @@ pub(crate) async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
 
     let common_names = tls.map(|tls| &tls.common_names);
 
-    let (node, cancel_on_shutdown) = handle_client(
+    let (node, cancel_on_shutdown, conn_quota_lease) = handle_client(
         config,
         auth_backend,
         ctx,
@@ -522,6 +519,7 @@ pub(crate) async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
         common_names,
         &params,
         unauth_guard,
+        unauth_global,
     )
     .await?;
 
@@ -545,5 +543,7 @@ pub(crate) async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
         _req: request_gauge,
         _conn: conn_gauge,
         _db_conn: node.guage,
+        conn_quota: conn_quota_lease,
     }))
 }
+

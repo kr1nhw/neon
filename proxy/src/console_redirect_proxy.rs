@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, error, info};
 
 use crate::admission::AdmissionEntry;
+use crate::admission::unauth_global::UnauthGlobalGuard;
 use crate::auth::backend::ConsoleRedirectBackend;
 use crate::cancellation::{CancelClosure, CancellationHandler};
 use crate::config::{ProxyConfig, ProxyProtocolV2};
@@ -45,6 +46,12 @@ pub async fn task_main(
         run_until_cancelled(listener.accept(), &cancellation_token).await
     {
         let (socket, peer_addr) = accept_result?;
+
+        // 进程级未认证并发上限：与 TCP 代理入口同一份判定，在 accept 之后、spawn 与 TLS 之前取额度；
+        // 取不到就立即关闭 socket（`socket` 随本轮作用域 Drop），不分配任务。
+        let Some(unauth_global) = config.admission.try_admit_unauth_global() else {
+            continue;
+        };
 
         let conn_gauge = Metrics::get()
             .proxy
@@ -104,6 +111,7 @@ pub async fn task_main(
                 socket,
                 conn_gauge,
                 cancellations,
+                Some(unauth_global),
             )
             .instrument(ctx.span())
             .boxed()
@@ -160,6 +168,8 @@ pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
     stream: S,
     conn_gauge: NumClientConnectionsGuard<'static>,
     cancellations: tokio_util::task::task_tracker::TaskTracker,
+    // 进程级未认证并发额度：由 accept 侧在 spawn 之前取得，与未认证占位同时归还。
+    unauth_global: Option<UnauthGlobalGuard>,
 ) -> Result<Option<ProxyPassthrough<S>>, ClientRequestError> {
     debug!(
         protocol = %ctx.protocol(),
@@ -186,7 +196,7 @@ pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
         stream,
         tls,
         record_handshake_error,
-        config.handshake_timeout,
+        config.admission.handshake_total_timeout(config.handshake_timeout),
     )
     .await?
     {
@@ -244,6 +254,8 @@ pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
     // 未认证并发上限的槽位只在「未认证」期间占用：认证一结束（成功或失败）就归还，否则已认证的
     // 会话会把同 IP 的未认证并发额度一直占满。
     drop(unauth_guard);
+    // 进程级额度与按 IP 的槽位同一时刻归还：已认证会话不占进程级未认证并发额度。
+    drop(unauth_global);
 
     let (node_info, mut auth_info, user_info) = match auth_result {
         Ok(auth_result) => auth_result,
@@ -255,8 +267,11 @@ pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
         }
     };
 
-    // 认证失败预算的第二次判定：端点/库确定后按控制面下发的 `auth_guard` 段再判一次（与 TCP 路径
-    // 的第二次判定同源）。控制面未下发该段时口径与第一次判定相同（进程预算），不再重复判定。
+    // 认证失败预算的第二次判定 + 连接配额段：同一份访问控制响应里的两段策略一次取回。
+    //
+    // `quota` 段必须写进请求上下文（[`apply_access_control_policies`]）：连接配额判定在认证成功
+    // 之后（库实例已解析），与 TCP 路径的 `set_conn_quota_policy` 同一结构；漏写会让本入口恒按
+    // 进程默认值判定——调大时 console 连接被误拒、调小时超额放行，同一库经两条入口得到两套阈值。
     //
     // 身份取控制台回执确认的角色（`user_info.user`），不取启动报文里的 `user`：后者是未认证
     // 客户端可任意填写的字符串，本入口也不校验它与确认角色相等，拿它做 role 维预算键会让
@@ -265,22 +280,51 @@ pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
     //
     // 此刻控制台确认帧（含 `AuthenticationOk`）已经发给客户端：命中只记账、不 sleep、不发错误帧、
     // 不打断连接（`defer_console_auth_budget`），连接按认证成功收尾，拒绝效果留给下一条连接。
-    if let Some(policy) = backend
-        .auth_guard_policy(ctx, &user_info.endpoint, &user_info.user)
+    if let Some(control) = backend
+        .endpoint_access_control(ctx, &user_info.endpoint, &user_info.user)
         .await
     {
-        crate::admission::console_budget::defer_console_auth_budget(
-            &config.admission,
-            ctx,
-            Some(&policy),
-            &user_info.user,
-            &user,
-        );
+        if let Some(policy) = apply_access_control_policies(ctx, &control) {
+            crate::admission::console_budget::defer_console_auth_budget(
+                &config.admission,
+                ctx,
+                Some(&policy),
+                &user_info.user,
+                &user,
+            );
+        }
     }
     // 认证结束，退出 auth_done 状态（随后进入后端建连与转发）。
     drop(auth_state);
-    // 三层准入限制（未认证并发上限、握手预算、认证失败预算的两次判定）全部通过，一次准入的最终结果记
-    // `granted`；被任一闸门拒绝的连接只记 `rejected`，互斥标签只落一个。
+    // 连接配额（认证后活跃会话配额）：与 TCP 入口共用 `proxy::apply_conn_quota`，判定条件、
+    // 拒绝文案与事件字段一致；入口维沿调用链带下去（事件 `entry=console`）。
+    //
+    // 本入口的配额拒绝必然发生在客户端看到认证成功之后，这是控制台重定向协议决定的顺序，不是
+    // 判定点放置不当：`auth/backend/console_redirect.rs` 先给客户端 URL 与 `AuthenticationOk`
+    // （:178 `BeMessage::AuthenticationOk`，:184 flush），:188 才等控制台回执；角色与库实例只能
+    // 从回执解析（:241 `ctx.set_project(db_info.aux)` 写入控制面 `project_id`）。因此本入口拿到
+    // 认证结果（上方 `backend.authenticate(...)`）与访问控制策略（上方
+    // `endpoint_access_control(...)`）时，客户端早已收到认证成功帧。配额判定无法前移到认证
+    // 成功之前，「拒绝发生在认证成功前」这一性质只对 TCP 入口成立。
+    //
+    // 拒绝必须以显式错误帧告知客户端，而不是返回错误后直接断开：`apply_conn_quota` 在各拒绝分支
+    // 都先 `client.throw_error(...)`（`PqStream::throw_error` 写 ErrorResponse 并 flush，
+    // `stream.rs:323`-`327`），再把错误上抛；`?` 只结束本连接，客户端已经拿到拒绝原因。因此
+    // 客户端观察到的帧序列是「先 `AuthenticationOk`、后 ErrorResponse」。
+    //
+    // 库实例（控制面 `project_id`）在认证成功时已解析，位置同样是「认证成功之后、建库连接与
+    // 转发之前」；关闭/放通态零额外 Redis 往返。
+    let confirmed_role = user_info.user.to_string();
+    let conn_quota_lease = crate::proxy::apply_conn_quota(
+        config,
+        ctx,
+        &mut stream,
+        &confirmed_role,
+        AdmissionEntry::Console,
+    )
+    .await?;
+    // 四层准入限制（未认证并发上限、握手预算、认证失败预算的两次判定、连接配额）全部通过，
+    // 一次准入的最终结果记 `granted`；被任一层拒绝的连接只记 `rejected`，互斥标签只落一个。
     config.admission.record_admission_granted();
     auth_info.set_startup_params(&params, true);
 
@@ -342,5 +386,30 @@ pub(crate) async fn handle_client<S: AsyncRead + AsyncWrite + Unpin + Send>(
         _req: request_gauge,
         _conn: conn_gauge,
         _db_conn: node.guage,
+        // console-redirect 入口与 TCP 入口同一份配额判定，租约随会话存活到转发结束。
+        conn_quota: conn_quota_lease,
     }))
+}
+
+/// 把控制面访问控制响应里的策略段落到本次请求上下文。
+///
+/// 两段策略来自同一份响应：`quota` 段写入请求上下文（与 TCP 认证路径的
+/// [`crate::context::RequestContext::set_conn_quota_policy`] 同一结构，供认证成功后的
+/// [`crate::proxy::apply_conn_quota`] 合并生效值），`auth_guard` 段返回给调用方做认证失败预算的
+/// 第二次判定。`quota` 缺段时写入 `None`，连接配额维持「未启用」。
+///
+/// 同一份响应携带的租户（`project_id`）也一并写进请求上下文：连接配额的第一道判定是
+/// [`crate::context::RequestContext::budget_scope_known`]，租户缺失时 `resolve` 直接返回
+/// `Disabled`——不判定、不占租约，已启用的库会被无声放通。控制台回执里的租户由认证后端写入
+/// （`auth/backend/console_redirect.rs` 的 `ctx.set_project`），这里补的是同一份响应携带的同一
+/// 取值；控制面未下发时保持「库实例未确定」，配额按未启用处理，与 TCP 入口缺段同一口径。
+pub(crate) fn apply_access_control_policies(
+    ctx: &RequestContext,
+    control: &crate::control_plane::EndpointAccessControl,
+) -> Option<crate::control_plane::messages::AuthGuardPolicy> {
+    ctx.set_conn_quota_policy(control.policies.conn_quota.clone());
+    if let Some(project_id) = control.project_id {
+        ctx.set_project_id(project_id);
+    }
+    control.policies.auth_guard
 }

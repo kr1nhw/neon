@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use crate::admission::shared_redis::RedisAuthFailWriter;
@@ -47,8 +48,8 @@ impl ConsoleSharedRead for RedisAuthFailWriter {
 pub(crate) struct ConsoleFailureCounter {
     /// 与口令失败维共用同一张水位表，只用 `ConsoleIp` 键。
     watermarks: FailureWatermarks,
-    /// console 入口来源 IP 维的阈值。
-    limit: u32,
+    /// console 入口来源 IP 维的阈值（原子量承载，运行参数快照热调时换入共享句柄）。
+    limit: Arc<AtomicU32>,
     /// 共享 Redis 写入器（None = 本地账本，只在本副本内累计）。
     writer: Option<Arc<RedisAuthFailWriter>>,
     /// 1s 回读的共享计数来源（生产与 `writer` 是同一个 Redis 写入器）。
@@ -61,16 +62,21 @@ impl ConsoleFailureCounter {
     pub(crate) fn new(watermarks: FailureWatermarks, limit: u32) -> Self {
         Self {
             watermarks,
-            limit,
+            limit: Arc::new(AtomicU32::new(limit)),
             writer: None,
             reader: None,
             observed: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 
-    /// console 入口的来源 IP 阈值。
+    /// console 入口的来源 IP 阈值（当前生效值，热调后即时变化）。
     pub(crate) fn limit(&self) -> u32 {
-        self.limit
+        self.limit.load(Ordering::Acquire)
+    }
+
+    /// 装配期接上运行参数热调的阈值句柄：此后判定读共享原子量，改快照即改阈值。
+    pub(crate) fn set_limit_handle(&mut self, limit: Arc<AtomicU32>) {
+        self.limit = limit;
     }
 
     /// 装配期注入共享写入器（与口令失败维共用同一个写入器实例）。
