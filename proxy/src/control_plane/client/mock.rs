@@ -133,6 +133,7 @@ impl MockControlPlane {
             access_blocker_flags: AccessBlockerFlags::default(),
             rate_limits: EndpointRateLimitConfig::default(),
             auth_guard: None,
+            conn_quota: None,
         })
     }
 

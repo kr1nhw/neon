@@ -19,6 +19,7 @@
     }
   }, {
     "name" : "legacy_three_keys",
+    "note" : "historical shape: the three-key response from before auth_guard shipped; five keys are the final shape and consumers ignore auth_guard and quota as unknown fields",
     "response" : {
       "role_secret" : "SCRAM-SHA-256$4096:fixture",
       "project_id" : "db-42",
@@ -29,16 +30,43 @@
     "response" : {
       "role_secret" : "SCRAM-SHA-256$4096:fixture",
       "project_id" : "db-42",
-      "allowed_ips" : [ ]
+      "allowed_ips" : [ ],
+      "auth_guard" : {
+        "per_ip_failures_per_min" : 10,
+        "per_db_user_failures_per_min" : 20,
+        "per_db_failures_per_min" : 500,
+        "backoff_base_ms" : 100,
+        "backoff_max_ms" : 2000,
+        "backoff_threshold" : 3,
+        "fail_delay_base_ms" : 100
+      }
     }
   }, {
-    "name" : "legacy_three_keys_with_unknown_fields",
+    "name" : "five_keys_with_quota",
+    "note" : "quota derived from compute size 2cu with max_connections=500 and enabled=true; five top-level keys are the final shape, quota carries nine keys with enabled last and consumers ignore quota as an unknown field",
     "response" : {
       "role_secret" : "SCRAM-SHA-256$4096:fixture",
       "project_id" : "db-42",
-      "allowed_ips" : [ ],
-      "future_segment" : {
-        "whatever" : true
+      "allowed_ips" : [ "10.0.0.0/8" ],
+      "auth_guard" : {
+        "per_ip_failures_per_min" : 10,
+        "per_db_user_failures_per_min" : 20,
+        "per_db_failures_per_min" : 500,
+        "backoff_base_ms" : 100,
+        "backoff_max_ms" : 2000,
+        "backoff_threshold" : 3,
+        "fail_delay_base_ms" : 100
+      },
+      "quota" : {
+        "active_limit" : 400,
+        "connection_rate" : 40,
+        "connection_burst" : 80,
+        "max_queued" : 40,
+        "queue_timeout_ms" : 3000,
+        "wake_rate" : 0,
+        "wake_burst" : 0,
+        "flavor" : "2cu",
+        "enabled" : true
       }
     }
   } ]

@@ -50,7 +50,8 @@ pub(crate) async fn record_console_failure_and_delay(
     ctx: &RequestContext,
 ) {
     let src_ip = ctx.peer_addr().to_string();
-    let failures = admission.record_console_auth_failure(&src_ip);
+    let scope = ctx.budget_scope();
+    let failures = admission.record_console_auth_failure(&src_ip, &scope);
     failure_delay_and_sleep(admission, ctx, failures).await;
 }
 

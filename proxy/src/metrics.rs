@@ -773,6 +773,22 @@ pub struct CacheOutcomeGroup {
 // ------------------------------------------- 抗滥用准入（并发与预算限制、拒绝与退避、Redis 观测）
 
 #[derive(FixedCardinalityLabel, Clone, Copy, Debug)]
+#[label(singleton = "scope")]
+pub enum AdmissionKillSwitchScope {
+    Global,
+    Db,
+}
+
+impl AdmissionKillSwitchScope {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Db => "db",
+        }
+    }
+}
+
+#[derive(FixedCardinalityLabel, Clone, Copy, Debug)]
 #[label(singleton = "result")]
 pub enum AdmissionResult {
     Granted,
@@ -823,6 +839,11 @@ pub enum AdmissionRejectReason {
     UnauthLimit,
     HandshakeBudget,
     AuthFailed,
+    ConnQuotaExhausted,
+    ConnQuotaQueueTimeout,
+    ConnQuotaRateLimited,
+    ConnQuotaWakeLimited,
+    ConnQuotaBarrier,
 }
 
 impl AdmissionRejectReason {
@@ -832,8 +853,62 @@ impl AdmissionRejectReason {
             RejectReason::UnauthLimit => Self::UnauthLimit,
             RejectReason::HandshakeBudget => Self::HandshakeBudget,
             RejectReason::AuthFailed => Self::AuthFailed,
+            RejectReason::ConnQuotaExhausted => Self::ConnQuotaExhausted,
+            RejectReason::ConnQuotaQueueTimeout => Self::ConnQuotaQueueTimeout,
+            RejectReason::ConnQuotaRateLimited => Self::ConnQuotaRateLimited,
+            RejectReason::ConnQuotaWakeLimited => Self::ConnQuotaWakeLimited,
+            RejectReason::ConnQuotaBarrier => Self::ConnQuotaBarrier,
         }
     }
+}
+
+/// 连接配额拒绝原因标签（`admission_conn_quota_rejected_total{reason}`）。
+///
+/// 取值与结构化事件字段 `conn_quota_reason` 同源（见 `conn_quota::QuotaReject::as_str`），
+/// 是 `AdmissionRejectReason` 的 `conn_quota_*` 子集去掉前缀后的短名。
+#[derive(FixedCardinalityLabel, Clone, Copy, Debug)]
+#[label(singleton = "reason")]
+pub enum ConnQuotaRejectReason {
+    #[label(rename = "queue_exhausted")]
+    Exhausted,
+    #[label(rename = "queue_timeout")]
+    QueueTimeout,
+    #[label(rename = "rate_limited")]
+    RateLimited,
+    #[label(rename = "wake_limited")]
+    WakeLimited,
+    Barrier,
+}
+
+impl ConnQuotaRejectReason {
+    pub(crate) fn from_reason(reason: crate::admission::RejectReason) -> Self {
+        use crate::admission::RejectReason;
+        match reason {
+            RejectReason::ConnQuotaExhausted => Self::Exhausted,
+            RejectReason::ConnQuotaQueueTimeout => Self::QueueTimeout,
+            RejectReason::ConnQuotaRateLimited => Self::RateLimited,
+            RejectReason::ConnQuotaWakeLimited => Self::WakeLimited,
+            _ => Self::Barrier,
+        }
+    }
+}
+
+/// 连接配额租约异常种类标签（`admission_conn_quota_lease_abnormal_total{kind}`）。
+#[derive(FixedCardinalityLabel, Clone, Copy, Debug)]
+#[label(singleton = "kind")]
+pub enum ConnQuotaLeaseAbnormal {
+    #[label(rename = "epoch_mismatch")]
+    EpochMismatch,
+    #[label(rename = "heartbeat_failed")]
+    HeartbeatFailed,
+}
+
+/// 连接配额活跃租约标签组：`pod_id` 是动态标签（本副本标识，来自 Pod 环境变量或主机名）。
+#[derive(LabelGroup, Copy, Clone)]
+#[label(set = ConnQuotaActiveSet)]
+pub struct ConnQuotaActive<'a> {
+    #[label(dynamic_with = ThreadedRodeo, default)]
+    pub pod_id: &'a str,
 }
 
 #[derive(FixedCardinalityLabel, Clone, Copy, Debug)]
@@ -903,6 +978,8 @@ pub struct AdmissionMetrics {
     pub proxy_auth_backoff_total: CounterVec<StaticLabelSet<AuthFailDimLabel>>,
     /// 认证失败预算节流次数（按维度；告警判据）。
     pub auth_guard_throttle_total: CounterVec<StaticLabelSet<AuthFailDimLabel>>,
+    /// 停机开关状态：global 为全局键，db 为任一已登记库级键处于放通值。
+    pub admission_kill_switch_enabled: GaugeVec<StaticLabelSet<AdmissionKillSwitchScope>>,
     /// 共享 Redis 命令失败率。
     pub admission_redis_failure_ratio: GaugeVec<StaticLabelSet<RedisFailureReason>>,
     /// 认证失败预算的水位表淘汰次数（满表降级：淘汰最旧条目以继续记账，见
@@ -913,6 +990,35 @@ pub struct AdmissionMetrics {
     /// 这些命中不落 [`Self::admission_rejected_total`]：连接在客户端看来已认证成功，
     /// 拒绝只对下一条连接生效。该序列即「因预算被延后拒绝的连接数」，与拒绝曲线分开看。
     pub admission_auth_budget_deferred_total: Counter,
+    /// 分阶段短路开关状态（0/1；`scopes="1"` 未认证并发上限放行、`scopes="2"` 握手预算放大）。
+    pub admission_short_circuit_enabled:
+        GaugeVec<StaticLabelSet<crate::admission::short_circuit::ShortCircuitScope>>,
+    /// 进程级未认证并发占用：已 accept、尚未完成认证的连接总数。
+    ///
+    /// 无标签：这是进程自身的保护水位，按来源/库分维会失去「总数」的含义，也会放大基数。
+    /// 与 `proxy_inbound_connections{link_state="unauth"}` 的口径差一：后者在握手完成时退出，
+    /// 本指标在认证结束时退出（额度跟着未认证占位的 guard 走）。
+    pub admission_unauth_global_in_use: Gauge,
+    /// 进程级未认证并发上限的拒绝次数（达限后立即关闭 socket 的连接数）。
+    ///
+    /// 这些连接在 accept 之后、分配任务之前就被关闭，进不了 `admission_rejected_total`
+    /// （后者的 `reason`/`db_id` 维度在这里都还不存在）；两者分开看才能区分「按来源拒绝」与
+    /// 「进程级拒绝」。
+    pub admission_unauth_global_rejected_total: Counter,
+    /// 连接配额拒绝总数（按原因；与 `admission_rejected_total` 的 `conn_quota_*` 子集同事件）。
+    pub admission_conn_quota_rejected_total: CounterVec<StaticLabelSet<ConnQuotaRejectReason>>,
+    /// 本副本当前活跃租约数（`pod_id` 动态标签；只是本副本视角的可观测值）。
+    pub admission_conn_quota_active: GaugeVec<ConnQuotaActiveSet>,
+    /// 本副本当前在共享队列里等待的会话数。
+    pub admission_conn_quota_queued: Gauge,
+    /// 共享队列排队等待时长（秒）。
+    #[metric(metadata = Thresholds::exponential_buckets(0.001, 2.0))]
+    pub admission_conn_quota_queue_wait_seconds: Histogram<16>,
+    /// 租约异常次数（`epoch_mismatch` 撤销 / `heartbeat_failed` 心跳失败）。
+    pub admission_conn_quota_lease_abnormal_total:
+        CounterVec<StaticLabelSet<ConnQuotaLeaseAbnormal>>,
+    /// 唤醒令牌桶拒绝次数。
+    pub admission_conn_quota_wake_rejected_total: Counter,
 }
 
 impl Default for AdmissionMetrics {
@@ -931,7 +1037,12 @@ impl AdmissionMetrics {
         self.proxy_handshake_duration_seconds.init_all_dense();
         self.proxy_inbound_connections.init_all_dense();
         self.wake_compute_requests_total.init_all_dense();
+        self.admission_kill_switch_enabled.init_all_dense();
         self.admission_redis_failure_ratio.init_all_dense();
+        self.admission_short_circuit_enabled.init_all_dense();
+        self.admission_conn_quota_rejected_total.init_all_dense();
+        self.admission_conn_quota_lease_abnormal_total
+            .init_all_dense();
     }
 }
 
@@ -944,12 +1055,82 @@ impl AdmissionMetrics {
 /// `db_id` 是库确定后由调用方传入的库名；库名来自未认证客户端的 StartupMessage，因此取值
 /// 在这里按 [`crate::admission::db_label`] 净化并封顶（未确定/不合法落 `-`，超出取值域归
 /// `other`），动态标签的取值个数不会随客户端输入无界增长。
+///
+/// 标签取值域不变：「库未确定」与「库已确定但标识为空」在指标上都落 `-`，二者的区分只在
+/// 结构化拒绝事件的 `db_scope_known`（见 [`crate::admission::reject_event`]）。
 pub(crate) fn record_rejection(reason: AdmissionRejectReason, db_id: &str) {
     let db_id = crate::admission::db_label::bounded_db_label(db_id);
     Metrics::get()
         .admission
         .admission_rejected_total
         .inc(AdmissionRejected { reason, db_id });
+}
+
+/// 连接配额拒绝：连接配额维（`reason` 短名）+ 准入拒绝维（`reason` 全名 + `db_id`）+ 准入结果维。
+///
+/// 三个口径各有一处消费方：连接配额看板读 `admission_conn_quota_rejected_total`，既有准入拒绝率
+/// 读 `admission_rejected_total{reason}`，准入请求总数按 granted/rejected 记账。
+pub(crate) fn record_conn_quota_rejection(
+    reason: crate::admission::RejectReason,
+    db_id: &str,
+) {
+    Metrics::get()
+        .admission
+        .admission_conn_quota_rejected_total
+        .inc(ConnQuotaRejectReason::from_reason(reason));
+    record_rejection(AdmissionRejectReason::from_reason(reason), db_id);
+    Metrics::get()
+        .admission
+        .admission_requests_total
+        .inc(AdmissionResult::Rejected);
+}
+
+/// 本副本活跃租约 gauge 增减（`pod_id` 动态标签）。
+///
+/// 并发 grant/release 时按事件做原子 `inc`/`dec`，不用 `set(绝对水位)`：先读原子计数再写入的
+/// 顺序会被另一线程覆盖，最终 gauge 与真实计数不一致。
+pub(crate) fn conn_quota_active_add(pod_id: &str, delta: i64) {
+    let gauge = &Metrics::get().admission.admission_conn_quota_active;
+    let label = ConnQuotaActive { pod_id };
+    if delta >= 0 {
+        gauge.inc(label);
+    } else {
+        gauge.dec(label);
+    }
+}
+
+/// 本副本排队会话数 gauge 增减（按入队/出队事件配对，避免并发覆盖）。
+pub(crate) fn conn_quota_queued_add(delta: i64) {
+    let gauge = &Metrics::get().admission.admission_conn_quota_queued;
+    if delta >= 0 {
+        gauge.inc();
+    } else {
+        gauge.dec();
+    }
+}
+
+/// 排队等待时长观测（秒）。
+pub(crate) fn observe_conn_quota_queue_wait(seconds: f64) {
+    Metrics::get()
+        .admission
+        .admission_conn_quota_queue_wait_seconds
+        .observe(seconds);
+}
+
+/// 租约异常计数。
+pub(crate) fn record_conn_quota_lease_abnormal(kind: ConnQuotaLeaseAbnormal) {
+    Metrics::get()
+        .admission
+        .admission_conn_quota_lease_abnormal_total
+        .inc(kind);
+}
+
+/// 唤醒令牌桶拒绝计数。
+pub(crate) fn record_conn_quota_wake_rejected() {
+    Metrics::get()
+        .admission
+        .admission_conn_quota_wake_rejected_total
+        .inc();
 }
 
 /// 握手分阶段耗时观测。
@@ -974,12 +1155,58 @@ pub(crate) fn inbound_connections_add(state: LinkState, delta: i64) {
     }
 }
 
+/// 停机开关状态（0/1）；db 是已登记库级键的聚合，不引入 project_id 标签。
+pub(crate) fn set_admission_kill_switch(scope: AdmissionKillSwitchScope, enabled: bool) {
+    Metrics::get()
+        .admission
+        .admission_kill_switch_enabled
+        .set(scope, i64::from(enabled));
+}
+
 /// Redis 失败比（按 reason，0—100 整数百分比）。
 pub(crate) fn set_redis_failure_ratio(reason: RedisFailureReason, percent: i64) {
     Metrics::get()
         .admission
         .admission_redis_failure_ratio
         .set(reason, percent);
+}
+
+/// 分阶段短路开关状态（0/1；短路状态变化时由 `admission::short_circuit` 落值）。
+pub(crate) fn set_short_circuit_enabled(
+    scope: crate::admission::short_circuit::ShortCircuitScope,
+    enabled: bool,
+) {
+    Metrics::get()
+        .admission
+        .admission_short_circuit_enabled
+        .set(scope, i64::from(enabled));
+}
+
+/// 进程级未认证并发占用 +1（取到额度时，见 `admission::unauth_global`）。
+///
+/// 用 gauge 的原子增减而不是 `set(水位)`：并发取还时 `set` 会被后到的旧值覆盖，
+/// 增减则与额度 guard 的取还逐一对应，水位不会出现假象。
+pub(crate) fn unauth_global_in_use_inc() {
+    Metrics::get()
+        .admission
+        .admission_unauth_global_in_use
+        .inc();
+}
+
+/// 进程级未认证并发占用 -1（guard Drop 归还额度时，与 [`unauth_global_in_use_inc`] 配对）。
+pub(crate) fn unauth_global_in_use_dec() {
+    Metrics::get()
+        .admission
+        .admission_unauth_global_in_use
+        .dec();
+}
+
+/// 进程级未认证并发上限的拒绝计数（达限后直接关闭 socket 的连接数）。
+pub(crate) fn record_unauth_global_rejection() {
+    Metrics::get()
+        .admission
+        .admission_unauth_global_rejected_total
+        .inc();
 }
 
 /// wake_compute 请求结果。
@@ -1031,6 +1258,17 @@ pub(crate) fn snapshot_text() -> String {
 /// 一律先取这把锁，断言才只可能由被测代码满足（而不是被别的用例的落值顺手满足）。
 #[cfg(test)]
 pub(crate) async fn redis_failure_ratio_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: once_cell::sync::Lazy<tokio::sync::Mutex<()>> =
+        once_cell::sync::Lazy::new(|| tokio::sync::Mutex::new(()));
+    LOCK.lock().await
+}
+
+/// 连接配额唤醒限速拒绝计数（`admission_conn_quota_wake_rejected_total`）的用例串行锁。
+///
+/// 计数是进程级单例：配额模块的精确增量断言与入口层触发拒绝的用例共用这把锁，避免并发累加
+/// 让断言看到别的用例写入的增量。
+#[cfg(test)]
+pub(crate) async fn conn_quota_wake_rejected_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
     static LOCK: once_cell::sync::Lazy<tokio::sync::Mutex<()>> =
         once_cell::sync::Lazy::new(|| tokio::sync::Mutex::new(()));
     LOCK.lock().await

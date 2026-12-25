@@ -1,10 +1,12 @@
 use std::collections::HashSet;
 use std::convert::Infallible;
+use std::sync::Arc;
 
 use clashmap::ClashMap;
 use moka::sync::Cache;
 use tracing::{debug, info};
 
+use crate::cache::auth_guard_cache::AuthGuardCache;
 use crate::cache::common::{
     ControlPlaneResult, CplaneExpiry, count_cache_insert, count_cache_outcome, eviction_listener,
 };
@@ -33,6 +35,11 @@ pub struct ProjectInfoCache {
     /// rejecting connections).
     ep_controls: Cache<(EndpointIdInt, RoleNameInt), ControlPlaneResult<EndpointAccessControl>>,
 
+    /// C4：两个准入策略段（`auth_guard` 与 `conn_quota`）的独立短 TTL 快照
+    /// （`None` = `auth_guard_ttl=off` 关闭）。键与 `ep_controls` 一致；端点其余字段的
+    /// 4m 缓存不受影响，两段的生效上界由 4m 降到快照 TTL（默认 60s）。
+    auth_guard: Option<AuthGuardCache>,
+
     project2ep: ClashMap<ProjectIdInt, HashSet<EndpointIdInt>>,
     // FIXME(stefan): we need a way to GC the account2ep map.
     account2ep: ClashMap<AccountIdInt, HashSet<EndpointIdInt>>,
@@ -45,6 +52,11 @@ pub struct ProjectInfoCache {
     /// `(endpoint, role)` key explicitly (single-key invalidation is immediate).
     /// Stale roles are pruned in `gc_worker`.
     endpoint2roles: ClashMap<EndpointIdInt, HashSet<RoleNameInt>>,
+
+    /// 测试用：端点条目最近一次写入的时刻，供用例断言「刷新不重写端点条目」——
+    /// 重写会把条目的 4m TTL 重新起算，剩余寿命因此不再单调递减。
+    #[cfg(test)]
+    ep_controls_written_at: ClashMap<(EndpointIdInt, RoleNameInt), std::time::Instant>,
 
     config: ProjectInfoCacheOptions,
 }
@@ -62,6 +74,9 @@ impl ProjectInfoCache {
             .unwrap_or_default();
         for role_name in roles {
             self.ep_controls.invalidate(&(endpoint_id, role_name));
+            if let Some(snapshot) = &self.auth_guard {
+                snapshot.invalidate((endpoint_id, role_name));
+            }
         }
     }
 
@@ -147,6 +162,9 @@ impl ProjectInfoCache {
             project2ep: ClashMap::new(),
             account2ep: ClashMap::new(),
             endpoint2roles: ClashMap::new(),
+            #[cfg(test)]
+            ep_controls_written_at: ClashMap::new(),
+            auth_guard: config.auth_guard_ttl.map(AuthGuardCache::new),
             config,
         }
     }
@@ -179,6 +197,29 @@ impl ProjectInfoCache {
         )
     }
 
+    /// C4：两个准入策略段的独立快照；`None` = 快照关闭（读取路径保持旧行为）。
+    pub(crate) fn auth_guard_snapshot(&self) -> Option<&AuthGuardCache> {
+        self.auth_guard.as_ref()
+    }
+
+    /// 测试用：替换快照存储以注入手动时钟。
+    #[cfg(test)]
+    pub(crate) fn replace_auth_guard_for_test(&mut self, snapshot: AuthGuardCache) {
+        self.auth_guard = Some(snapshot);
+    }
+
+    /// 测试用：端点条目最近一次写入的时刻（剩余寿命按它起算）；未写入过返回 `None`。
+    #[cfg(test)]
+    pub(crate) fn endpoint_entry_written_at(
+        &self,
+        endpoint_id: EndpointIdInt,
+        role_name: RoleNameInt,
+    ) -> Option<std::time::Instant> {
+        self.ep_controls_written_at
+            .get(&(endpoint_id, role_name))
+            .map(|kv| *kv.value())
+    }
+
     pub(crate) fn insert_endpoint_access(
         &self,
         account_id: Option<AccountIdInt>,
@@ -205,6 +246,13 @@ impl ProjectInfoCache {
         count_cache_insert(CacheKind::ProjectInfoRoles);
 
         self.remember_endpoint_role(endpoint_id, role_name);
+        #[cfg(test)]
+        self.ep_controls_written_at
+            .insert((endpoint_id, role_name), std::time::Instant::now());
+        if let Some(snapshot) = &self.auth_guard {
+            // 两个准入策略段共用同一份快照与同一个 TTL：连接配额不再等端点条目的 4m 到期。
+            snapshot.insert((endpoint_id, role_name), Arc::clone(&controls.policies));
+        }
         self.ep_controls
             .insert((endpoint_id, role_name), Ok(controls));
         self.role_controls
@@ -288,6 +336,9 @@ impl ProjectInfoCache {
             interval.tick().await;
             self.ep_controls.run_pending_tasks();
             self.role_controls.run_pending_tasks();
+            if let Some(snapshot) = &self.auth_guard {
+                snapshot.retain_live(|key| self.ep_controls.contains_key(&key));
+            }
 
             // Drop roles whose `ep_controls` entry has expired/evicted, otherwise the
             // invalidation index would grow for long-lived endpoints with role churn.
@@ -317,6 +368,7 @@ mod tests {
             max_roles: 2,
             ttl: Duration::from_secs(1),
             gc_interval: Duration::from_secs(600),
+            auth_guard_ttl: None,
         });
         let project_id: Option<ProjectIdInt> = Some(ProjectIdInt::from(&"project".into()));
         let endpoint_id: EndpointId = "endpoint".into();
@@ -412,6 +464,7 @@ mod tests {
             max_roles: 10,
             ttl: Duration::from_secs(1),
             gc_interval: Duration::from_secs(600),
+            auth_guard_ttl: None,
         });
         let project_id = Some(ProjectIdInt::from(&"project".into()));
         let endpoint_id: EndpointId = "endpoint".into();
@@ -539,6 +592,7 @@ mod tests {
             max_roles: 10,
             ttl: Duration::from_secs(60),
             gc_interval: Duration::from_secs(600),
+            auth_guard_ttl: None,
         }
     }
 

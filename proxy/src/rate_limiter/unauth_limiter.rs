@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -98,7 +99,9 @@ struct IpWindow {
 }
 
 pub(crate) struct UnauthConnectionLimiter {
-    limit: u32,
+    /// 上限以原子量承载：运行参数快照热调时经 [`Self::set_limit_handle`] 换入共享句柄，
+    /// 判定处读到的永远是最新生效值（进程参数兜底）。
+    limit: Arc<AtomicU32>,
     ttl: Duration,
     shared: Option<Arc<dyn SharedIpCounter>>,
     local: Arc<Mutex<HashMap<IpAddr, IpWindow>>>,
@@ -107,7 +110,7 @@ pub(crate) struct UnauthConnectionLimiter {
 impl UnauthConnectionLimiter {
     pub(crate) fn new(config: &UnauthConfig, shared: Arc<dyn SharedIpCounter>) -> Self {
         Self {
-            limit: config.per_ip_limit,
+            limit: Arc::new(AtomicU32::new(config.per_ip_limit)),
             ttl: config.ip_counter_ttl,
             shared: Some(shared),
             local: Arc::new(Mutex::new(HashMap::new())),
@@ -117,11 +120,16 @@ impl UnauthConnectionLimiter {
     /// 共享计数不可用（未配置共享 Redis）时的本地模式：只按本地账本判定，fail-closed。
     pub(crate) fn local_only(config: &UnauthConfig) -> Self {
         Self {
-            limit: config.per_ip_limit,
+            limit: Arc::new(AtomicU32::new(config.per_ip_limit)),
             ttl: config.ip_counter_ttl,
             shared: None,
             local: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// 装配期接上运行参数热调的阈值句柄：此后上限判定读共享原子量，改快照即改上限。
+    pub(crate) fn set_limit_handle(&mut self, limit: Arc<AtomicU32>) {
+        self.limit = limit;
     }
 
     /// 生产路径：本地并发占用 → 共享并发占用（跨副本聚合）→ 达限回退本地槽位并拒绝。
@@ -137,7 +145,9 @@ impl UnauthConnectionLimiter {
         // 持有者标识在进入前生成：失败/超时补偿都靠它只删自己那一个成员。
         let token = IpCounterToken::new();
         match shared.increment(ip, self.ttl, &token).await {
-            Ok(count) if count <= self.limit => self.guard_with_shared(ip, Arc::clone(shared), token),
+            Ok(count) if count <= self.limit.load(Ordering::Acquire) => {
+                self.guard_with_shared(ip, Arc::clone(shared), token)
+            }
             Ok(count) => {
                 // 超限：撤销本次共享占用的自增（只删自己的成员），再归还本地槽位。
                 // `active` 按撤销后的存活水位上报（本次占用已回退），与本地账本的前置判定
@@ -219,7 +229,7 @@ impl UnauthConnectionLimiter {
             counter,
             ip,
             self.ttl,
-            self.limit,
+            self.limit.load(Ordering::Acquire),
             token,
         )))
     }
@@ -234,7 +244,7 @@ impl UnauthConnectionLimiter {
             recycle_idle(&mut local, self.ttl, now);
         }
         match local.get_mut(&ip) {
-            Some(window) if window.count >= self.limit => Err(window.count),
+            Some(window) if window.count >= self.limit.load(Ordering::Acquire) => Err(window.count),
             Some(window) => {
                 window.count += 1;
                 window.last_used = now;

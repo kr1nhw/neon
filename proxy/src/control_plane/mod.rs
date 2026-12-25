@@ -63,6 +63,8 @@ pub(crate) struct AuthInfo {
     pub(crate) rate_limits: EndpointRateLimitConfig,
     /// 端点/库确定后才知道的准入策略段（`auth_guard`），未下发时为 `None`。
     pub(crate) auth_guard: Option<AuthGuardPolicy>,
+    /// 连接配额段（`quota`），未下发时为 `None`（连接配额按未启用处理）。
+    pub(crate) conn_quota: Option<crate::control_plane::messages::ConnQuotaPolicy>,
 }
 
 /// Info for establishing a connection to a compute node.
@@ -93,12 +95,26 @@ pub struct RoleAccessControl {
 pub(crate) struct AdmissionPolicies {
     /// 认证失败预算与退避；`None` = 控制面未下发该段。
     pub(crate) auth_guard: Option<AuthGuardPolicy>,
+    /// 连接配额段；`None` = 控制面未下发该段（连接配额按未启用处理）。
+    pub(crate) conn_quota: Option<crate::control_plane::messages::ConnQuotaPolicy>,
 }
 
 impl AdmissionPolicies {
     /// 唯一构造入口：`None` = 控制面未下发任何策略段（各段取进程配置）。
     pub(crate) fn from_wire(auth_guard: Option<AuthGuardPolicy>) -> Self {
-        Self { auth_guard }
+        Self {
+            auth_guard,
+            conn_quota: None,
+        }
+    }
+
+    /// 追加连接配额段（wire 路径专用；其它入口保持「未下发」）。
+    pub(crate) fn with_conn_quota(
+        mut self,
+        conn_quota: Option<crate::control_plane::messages::ConnQuotaPolicy>,
+    ) -> Self {
+        self.conn_quota = conn_quota;
+        self
     }
 }
 

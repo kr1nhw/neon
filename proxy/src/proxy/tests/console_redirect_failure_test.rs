@@ -273,6 +273,7 @@ async fn console_second_budget_hit_defers_after_authentication_ok() {
     rt.record_auth_failure(&test_ip().to_string(), "db-real-id", "confirmed_role");
 
     // 服务端已经发出控制台确认帧（生产入口在这之后才做第二次判定）。
+    let _serial = deferred_budget_lock().await;
     let (mut client, server) = tokio::io::duplex(8192);
     let mut stream = PqStream::new_skip_handshake(Stream::from_raw(server));
     stream.write_message(BeMessage::AuthenticationOk);
@@ -323,6 +324,14 @@ async fn console_second_budget_hit_defers_after_authentication_ok() {
     );
 }
 
+/// `admission_auth_budget_deferred_total` 是进程级计数器：读它的用例先取这把锁，断言的差值
+/// 才只可能由被测调用满足，而不是被同时跑的另一个用例的记账顺手满足。
+async fn deferred_budget_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: once_cell::sync::Lazy<tokio::sync::Mutex<()>> =
+        once_cell::sync::Lazy::new(|| tokio::sync::Mutex::new(()));
+    LOCK.lock().await
+}
+
 /// 第二次判定的 role 维键取控制台确认角色：启动报文自报值与回执角色不同时，只有确认角色
 /// 的水位能让判定命中。
 ///
@@ -335,6 +344,7 @@ async fn deferred_console_budget_keys_the_role_dimension_by_the_confirmed_role()
     let rt = fresh_runtime();
     let ctx = ctx_with_project("db-real-id");
     // 只有确认角色的 role 维水位达限；启动报文自报角色没有任何失败。
+    let _serial = deferred_budget_lock().await;
     rt.record_auth_failure(&test_ip().to_string(), "db-real-id", "confirmed_role");
 
     let text = crate::metrics::snapshot_text();

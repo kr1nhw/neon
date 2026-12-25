@@ -19,11 +19,15 @@ mod tests;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::time::Duration;
 
 use self::background::StopKeyReader;
 use super::console_counter::ConsoleFailureCounter;
 use super::kill_switch::KillSwitch;
+use super::runtime_snapshot::{RuntimeSnapshotReader, RuntimeTunables};
 use super::shared_redis::SharedRedis;
+use super::short_circuit::ShortCircuit;
+use super::unauth_global::{UnauthGlobalGuard, UnauthGlobalLimiter};
 use super::{AdmissionConfig, AuthGuardConfig, RejectReason, UnauthReject};
 use crate::auth::failure_guard::{AuthBudget, AuthFailureGuard, BudgetHit, FailureWatermarks};
 use crate::context::RequestContext;
@@ -38,6 +42,8 @@ use crate::rate_limiter::unauth_limiter::{
 pub(crate) struct AdmissionRuntime {
     config: AdmissionConfig,
     unauth: UnauthConnectionLimiter,
+    /// 进程级未认证并发上限：accept 之后、spawn 之前取额度，只在本进程内计数。
+    unauth_global: UnauthGlobalLimiter,
     auth_guard: AuthFailureGuard,
     /// console-redirect 入口的认证失败计数（独立来源 IP 维，与口令失败维分开判定）。
     console_auth: ConsoleFailureCounter,
@@ -47,10 +53,18 @@ pub(crate) struct AdmissionRuntime {
     kill_switch: Arc<KillSwitch>,
     /// 停机开关的读取端口：None = 未接共享 Redis，1s 循环不读键（开关恒为关闭）。
     stop_reader: Option<Arc<dyn StopKeyReader>>,
+    /// 闸门 1/2 运行参数与 console 阈值的热调生效值（进程参数兜底，Redis 快照覆盖）。
+    tunables: Arc<RuntimeTunables>,
+    /// 分闸门短路开关（闸门 1 放行 / 闸门 2 预算放大；由同一份快照刷新）。
+    short_circuit: Arc<ShortCircuit>,
+    /// 运行参数快照的读取端口：None = 未接共享 Redis，参数恒为进程值。
+    runtime_reader: Option<Arc<dyn RuntimeSnapshotReader>>,
     /// 拒绝记账次数（用例断言「同一拒绝只记一次」；生产看拒绝计数）。
     rejections_recorded: AtomicU64,
     /// 握手预算拒绝次数（Auth/Startup 阶段；用例断言映射到 handshake_budget）。
     handshake_budget_rejections: AtomicU64,
+    /// 连接配额（认证后活跃会话配额）门面：租约、共享队列、唤醒令牌与 epoch 屏障。
+    conn_quota: Arc<crate::admission::conn_quota::ConnQuota>,
 }
 
 impl AdmissionRuntime {
@@ -60,32 +74,56 @@ impl AdmissionRuntime {
         shared_counter: Option<Arc<dyn SharedIpCounter>>,
     ) -> Self {
         let watermarks = FailureWatermarks::new(std::time::Duration::from_secs(60));
+        // 运行参数热调：生效值以进程参数兜底，1s 循环从 Redis 快照覆盖。
+        let tunables = RuntimeTunables::new(&config);
         // console 入口的独立来源 IP 维与口令失败维共用同一张水位表（同一 60s 固定窗口语义），
-        // 只换键、换阈值。
-        let console_auth = ConsoleFailureCounter::new(
+        // 只换键、换阈值。阈值接热调句柄，改快照即改判定阈值。
+        let mut console_auth = ConsoleFailureCounter::new(
             watermarks.clone(),
             config.auth_console_per_ip_failures_per_min,
         );
-        let unauth = match shared_counter {
+        console_auth.set_limit_handle(tunables.console_limit_handle());
+        let mut unauth = match shared_counter {
             Some(counter) => UnauthConnectionLimiter::new(&config.unauth, counter),
             None => UnauthConnectionLimiter::local_only(&config.unauth),
         };
+        unauth.set_limit_handle(tunables.per_ip_limit_handle());
+        let conn_quota = crate::admission::conn_quota::ConnQuota::new(config.conn_quota);
         Self {
             auth_guard: AuthFailureGuard::new(&config.auth_guard, watermarks),
             console_auth,
             unauth,
+            unauth_global: UnauthGlobalLimiter::new(config.unauth_global_limit),
             config,
             redis: None,
             kill_switch: KillSwitch::new(),
             stop_reader: None,
+            tunables,
+            short_circuit: ShortCircuit::new(),
+            runtime_reader: None,
             rejections_recorded: AtomicU64::new(0),
             handshake_budget_rejections: AtomicU64::new(0),
+            conn_quota,
         }
+    }
+
+    /// 连接配额门面（建连链路在认证成功后调用）。
+    pub(crate) fn conn_quota(&self) -> &Arc<crate::admission::conn_quota::ConnQuota> {
+        &self.conn_quota
+    }
+
+    /// 装配一个接入内存配额状态的运行时（用例驱动生产同一套判定/排队/租约链路）。
+    #[cfg(test)]
+    pub(crate) fn with_conn_quota_store_for_test(
+        &mut self,
+        store: Arc<dyn crate::admission::conn_quota::QuotaStore>,
+    ) {
+        self.conn_quota.attach_store(store);
     }
 
     /// 停机开关句柄（用例据此注入放通状态；生产由 `background` 直接读字段刷新）。
     #[cfg(test)]
-    pub(super) fn kill_switch(&self) -> Arc<KillSwitch> {
+    pub(crate) fn kill_switch(&self) -> Arc<KillSwitch> {
         Arc::clone(&self.kill_switch)
     }
 
@@ -100,9 +138,43 @@ impl AdmissionRuntime {
         runtime
     }
 
+    /// 装配一个只带运行参数快照读取端口的运行时（用例注入内存句柄，驱动生产 1s 轮询链路）。
+    #[cfg(test)]
+    pub(crate) fn with_runtime_reader_for_test(
+        config: AdmissionConfig,
+        reader: Arc<dyn RuntimeSnapshotReader>,
+    ) -> Self {
+        let mut runtime = Self::new(config, None);
+        runtime.runtime_reader = Some(reader);
+        runtime
+    }
+
+    /// 直接落一次快照（用例驱动生产同一份解析/生效函数，不经 Redis 读取）。
+    #[cfg(test)]
+    pub(crate) fn apply_runtime_snapshot_for_test(&self, raw: Option<&str>) {
+        super::runtime_snapshot::apply_snapshot(&self.tunables, &self.short_circuit, raw);
+    }
+
+    /// 直接落一次快照读取失败（用例驱动生产同一份滞回/回落函数，不经 Redis 读取）。
+    #[cfg(test)]
+    pub(crate) fn apply_runtime_read_failure_for_test(&self) {
+        super::runtime_snapshot::apply_read_failure(&self.tunables, &self.short_circuit);
+    }
+
+    /// console 入口来源 IP 阈值的当前生效值（用例断言热调后的判定阈值）。
+    #[cfg(test)]
+    pub(crate) fn console_limit_for_test(&self) -> u32 {
+        self.tunables.console_per_ip_failures_per_min()
+    }
+
     /// 未认证并发上限与认证失败预算当前是否处于运维放通状态（热路径只读原子标志）。
     pub(crate) fn gates_bypassed(&self) -> bool {
         self.kill_switch.is_stopped()
+    }
+
+    /// 准入阶段 3 按 project_id 判定：全局键优先，缺失时才看该库的键。
+    pub(crate) fn stages_bypassed_for(&self, scope: &str) -> bool {
+        self.kill_switch.is_stopped_for(scope)
     }
 
     /// 进程配置（用例断言装配结果；生产读具体访问器，不整体暴露配置）。
@@ -116,22 +188,52 @@ impl AdmissionRuntime {
         self.config.auth_guard
     }
 
-    /// 未认证并发上限（`--admission-unauth-per-ip-limit`）。
+    /// 未认证并发上限（进程参数 `--admission-unauth-per-ip-limit` 兜底，运行参数快照可热调）。
     ///
     /// 拒绝事件/日志取这里的真实值，不再让调用方直读 `config.unauth`。
     pub(crate) fn unauth_limit(&self) -> u32 {
-        self.config.unauth.per_ip_limit
+        self.tunables.per_ip_limit()
     }
 
-    /// 握手预算：阶段超时与报文上限取进程配置。
+    /// 进程级未认证并发上限的生效阈值（用例断言装配结果与拒绝事件的 `limit`）。
+    #[cfg(test)]
+    pub(crate) fn unauth_global_limit_for_test(&self) -> u32 {
+        self.unauth_global.limit()
+    }
+
+    /// 进程级未认证占用的当前水位（用例断言额度真的被占用与归还）。
+    #[cfg(test)]
+    pub(crate) fn unauth_global_in_use_for_test(&self) -> u32 {
+        self.unauth_global.in_use()
+    }
+
+    /// 握手预算：阶段超时与报文上限取热调生效值（进程参数兜底）；
+    /// 闸门 2 短路置位时三段超时放大 ×10、封顶 60s（S1：放大但不放通，报文上限不变）。
     pub(crate) fn handshake_budget(&self) -> HandshakeBudget {
-        HandshakeBudget {
-            tls_timeout: self.config.handshake.tls_timeout,
-            startup_timeout: self.config.handshake.startup_timeout,
-            auth_timeout: self.config.handshake.auth_timeout,
-            max_startup_bytes: self.config.handshake.max_startup_bytes,
-            max_auth_bytes: self.config.handshake.max_auth_bytes,
+        let budget = self.tunables.handshake_budget();
+        if self.short_circuit.scope2_enabled() {
+            super::short_circuit::amplify_budget(budget)
+        } else {
+            budget
         }
+    }
+
+    /// 外层握手总超时：闸门 2 短路置位时与阶段预算同口径放大（×10、封顶 60s）；
+    /// 未放大时取 `max(base, 生效三段预算之和 + 1s 余量)` 并设 90s 硬上限，保证运行参数热调
+    /// 放大的阶段预算不会被静态进程总超时提前截断。
+    pub(crate) fn handshake_total_timeout(&self, base: Duration) -> Duration {
+        if self.short_circuit.scope2_enabled() {
+            return super::short_circuit::amplify_duration(base);
+        }
+        let budget = self.tunables.handshake_budget();
+        let phases = budget
+            .tls_timeout
+            .saturating_add(budget.startup_timeout)
+            .saturating_add(budget.auth_timeout);
+        let derived = phases
+            .saturating_add(Duration::from_secs(1))
+            .min(Duration::from_secs(90));
+        base.max(derived)
     }
 
     /// 未认证并发上限：未认证连接按来源 IP 计数。
@@ -142,10 +244,10 @@ impl AdmissionRuntime {
     /// `active`/`limit`；拒绝计数与准入结果计数的 `rejected` 在这里记一次，`granted` 不在这里记
     /// （一次准入只落一个最终结果，见 [`Self::record_admission_granted`]）。
     ///
-    /// 运维停机开关（[`Self::gates_bypassed`]）置位时直接放通：仍占本地槽位、仍归还，
+    /// 运维停机开关（[`Self::gates_bypassed`]）或闸门 1 短路置位时直接放通：仍占本地槽位、仍归还，
     /// 但不判上限、不打 Redis、不记拒绝。
     pub(crate) async fn admit_unauth(&self, ip: IpAddr) -> Result<UnauthGuard, UnauthReject> {
-        if self.gates_bypassed() {
+        if self.gates_bypassed() || self.short_circuit.scope1_enabled() {
             return match self.unauth.acquire_unbounded(ip) {
                 UnauthOutcome::Allowed(guard) => Ok(guard),
                 UnauthOutcome::Rejected { active } => {
@@ -164,6 +266,41 @@ impl AdmissionRuntime {
                 let reason = RejectReason::UnauthLimit;
                 self.record_rejection(reason, "-");
                 Err(UnauthReject::new(reason, active, self.unauth_limit()))
+            }
+        }
+    }
+
+    /// 进程级未认证并发上限：accept 之后、分配任务与 TLS 计算之前的第一道判定。
+    ///
+    /// 只看进程内原子计数，不读 Redis：这道判定发生在连接进入任何异步任务之前，也不能因为共享
+    /// Redis 抖动而失效。取不到额度返回 `None`，调用方直接关闭 socket——不分配任务、不读协议头、
+    /// 不做 TLS，对端看到的是立即关闭而不是 PG 错误帧。
+    ///
+    /// 归还由返回的 guard 负责，生命周期与未认证占位一致（认证成功/失败或握手阶段结束即归还），
+    /// 因此已认证会话不占额度。运维停机开关与闸门 1 短路都不作用于此：二者放通的是按来源与按库的
+    /// 判定，而本上限保护的是进程自身，一并放通等于让洪泛直接把进程打崩。
+    pub(crate) fn try_admit_unauth_global(&self) -> Option<UnauthGlobalGuard> {
+        match self.unauth_global.try_acquire() {
+            Ok(guard) => {
+                tracing::trace!(
+                    event = "unauth_global_admit",
+                    limit = self.unauth_global.limit(),
+                    in_use = self.unauth_global.in_use(),
+                    "process-wide unauthenticated slot acquired"
+                );
+                Some(guard)
+            }
+            Err(reject) => {
+                // 拒绝时打一条结构化 WARN 并计数：这条路径还没有请求上下文、库与角色，进不了
+                // `admission_rejected_total`，运维据此区分「进程级拒绝」与「按来源/按库拒绝」。
+                crate::metrics::record_unauth_global_rejection();
+                tracing::warn!(
+                    event = "unauth_global_reject",
+                    limit = reject.limit(),
+                    in_use = reject.in_use(),
+                    "process-wide unauthenticated connection limit reached, closing the accepted socket"
+                );
+                None
             }
         }
     }
@@ -211,7 +348,7 @@ impl AdmissionRuntime {
             None => self.config.auth_guard,
         };
         ctx.set_auth_guard_config(effective);
-        if self.gates_bypassed() {
+        if self.stages_bypassed_for(scope) {
             return Ok(());
         }
         if policy.is_none() {
@@ -254,7 +391,7 @@ impl AdmissionRuntime {
     /// 返回记账后的来源 IP 失败计数，供失败响应路径计算渐进退避。
     /// 运维停机开关置位时不记账（放通期不该积累水位，否则恢复瞬间会把预算打到上限）。
     pub(crate) fn record_auth_failure(&self, ip: &str, scope: &str, role: &str) -> u32 {
-        if self.gates_bypassed() {
+        if self.stages_bypassed_for(scope) {
             return 0;
         }
         self.auth_guard.record_failure(ip, scope, role)
@@ -333,7 +470,7 @@ impl AdmissionRuntime {
             None => self.config.auth_guard,
         };
         ctx.set_auth_guard_config(effective);
-        if self.gates_bypassed() {
+        if self.stages_bypassed_for(scope) {
             return None;
         }
         let budget = AuthBudget::from_config(&effective);
@@ -346,8 +483,8 @@ impl AdmissionRuntime {
     /// console-redirect 入口的认证失败记账：只写 console 独立维（本地水位 + 共享键）。
     ///
     /// 返回记账后的 console 维计数，供失败响应路径计算渐进退避。停机开关置位时不记账。
-    pub(crate) fn record_console_auth_failure(&self, ip: &str) -> u32 {
-        if self.gates_bypassed() {
+    pub(crate) fn record_console_auth_failure(&self, ip: &str, scope: &str) -> u32 {
+        if self.stages_bypassed_for(scope) {
             return 0;
         }
         self.console_auth.record(ip)
@@ -356,7 +493,8 @@ impl AdmissionRuntime {
     /// 握手预算拒绝（Auth 阶段超时/超长/阶段失败）：落一次拒绝计数。
     ///
     /// `db_id` 为库实例标识（控制面的 `project_id`；库未确定时调用方传 `-`），
-    /// 透传给拒绝计数的库级标签。
+    /// 透传给拒绝计数的库级标签。指标上「库未确定」与「库已确定但标识为空」同为 `-`，
+    /// 二者的区分在结构化拒绝事件的 `db_scope_known`（见 [`super::reject_event`]）。
     pub(crate) fn record_handshake_budget_rejection(&self, db_id: &str) {
         self.handshake_budget_rejections
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

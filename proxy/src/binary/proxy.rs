@@ -80,9 +80,25 @@ enum AuthBackendType {
 /// `--admission-*`：抗滥用准入的进程级参数（运行期以 I-1 下发段为准）。
 #[derive(Debug, Clone, clap::Args)]
 struct AdmissionCliArgs {
-    /// 未认证连接按来源 IP 的上限
-    #[clap(long, env = "PROXY_ADMISSION_PER_IP_LIMIT", default_value_t = 50)]
+    /// 未认证连接按来源 IP 的上限（1—1000）
+    #[clap(
+        long,
+        env = "PROXY_ADMISSION_PER_IP_LIMIT",
+        default_value_t = 50,
+        value_parser = super::admission_args::per_ip_limit_parser()
+    )]
     admission_per_ip_limit: u32,
+    /// 进程级未认证并发上限：单进程「已 accept、未完成认证」的连接总数（64—65536）
+    ///
+    /// 与按来源 IP 的上限是两个互不替代的维度：它只用进程内原子计数判定（不读共享 Redis），
+    /// 挡住的是大量来源 IP 各建少量连接、按 IP 分桶都未达限的洪泛。
+    #[clap(
+        long,
+        env = "PROXY_ADMISSION_UNAUTH_GLOBAL_LIMIT",
+        default_value_t = crate::admission::unauth_global::DEFAULT_UNAUTH_GLOBAL_LIMIT,
+        value_parser = super::admission_args::unauth_global_limit_parser()
+    )]
+    admission_unauth_global_limit: u32,
     /// 未认证 IP 计数键 TTL（毫秒，不小于 1000）
     #[clap(
         long,
@@ -91,47 +107,76 @@ struct AdmissionCliArgs {
         value_parser = crate::rate_limiter::unauth_renewal::ip_counter_ttl_ms_parser()
     )]
     admission_ip_counter_ttl_ms: u64,
-    /// TLS 阶段超时（毫秒）
-    #[clap(long, env = "PROXY_ADMISSION_TLS_TIMEOUT_MS", default_value_t = 10_000)]
+    /// TLS 阶段超时（毫秒，1000—30000）
+    #[clap(
+        long,
+        env = "PROXY_ADMISSION_TLS_TIMEOUT_MS",
+        default_value_t = 10_000,
+        value_parser = super::admission_args::tls_timeout_ms_parser()
+    )]
     admission_tls_timeout_ms: u64,
-    /// Startup 阶段超时（毫秒）
+    /// Startup 阶段超时（毫秒，1000—15000）
     #[clap(
         long,
         env = "PROXY_ADMISSION_STARTUP_TIMEOUT_MS",
-        default_value_t = 5_000
+        default_value_t = 5_000,
+        value_parser = super::admission_args::startup_timeout_ms_parser()
     )]
     admission_startup_timeout_ms: u64,
-    /// 认证阶段超时（毫秒）
+    /// 认证阶段超时（毫秒，1000—30000）
     #[clap(
         long,
         env = "PROXY_ADMISSION_AUTH_TIMEOUT_MS",
-        default_value_t = 10_000
+        default_value_t = 10_000,
+        value_parser = super::admission_args::auth_timeout_ms_parser()
     )]
     admission_auth_timeout_ms: u64,
-    /// Startup 报文长度上限（字节，冻结 10240）
+    /// Startup 报文长度上限（字节，1024—65536，默认 10240）
     #[clap(
         long,
         env = "PROXY_ADMISSION_MAX_STARTUP_BYTES",
-        default_value_t = 10240
+        default_value_t = 10240,
+        value_parser = super::admission_args::max_startup_bytes_parser()
     )]
     admission_max_startup_bytes: usize,
-    /// 认证报文长度上限（字节，冻结 10240）
-    #[clap(long, env = "PROXY_ADMISSION_MAX_AUTH_BYTES", default_value_t = 10240)]
+    /// 认证报文长度上限（字节，1024—65536，默认 10240）
+    #[clap(
+        long,
+        env = "PROXY_ADMISSION_MAX_AUTH_BYTES",
+        default_value_t = 10240,
+        value_parser = super::admission_args::max_auth_bytes_parser()
+    )]
     admission_max_auth_bytes: usize,
-    /// 认证失败退避基线（毫秒）
-    #[clap(long, env = "PROXY_ADMISSION_BACKOFF_BASE_MS", default_value_t = 100)]
+    /// 认证失败退避基线（毫秒，10—1000）
+    #[clap(
+        long,
+        env = "PROXY_ADMISSION_BACKOFF_BASE_MS",
+        default_value_t = 100,
+        value_parser = super::admission_args::backoff_base_ms_parser()
+    )]
     admission_backoff_base_ms: u64,
-    /// 认证失败退避上限（毫秒）
-    #[clap(long, env = "PROXY_ADMISSION_BACKOFF_MAX_MS", default_value_t = 5000)]
+    /// 认证失败退避上限（毫秒，100—10000）
+    #[clap(
+        long,
+        env = "PROXY_ADMISSION_BACKOFF_MAX_MS",
+        default_value_t = 5000,
+        value_parser = super::admission_args::backoff_max_ms_parser()
+    )]
     admission_backoff_max_ms: u64,
-    /// 触发退避的失败次数阈值
-    #[clap(long, env = "PROXY_ADMISSION_BACKOFF_THRESHOLD", default_value_t = 3)]
+    /// 触发退避的失败次数阈值（1—100）
+    #[clap(
+        long,
+        env = "PROXY_ADMISSION_BACKOFF_THRESHOLD",
+        default_value_t = 3,
+        value_parser = super::admission_args::backoff_threshold_parser()
+    )]
     admission_backoff_threshold: u32,
-    /// 认证失败预算：按来源 IP 每分钟
+    /// 认证失败预算：按来源 IP 每分钟（1—100）
     #[clap(
         long,
         env = "PROXY_ADMISSION_AUTH_PER_IP_FAILURES_PER_MIN",
-        default_value_t = 10
+        default_value_t = 10,
+        value_parser = super::admission_args::auth_per_ip_failures_per_min_parser()
     )]
     admission_auth_per_ip_failures_per_min: u32,
     /// console-redirect 入口的认证失败预算：按来源 IP 每分钟（独立维度，1—1000）
@@ -145,33 +190,44 @@ struct AdmissionCliArgs {
         value_parser = clap::value_parser!(u32).range(1..=1000)
     )]
     admission_auth_console_per_ip_failures_per_min: u32,
-    /// 认证失败预算：按「库:角色」每分钟
+    /// 认证失败预算：按「库:角色」每分钟（1—200）
     #[clap(
         long,
         env = "PROXY_ADMISSION_AUTH_PER_DB_USER_FAILURES_PER_MIN",
-        default_value_t = 10
+        default_value_t = 10,
+        value_parser = super::admission_args::auth_per_db_user_failures_per_min_parser()
     )]
     admission_auth_per_db_user_failures_per_min: u32,
-    /// 认证失败预算：按库每分钟
+    /// 认证失败预算：按库每分钟（10—5000）
     #[clap(
         long,
         env = "PROXY_ADMISSION_AUTH_PER_DB_FAILURES_PER_MIN",
-        default_value_t = 100
+        default_value_t = 100,
+        value_parser = super::admission_args::auth_per_db_failures_per_min_parser()
     )]
     admission_auth_per_db_failures_per_min: u32,
-    /// 认证失败的统一基础延迟（毫秒，与指数退避叠加时取较大值）
+    /// 认证失败的统一基础延迟（毫秒，与指数退避叠加时取较大值，0—10000）
     #[clap(
         long,
         env = "PROXY_ADMISSION_AUTH_FAIL_DELAY_BASE_MS",
-        default_value_t = 100
+        default_value_t = 100,
+        value_parser = super::admission_args::auth_fail_delay_base_ms_parser()
     )]
     admission_auth_fail_delay_base_ms: u64,
-    /// Redis 单次脚本超时（毫秒，冻结 200）
-    #[clap(long, env = "PROXY_ADMISSION_REDIS_TIMEOUT_MS", default_value_t = 200)]
+    /// Redis 单次脚本超时（毫秒，默认 200，50—5000）
+    #[clap(
+        long,
+        env = "PROXY_ADMISSION_REDIS_TIMEOUT_MS",
+        default_value_t = 200,
+        value_parser = super::admission_args::redis_timeout_ms_parser()
+    )]
     admission_redis_timeout_ms: u64,
     /// 共享 Redis URL（准入租约/IP 计数/失败计数；未配置 = 本地账本 fail-closed 模式）
     #[clap(long, env = "PROXY_ADMISSION_REDIS_URL")]
     admission_redis_url: Option<String>,
+    /// 连接配额（认证后活跃会话配额）参数组
+    #[clap(flatten)]
+    conn_quota: super::conn_quota_args::ConnQuotaCliArgs,
 }
 
 impl AdmissionCliArgs {
@@ -180,6 +236,7 @@ impl AdmissionCliArgs {
     fn to_config(&self) -> PublicAccessConfig {
         PublicAccessConfig {
             per_ip_limit: self.admission_per_ip_limit,
+            unauth_global_limit: self.admission_unauth_global_limit,
             ip_counter_ttl: std::time::Duration::from_millis(self.admission_ip_counter_ttl_ms),
             handshake_tls_timeout: std::time::Duration::from_millis(self.admission_tls_timeout_ms),
             handshake_startup_timeout: std::time::Duration::from_millis(
@@ -202,6 +259,7 @@ impl AdmissionCliArgs {
             redis_command_timeout: std::time::Duration::from_millis(
                 self.admission_redis_timeout_ms,
             ),
+            conn_quota: self.conn_quota.to_config(),
         }
     }
 }
@@ -1736,3 +1794,7 @@ mod admission_shared_redis_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "admission_range_tests.rs"]
+mod admission_range_tests;

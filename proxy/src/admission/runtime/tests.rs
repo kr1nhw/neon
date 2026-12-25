@@ -9,8 +9,10 @@ use std::time::Duration;
 
 use super::AdmissionRuntime;
 use super::background::StopKeyReader;
-use crate::admission::kill_switch::ADMISSION_STOP_KEY;
+use crate::admission::kill_switch::{ADMISSION_STOP_KEY, StopKeyState};
+use crate::admission::runtime_snapshot::{SnapshotValues, parse_snapshot};
 use crate::admission::shared_redis::SharedRedis;
+use crate::admission::snapshot_warn::SnapshotWarnings;
 use crate::admission::{AdmissionConfig, RejectReason};
 use crate::config::PublicAccessConfig;
 use crate::control_plane::messages::AuthGuardPolicy;
@@ -129,6 +131,20 @@ fn metric_sum(text: &str, matches: impl Fn(&str) -> bool) -> f64 {
         .filter(|line| matches(line))
         .filter_map(|line| line.rsplit(' ').next()?.parse::<f64>().ok())
         .sum()
+}
+
+/// 已捕获日志里包含 `needle` 的行数（`tracing_test` 的 `logs_assert` 只给到日志行）。
+fn event_count(lines: &[&str], needle: &str) -> usize {
+    lines.iter().filter(|line| line.contains(needle)).count()
+}
+
+/// 快照解析的进程默认值与独立告警记忆（只覆盖解析分支，不触进程级 gauge）。
+fn snapshot_fixture() -> (SnapshotValues, SnapshotWarnings) {
+    let config = AdmissionConfig::from(&PublicAccessConfig::default());
+    (
+        SnapshotValues::from_config(&config),
+        SnapshotWarnings::default(),
+    )
 }
 
 // ------------------------------------------------------------------ 未认证并发上限
@@ -831,6 +847,9 @@ async fn background_observation_loop_runs() {
 
     // Redis 失败比是进程级单例：与同二进制内其它读写它的用例串行化。
     let _redis_failure_ratio = crate::metrics::redis_failure_ratio_test_lock().await;
+    // 1s 循环每 tick 同时刷新停机开关（写进程级 gauge）：与读写该 gauge 的用例串行化，否则本循环
+    // 可能在别的用例断言 gauge 的瞬间把它写成 0。
+    let _kill_switch = crate::admission::kill_switch::test_lock().await;
 
     let rt = runtime_with_shared();
     let ctx = crate::context::RequestContext::test();
@@ -1023,13 +1042,16 @@ impl FakeStopReader {
 
 #[async_trait::async_trait]
 impl StopKeyReader for FakeStopReader {
-    async fn get_stop(&self, key: &str) -> Result<Option<String>, ()> {
+    async fn get_stop(&self, key: &str) -> Result<StopKeyState, ()> {
         self.keys
             .lock()
             .expect("fake stop reader key log")
             .push(key.to_owned());
         let response = self.response.lock().expect("fake stop reader state");
-        response.clone()
+        response.clone().map(|value| StopKeyState {
+            ttl_seconds: if value.is_some() { 1800 } else { -2 },
+            value,
+        })
     }
 }
 
@@ -1058,6 +1080,7 @@ async fn advance_ticks_until(mut done: impl FnMut() -> bool) -> bool {
 /// 握手预算不在开关覆盖范围内，由 `handshake_budget` 的用例单独覆盖。
 #[tokio::test]
 async fn kill_switch_bypasses_unauth_limit_and_auth_fail_budget() {
+    let _switch_guard = crate::admission::kill_switch::test_lock().await;
     let rt = runtime_with_limit(1);
     let ip: IpAddr = "10.0.0.7".parse().expect("ip");
 
@@ -1103,6 +1126,7 @@ async fn kill_switch_bypasses_unauth_limit_and_auth_fail_budget() {
 /// `refresh_kill_switch` 的调用、改错键名或让它只认测试句柄，本用例都会失败。
 #[tokio::test(start_paused = true)]
 async fn kill_switch_is_refreshed_by_the_production_polling_loop() {
+    let _switch_guard = crate::admission::kill_switch::test_lock().await;
     let reader = Arc::new(FakeStopReader::new(Ok(Some("1".to_owned()))));
     let stop_reader: Arc<dyn StopKeyReader> = Arc::clone(&reader) as Arc<dyn StopKeyReader>;
     let rt = Arc::new(AdmissionRuntime::with_stop_reader_for_test(
@@ -1142,6 +1166,7 @@ async fn kill_switch_is_refreshed_by_the_production_polling_loop() {
 /// 先让轮询读到 `1` 打开开关，再把读取端口切成 `Err(())`：下一个周期闸门必须恢复判定。
 #[tokio::test(start_paused = true)]
 async fn kill_switch_read_failure_resumes_the_gates() {
+    let _switch_guard = crate::admission::kill_switch::test_lock().await;
     let reader = Arc::new(FakeStopReader::new(Ok(Some("1".to_owned()))));
     let stop_reader: Arc<dyn StopKeyReader> = Arc::clone(&reader) as Arc<dyn StopKeyReader>;
     let rt = Arc::new(AdmissionRuntime::with_stop_reader_for_test(
@@ -1247,4 +1272,178 @@ async fn console_budget_reads_shared_counts_registered_by_the_judgement_path() {
         !text.contains("auth_failed_console"),
         "no extra reason value may be introduced for the console entry: {text}"
     );
+}
+
+// ------------------------------------------------------------------ 短路开关改名的兼容窗口
+
+/// 只写旧键（`gate1_short_circuit`/`gate2_short_circuit`）：两个开关照常生效，每个旧键各打
+/// 一条 deprecated 告警，告警里带旧键名、新键名与生效值。
+///
+/// 写入方在仓库之外（配置中心/运维脚本），只改读取侧时旧名会静默失效；这条告警是窗口内唯一的
+/// 暴露手段，值也照常生效（不能因为是旧名就忽略）。
+#[test]
+#[tracing_test::traced_test]
+fn deprecated_short_circuit_keys_still_apply_and_warn() {
+    let (defaults, warnings) = snapshot_fixture();
+    let parsed = parse_snapshot(
+        r#"{"gate1_short_circuit": true, "gate2_short_circuit": true}"#,
+        &defaults,
+        &warnings,
+    );
+    assert!(
+        parsed.values.unauth_limit_short_circuit,
+        "the deprecated gate1 name must still enable scope 1"
+    );
+    assert!(
+        parsed.values.handshake_budget_short_circuit,
+        "the deprecated gate2 name must still enable scope 2"
+    );
+
+    logs_assert(|lines: &[&str]| {
+        assert_eq!(
+            event_count(lines, "admission_runtime_snapshot_deprecated_field"),
+            2,
+            "one warning per deprecated key: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("field=\"gate1_short_circuit\"")
+                && line.contains("replacement=\"unauth_limit_short_circuit\"")
+                && line.contains("value=true")),
+            "the gate1 warning must name the old key, the new key and the effective value: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("field=\"gate2_short_circuit\"")
+                && line.contains("replacement=\"handshake_budget_short_circuit\"")
+                && line.contains("value=true")),
+            "the gate2 warning must name the old key, the new key and the effective value: {lines:?}"
+        );
+        Ok(())
+    });
+}
+
+/// 新旧键同现：以新键为准且不告警（旧键此时不生效，谈不上「沿用旧名」）。
+#[test]
+#[tracing_test::traced_test]
+fn renamed_short_circuit_key_wins_over_the_deprecated_one_without_warning() {
+    let (defaults, warnings) = snapshot_fixture();
+    let parsed = parse_snapshot(
+        r#"{"unauth_limit_short_circuit": false, "gate1_short_circuit": true,
+            "handshake_budget_short_circuit": true, "gate2_short_circuit": false}"#,
+        &defaults,
+        &warnings,
+    );
+    assert!(
+        !parsed.values.unauth_limit_short_circuit,
+        "the new gate1 name must win over the deprecated one"
+    );
+    assert!(
+        parsed.values.handshake_budget_short_circuit,
+        "the old gate2 name must not override the new one"
+    );
+
+    logs_assert(|lines: &[&str]| {
+        assert_eq!(
+            event_count(lines, "admission_runtime_snapshot_deprecated_field"),
+            0,
+            "both keys present is not a deprecation, so nothing may be logged: {lines:?}"
+        );
+        Ok(())
+    });
+}
+
+/// 连续解析同一份带旧键的快照只告警一次；新键出现后旧键记忆被清掉，窗口内再回退到旧名时重新告警。
+#[test]
+#[tracing_test::traced_test]
+fn deprecated_field_warning_is_deduplicated_across_refreshes() {
+    let (defaults, warnings) = snapshot_fixture();
+    let deprecated_snapshot = r#"{"gate1_short_circuit": true}"#;
+
+    for _ in 0..3 {
+        let parsed = parse_snapshot(deprecated_snapshot, &defaults, &warnings);
+        assert!(parsed.values.unauth_limit_short_circuit);
+    }
+    logs_assert(|lines: &[&str]| {
+        assert_eq!(
+            event_count(lines, "admission_runtime_snapshot_deprecated_field"),
+            1,
+            "the 1s loop must not repeat the same deprecation warning: {lines:?}"
+        );
+        Ok(())
+    });
+
+    // 写入方改用新键：不再告警，且旧键的记忆被清掉。
+    let parsed = parse_snapshot(
+        r#"{"unauth_limit_short_circuit": true}"#,
+        &defaults,
+        &warnings,
+    );
+    assert!(parsed.values.unauth_limit_short_circuit);
+
+    // 窗口内回退到旧名（同一旧值）：重新告警一次，提醒改名还没落地。
+    let parsed = parse_snapshot(deprecated_snapshot, &defaults, &warnings);
+    assert!(parsed.values.unauth_limit_short_circuit);
+    logs_assert(|lines: &[&str]| {
+        assert_eq!(
+            event_count(lines, "admission_runtime_snapshot_deprecated_field"),
+            2,
+            "a rollback to the old name must warn again after the memory was cleared: {lines:?}"
+        );
+        Ok(())
+    });
+}
+
+/// 布尔类型错告警与数值越界告警共用同一组字段（field/value/min/max/fallback）且 fallback 数值化。
+///
+/// 通过 `parse_snapshot` 驱动真实布尔字段与新键缺省时的旧键路径，断言 value、消息文本与事件条数，
+/// 并经 `fallback=0/1` 锁定与数值分支一致的 `u64` 落盘类型（不是 `false`/`true`）。
+#[test]
+#[tracing_test::traced_test]
+fn boolean_type_error_warning_carries_the_unified_field_contract() {
+    let (mut defaults, warnings) = snapshot_fixture();
+    let parsed = parse_snapshot(
+        r#"{"unauth_limit_short_circuit": "not-a-bool"}"#,
+        &defaults,
+        &warnings,
+    );
+    assert!(!parsed.values.unauth_limit_short_circuit);
+    defaults.unauth_limit_short_circuit = true;
+    let parsed = parse_snapshot(r#"{"gate1_short_circuit": 1}"#, &defaults, &warnings);
+    assert!(
+        parsed.values.unauth_limit_short_circuit,
+        "a bad deprecated key must fall back to the process default"
+    );
+    logs_assert(|lines: &[&str]| {
+        assert_eq!(
+            event_count(lines, "admission_runtime_snapshot_clamped"),
+            2,
+            "one warning per bad boolean field: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| {
+                line.contains("admission_runtime_snapshot_clamped")
+                    && line.contains("field=\"unauth_limit_short_circuit\"")
+                    && line.contains("value=\"not-a-bool\"")
+                    && line.contains("min=0")
+                    && line.contains("max=1")
+                    && line.contains("fallback=0")
+                    && line.contains("field is not a boolean")
+                    && line.contains("falling back to the process default")
+            }),
+            "the new boolean field warning must carry value/min/max/numeric fallback and message: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| {
+                line.contains("admission_runtime_snapshot_clamped")
+                    && line.contains("field=\"gate1_short_circuit\"")
+                    && line.contains("value=1")
+                    && line.contains("min=0")
+                    && line.contains("max=1")
+                    && line.contains("fallback=1")
+                    && line.contains("field is not a boolean")
+                    && line.contains("falling back to the process default")
+            }),
+            "the deprecated boolean key warning must carry value/min/max/numeric fallback and message: {lines:?}"
+        );
+        Ok(())
+    });
 }

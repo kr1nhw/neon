@@ -187,12 +187,15 @@ pub struct ProjectInfoCacheOptions {
     pub max_roles: u64,
     /// Gc interval.
     pub gc_interval: Duration,
+    /// C4：`auth_guard` 段独立快照的 TTL。默认 60s，取值须在 10s..=300s；
+    /// `None`（`auth_guard_ttl=off`）关闭快照，读取路径回到整条端点缓存的旧行为。
+    pub auth_guard_ttl: Option<Duration>,
 }
 
 impl ProjectInfoCacheOptions {
     /// Default options for [`crate::cache::project_info::ProjectInfoCache`].
     pub const CACHE_DEFAULT_OPTIONS: &'static str =
-        "size=10000,ttl=4m,max_roles=10,gc_interval=60m";
+        "size=10000,ttl=4m,max_roles=10,gc_interval=60m,auth_guard_ttl=60s";
 
     /// Parse cache options passed via cmdline.
     /// Example: [`Self::CACHE_DEFAULT_OPTIONS`].
@@ -201,6 +204,7 @@ impl ProjectInfoCacheOptions {
         let mut ttl = None;
         let mut max_roles = None;
         let mut gc_interval = None;
+        let mut auth_guard_ttl = Some(Duration::from_secs(60));
 
         for option in options.split(',') {
             let (key, value) = option
@@ -212,7 +216,16 @@ impl ProjectInfoCacheOptions {
                 "ttl" => ttl = Some(humantime::parse_duration(value)?),
                 "max_roles" => max_roles = Some(value.parse()?),
                 "gc_interval" => gc_interval = Some(humantime::parse_duration(value)?),
-                unknown => bail!("unknown key: {unknown}"),
+                "auth_guard_ttl" => auth_guard_ttl = parse_auth_guard_ttl(value)?,
+                // 未知键只告警并保留默认值，不让整串解析失败：回滚是配置类变更最需要的一次
+                // 操作，而部署侧显式传参或共用 values 常把新版本的选项串原样带到回滚目标上，
+                // 旧镜像不认识其中新增的键——整串解析失败会把启动和回滚一起堵掉。已识别键照常
+                // 解析，未知键的值被忽略、它对应的默认值保留。
+                unknown => warn!(
+                    event = "project_info_cache_options_unknown_key",
+                    key = unknown,
+                    "unknown cache option key ignored; keeping its default value"
+                ),
             }
         }
 
@@ -226,8 +239,22 @@ impl ProjectInfoCacheOptions {
             ttl: ttl.context("missing `ttl`")?,
             max_roles: max_roles.context("missing `max_roles`")?,
             gc_interval: gc_interval.context("missing `gc_interval`")?,
+            auth_guard_ttl,
         })
     }
+}
+
+/// 解析 `auth_guard_ttl`：`off` 关闭独立快照；其余取值必须落在 10s..=300s。
+fn parse_auth_guard_ttl(value: &str) -> anyhow::Result<Option<Duration>> {
+    if value == "off" {
+        return Ok(None);
+    }
+    let ttl = humantime::parse_duration(value)?;
+    anyhow::ensure!(
+        (Duration::from_secs(10)..=Duration::from_secs(300)).contains(&ttl),
+        "auth_guard_ttl must be within 10s..=300s, or `off`"
+    );
+    Ok(Some(ttl))
 }
 
 impl FromStr for ProjectInfoCacheOptions {
@@ -516,6 +543,11 @@ pub(crate) async fn refresh_config_inner(
 #[derive(Clone, Debug)]
 pub struct PublicAccessConfig {
     pub per_ip_limit: u32,
+    /// 进程级未认证并发上限：单进程「已 accept、未完成认证」的连接总数。
+    ///
+    /// 与按来源 IP 的上限是两个维度：本上限只用进程内原子计数判定（不读共享 Redis），
+    /// 挡住的是「大量来源 IP 各建少量连接」这类按 IP 分桶拦不住的洪泛。
+    pub unauth_global_limit: u32,
     pub ip_counter_ttl: Duration,
     pub handshake_tls_timeout: Duration,
     pub handshake_startup_timeout: Duration,
@@ -535,12 +567,16 @@ pub struct PublicAccessConfig {
     pub auth_fail_delay_base_ms: u64,
     pub auth_backoff_threshold: u32,
     pub redis_command_timeout: Duration,
+    /// 连接配额（认证后活跃会话配额）的进程默认参数；`active_limit = 0` 表示进程默认关闭，
+    /// 控制面 `quota.enabled=true` 且下发有效上限或 Redis 应急覆盖键开启时仍可启用。
+    pub conn_quota: crate::admission::conn_quota::ConnQuotaConfig,
 }
 
 impl Default for PublicAccessConfig {
     fn default() -> Self {
         Self {
             per_ip_limit: 50,
+            unauth_global_limit: crate::admission::unauth_global::DEFAULT_UNAUTH_GLOBAL_LIMIT,
             ip_counter_ttl: Duration::from_secs(30),
             handshake_tls_timeout: Duration::from_secs(10),
             handshake_startup_timeout: Duration::from_secs(5),
@@ -556,6 +592,7 @@ impl Default for PublicAccessConfig {
             auth_fail_delay_base_ms: 100,
             auth_backoff_threshold: 3,
             redis_command_timeout: Duration::from_millis(200),
+            conn_quota: crate::admission::conn_quota::ConnQuotaConfig::default(),
         }
     }
 }
