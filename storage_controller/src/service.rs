@@ -9738,6 +9738,20 @@ impl Service {
     /// spawned but some _would_ have been spawned if `reconciler_concurrency` units where
     /// available.  A return value of 0 indicates that everything is fully reconciled already.
     fn reconcile_all(&self) -> ReconcileAllResult {
+        self.reconcile_all_inner(false)
+    }
+
+    /// Like [`Self::reconcile_all`], but ignores the stuck-shard backoff gate.
+    ///
+    /// Used by the explicit admin/test path (`reconcile_all_now`): an operator (or a
+    /// test) asking for reconciliation expects an immediate retry even when a shard
+    /// is inside its backoff window, e.g. after a control-plane unban.  Background
+    /// and startup passes keep the gate so that failure storms stay smoothed.
+    fn reconcile_all_ignoring_backoff(&self) -> ReconcileAllResult {
+        self.reconcile_all_inner(true)
+    }
+
+    fn reconcile_all_inner(&self, ignore_backoff: bool) -> ReconcileAllResult {
         let mut locked = self.inner.write().unwrap();
         let (nodes, tenants, scheduler) = locked.parts_mut();
         let pageservers = nodes.clone();
@@ -9785,17 +9799,18 @@ impl Service {
             // controller overloaded in a self-reinforcing loop.  Skip launching a new
             // reconciler while the shard is within its backoff window.  The counter is reset
             // to zero as soon as the shard no longer needs reconciliation, so the backoff
-            // lifts automatically on recovery and cannot block self-healing.
-            let mut backoff_skipped = false;
-            if let Some(last_launch) = shard.last_reconcile_launch_at {
-                if in_backoff_window(shard.consecutive_reconciles_count, last_launch.elapsed()) {
-                    backoff_skipped = true;
-                    // Keep stuck shards observable while backing off: they still count
-                    // toward the stuck_reconciles metric.  Track them separately so the
-                    // optimization gate can ignore them like launched stuck reconciles.
-                    stuck_reconciles += 1;
-                    backoff_skipped_reconciles += 1;
-                }
+            // lifts automatically on recovery.  Explicit callers (`reconcile_all_now`) can
+            // ignore this gate so externally cleared failures recover immediately.
+            let backoff_skipped = !ignore_backoff
+                && shard.last_reconcile_launch_at.is_some_and(|last_launch| {
+                    in_backoff_window(shard.consecutive_reconciles_count, last_launch.elapsed())
+                });
+            if backoff_skipped {
+                // Keep stuck shards observable while backing off: they still count
+                // toward the stuck_reconciles metric.  Track them separately so the
+                // optimization gate can ignore them like launched stuck reconciles.
+                stuck_reconciles += 1;
+                backoff_skipped_reconciles += 1;
             }
 
             if !backoff_skipped {
@@ -10551,8 +10566,10 @@ impl Service {
     /// Useful for tests: run whatever work a background [`Self::reconcile_all`] would have done, but
     /// also wait for any generated Reconcilers to complete.  Calling this until it returns zero should
     /// put the system into a quiescent state where future background reconciliations won't do anything.
+    /// Unlike the background pass, this ignores the stuck-shard backoff window so explicit calls
+    /// (e.g. after an external unban) retry immediately.
     pub(crate) async fn reconcile_all_now(&self) -> Result<usize, ReconcileWaitError> {
-        let reconcile_all_result = self.reconcile_all();
+        let reconcile_all_result = self.reconcile_all_ignoring_backoff();
         let mut spawned_reconciles = reconcile_all_result.spawned_reconciles;
         if reconcile_all_result.can_run_optimizations() {
             // Only optimize when we are otherwise idle
@@ -12248,6 +12265,72 @@ mod tests {
         assert!(!result.has_delayed_reconciles);
         // spawned(1) + skipped(1) != stuck(1): healthy work pending, no optimizations.
         assert!(!result.can_run_optimizations());
+
+        {
+            let mut locked = service.inner.write().unwrap();
+            let (_, tenants, scheduler) = locked.parts_mut();
+            for shard in tenants.values_mut() {
+                shard.intent.clear(scheduler);
+            }
+        }
+        Ok(())
+    }
+
+    /// The explicit `reconcile_all_now` path (used by the admin/test
+    /// reconcile_all endpoint) ignores the stuck-shard backoff window: the
+    /// normal pass skips a shard inside its window, the ignoring-backoff pass
+    /// launches it.  Regression for
+    /// `test_storage_controller_compute_hook_stuck_reconciles`, which unbans
+    /// the tenant and calls `reconcile_all` expecting immediate recovery.
+    #[tokio::test]
+    async fn reconcile_all_ignoring_backoff_launches_stuck_shard() -> anyhow::Result<()> {
+        let tenant = TenantId::generate();
+        let tsi = shard_id(tenant, 0, 1);
+
+        let service = Service::new_for_tests(
+            &[(
+                NodeId(1),
+                "10.0.0.1".to_string(),
+                12345,
+                "10.0.0.1".to_string(),
+                6400,
+            )],
+            vec![(tsi, DEFAULT_STRIPE_SIZE, Some(NodeId(1)), false)],
+            vec![],
+        )
+        .await?;
+
+        let in_window_at = Instant::now();
+        {
+            let mut locked = service.inner.write().unwrap();
+            let mut nodes_map = (*locked.nodes).clone();
+            nodes_map
+                .get_mut(&NodeId(1))
+                .unwrap()
+                .set_availability(NodeAvailability::Active(PageserverUtilization::full()));
+            locked.nodes = Arc::new(nodes_map);
+            let shard = locked.tenants.get_mut(&tsi).unwrap();
+            shard.consecutive_reconciles_count = MAX_CONSECUTIVE_RECONCILES;
+            shard.last_reconcile_launch_at = Some(in_window_at);
+        }
+
+        // Normal pass: inside the 40s backoff window, skipped without launching.
+        let result = service.reconcile_all();
+        assert_eq!(result.spawned_reconciles, 0);
+        assert_eq!(result.stuck_reconciles, 1);
+        assert_eq!(result.backoff_skipped_reconciles, 1);
+
+        // Explicit pass: launches despite the backoff window and refreshes the
+        // launch instant.
+        let result = service.reconcile_all_ignoring_backoff();
+        assert_eq!(result.spawned_reconciles, 1);
+        assert_eq!(result.stuck_reconciles, 1);
+        assert_eq!(result.backoff_skipped_reconciles, 0);
+        {
+            let locked = service.inner.read().unwrap();
+            let shard = locked.tenants.get(&tsi).unwrap();
+            assert!(shard.last_reconcile_launch_at.unwrap() >= in_window_at);
+        }
 
         {
             let mut locked = service.inner.write().unwrap();
